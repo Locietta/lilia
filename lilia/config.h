@@ -59,6 +59,10 @@ struct ModelConfig {
     /// Learning, memory summaries and search, on `base_url`; empty means
     /// `planner_model`. Set it when the planner has its own endpoint.
     std::string helper_model;
+    /// Tried in order when a call on `base_url` fails (learning, judging,
+    /// summaries, facts, pictures, the search digest); each entry's model
+    /// stands in for the role's.
+    std::vector<ModelFallback> helper_fallbacks;
     /// Let the model think before answering (slower; off by default).
     bool thinking = false;
     /// Optional separate endpoint for the writer (`model`), e.g. MiniMax for
@@ -108,8 +112,7 @@ struct ModelConfig {
     /// 20 cost the least on the friend group's gaps between turns
     /// (2026-10-14: 30% below none, 40 or 60 a little more than 20).
     u32 cache_keepalive_minutes = 20;
-    /// Offer the provider-hosted web_search server tool. A searched answer
-    /// costs tens of thousands of input tokens with DeepSeek.
+    /// Let the planner look things up online (search_web; see SearchConfig).
     bool web_search = true;
 
     const std::string &helper() const { return helper_model.empty() ? planner_model : helper_model; }
@@ -342,9 +345,33 @@ struct FeedbackConfig {
     double reward_weight = 0.02;
 };
 
+/// A web search service.
+struct SearchEngineConfig {
+    std::string kind;    ///< "deepseek", "tavily" or "exa"
+    std::string api_key; ///< secret; e.g. "$TAVILY_API_KEY"
+    std::string url;     ///< empty: the service's own (tests point it elsewhere)
+};
+
+/// How search_web looks things up: the engines in order, the first with
+/// results answering, and a helper model sums up what they found.
+struct SearchConfig {
+    std::vector<SearchEngineConfig> engines;
+    /// Results asked of an engine and shown to the summing-up call.
+    u32 results = 5;
+    /// When no engine found anything, a model searches with its host's own
+    /// web_search tool (DeepSeek's and Claude's have one; OpenCode drops
+    /// it). A searched answer costs tens of thousands of input tokens with
+    /// DeepSeek.
+    bool hosted_fallback = true;
+    /// Where that model runs: empty `base_url` means ModelConfig::base_url,
+    /// empty `model` the helper model.
+    ModelFallback hosted;
+};
+
 struct Config {
     OneBotConfig onebot;
     ModelConfig model;
+    SearchConfig search;
     ChatConfig chat;
     ArchiveConfig archive;
     LearningConfig learning;

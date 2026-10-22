@@ -26,6 +26,7 @@
 #include <lilia/onebot/message.h>
 #include <lilia/onebot/session.h>
 #include <lilia/provider/anthropic.h>
+#include <lilia/provider/fallback.h>
 #include <lilia/provider/opencode.h>
 #include <lilia/store/store.h>
 
@@ -190,27 +191,50 @@ std::vector<chat::Responder::NamedProvider> make_planner_fallbacks(const ModelCo
     return fallbacks;
 }
 
-provider::Provider make_vision(const ModelConfig &model) {
-    return make_client(model, model.provider, model.base_url, model.api_key, model.vision_model, 400);
+namespace {
+
+/// A role on `base_url` calling `name`, with `model.helper_fallbacks` behind it.
+provider::Provider make_helper(const ModelConfig &model, const std::string &name, u32 max_tokens, bool require_tool = false) {
+    std::vector<provider::Link> links;
+    links.push_back({name, make_client(model, model.provider, model.base_url, model.api_key, name, max_tokens, require_tool)});
+    for (const auto &fallback : model.helper_fallbacks) {
+        const bool own = !fallback.base_url.empty();
+        links.push_back({
+            fallback.model,
+            make_client(model, own ? fallback.provider : model.provider, own ? fallback.base_url : model.base_url,
+                        fallback.api_key.empty() ? model.api_key : fallback.api_key, fallback.model, max_tokens, require_tool,
+                        !fallback.api_key.empty() && fallback.bearer, fallback.thinking_off, true, fallback.reasoning_effort),
+        });
+    }
+    return provider::make_chain(std::move(links));
 }
 
-provider::Provider make_learner(const ModelConfig &model) {
-    return make_client(model, model.provider, model.base_url, model.api_key, model.helper(), 1'000, true);
-}
+} // namespace
+
+provider::Provider make_vision(const ModelConfig &model) { return make_helper(model, model.vision_model, 400); }
+
+provider::Provider make_learner(const ModelConfig &model) { return make_helper(model, model.helper(), 1'000, true); }
 
 provider::Provider make_judge(const ModelConfig &model) {
     // A verdict for each of up to 60 lines does not fit the learner's 1000 tokens.
-    return make_client(model, model.provider, model.base_url, model.api_key, model.helper(), 6'000, true);
+    return make_helper(model, model.helper(), 6'000, true);
 }
 
 provider::Provider make_summarizer(const ModelConfig &model) {
     // A window of 40 to 80 lines with pictures and her stances ran past the
     // learner's 1000 tokens, and the cut tool call failed to parse.
-    return make_client(model, model.provider, model.base_url, model.api_key, model.helper(), 2'000, true);
+    return make_helper(model, model.helper(), 2'000, true);
 }
 
-provider::Provider make_searcher(const ModelConfig &model) {
-    return make_client(model, model.provider, model.base_url, model.api_key, model.helper(), 1'200);
+provider::Provider make_digester(const ModelConfig &model) { return make_helper(model, model.helper(), 1'200); }
+
+provider::Provider make_searcher(const Config &config) {
+    const auto &model = config.model;
+    const auto &hosted = config.search.hosted;
+    const bool own = !hosted.base_url.empty();
+    return make_client(model, own ? hosted.provider : model.provider, own ? hosted.base_url : model.base_url,
+                       hosted.api_key.empty() ? model.api_key : hosted.api_key, hosted.model.empty() ? model.helper() : hosted.model, 1'200,
+                       false, !hosted.api_key.empty() && hosted.bearer, hosted.thinking_off, true, hosted.reasoning_effort);
 }
 
 provider::Provider make_writer(const ModelConfig &model) {
@@ -293,7 +317,7 @@ std::optional<std::string> read_prompt(const std::filesystem::path &path) {
 std::unique_ptr<chat::Responder> probe_responder(const Config &config, store::Store &store, chat::Responder::Spawn spawn,
                                                  const std::optional<std::filesystem::path> &persona, const std::string &planner_prompt) {
     auto responder =
-        std::make_unique<chat::Responder>(config, store, make_planner(config.model), make_searcher(config.model), make_writer(config.model),
+        std::make_unique<chat::Responder>(config, store, make_planner(config.model), make_searcher(config), make_writer(config.model),
                                           persona.value_or(std::filesystem::path(config.data_dir) / "persona.md"), std::move(spawn));
     if (auto loaded = responder->reload_persona(); loaded.has_error()) {
         std::fprintf(stderr, "%s\n", loaded.error().message().c_str());
@@ -379,7 +403,7 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
     }
 
     lighter::TaskGroup tasks(lighter::EventLoop::current());
-    chat::Responder responder(config, *store, make_planner(config.model), make_searcher(config.model), make_writer(config.model),
+    chat::Responder responder(config, *store, make_planner(config.model), make_searcher(config), make_writer(config.model),
                               persona.value_or(std::filesystem::path(config.data_dir) / "persona.md"),
                               [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
     if (auto loaded = responder.reload_persona(); loaded.has_error()) {
@@ -394,6 +418,9 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
     responder.writer_fallbacks = make_writer_fallbacks(config.model);
     responder.planner_fallbacks = make_planner_fallbacks(config.model);
     responder.selector = make_selector(config.model);
+    auto web = search::make_web(config.search);
+    responder.web = &web;
+    responder.digester = make_digester(config.model);
     // The addressee prior as live: the fitted models copied above, else its hand-set weights.
     feedback::Feedback feedback(config.feedback, config.chat, *store, make_judge(config.model),
                                 [&tasks](Task<> task) { tasks.spawn(std::move(task)); });

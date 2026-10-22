@@ -31,6 +31,7 @@
 #include <lilia/onebot/session.h>
 #include <lilia/replay.h>
 #include <lilia/retrieval/retriever.h>
+#include <lilia/search/search.h>
 #include <lilia/sticker/sticker.h>
 #include <lilia/store/store.h>
 
@@ -53,6 +54,7 @@ void print_usage(FILE *output) {
                "       lilia expressions --rejected | --rescue <review id> | --check <id> | --uncheck <id>\n"
                "       lilia jargon [--limit <n>] | --set <term> <meaning> | --delete <term>\n"
                "       lilia retrieval [--query <text>]... [--labels <labels.json>] [--db <lilia.db>] [--config <path>]\n"
+               "       lilia web-search <query> [--config <path>]\n"
                "       lilia stickers --db <copy.db> [--retag [--gifs] [--prompt <sticker.md>] [--limit <n>]]\n"
                "                      [--apply-from <retagged.db>] [--learn-usage] [--forget-group <id>] [--config <path>]\n"
                "       lilia feedback [--backfill [--days <n>]] [--eval] [--report [--days <n>]] [--import-manual <labels.json>]\n"
@@ -610,6 +612,32 @@ Task<int> run_feedback(const Config &config, std::optional<std::filesystem::path
     co_return 0;
 }
 
+/// `lilia web-search <query>`: asks every configured search engine (each,
+/// not just until one answers) and prints what it found and how fast.
+Task<int> run_web_search(const Config &config, std::string query) {
+    if (config.search.engines.empty()) {
+        std::fputs("no search.engines configured\n", stderr);
+        co_return 1;
+    }
+    for (const auto &engine_config : config.search.engines) {
+        auto engine = search::make_engine(engine_config);
+        const auto started = std::chrono::steady_clock::now();
+        const auto hits = co_await engine->search(query, config.search.results);
+        const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+        if (hits.has_error()) {
+            std::printf("%s: failed after %lld ms: %s\n", engine_config.kind.c_str(), static_cast<long long>(took),
+                        hits.error().message().c_str());
+            continue;
+        }
+        std::printf("%s: %zu result(s) in %lld ms\n", engine_config.kind.c_str(), hits->size(), static_cast<long long>(took));
+        for (const auto &hit : *hits) {
+            std::printf("  %s (%s %s) %zu bytes\n    %s\n", hit.title.c_str(), hit.site.c_str(), hit.date.c_str(), hit.text.size(),
+                        hit.url.c_str());
+        }
+    }
+    co_return 0;
+}
+
 Task<int> run_retrieval(const Config &config, std::filesystem::path database, std::vector<std::string> queries,
                         std::optional<std::filesystem::path> labels) {
     auto store = store::Store::open(database);
@@ -671,11 +699,14 @@ Task<int> run_app(const Config &config) {
         k_planner_turn_seconds);
 
     lighter::TaskGroup tasks(lighter::EventLoop::current());
-    chat::Responder responder(config, *store, make_planner(config.model), make_searcher(config.model), make_writer(config.model),
+    chat::Responder responder(config, *store, make_planner(config.model), make_searcher(config), make_writer(config.model),
                               data_dir / "persona.md", [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
     responder.writer_fallbacks = make_writer_fallbacks(config.model);
     responder.planner_fallbacks = make_planner_fallbacks(config.model);
     responder.selector = make_selector(config.model);
+    auto web = search::make_web(config.search);
+    responder.web = &web;
+    responder.digester = make_digester(config.model);
     // Only Claude needs asking to cache, and only its cache needs keeping.
     if (config.model.cache_keepalive_minutes > 0 && config.model.planner_model.starts_with("claude"))
         responder.warmer = make_warmer(config.model);
@@ -762,6 +793,7 @@ int main(int argc, char **argv) {
     usize limit = 100;
     bool check_only = false;
     bool retrieval_check = false;
+    std::optional<std::string> web_query;
     std::vector<std::string> queries;
     std::optional<std::filesystem::path> database_path;
     std::optional<std::filesystem::path> labels_path;
@@ -790,6 +822,9 @@ int main(int argc, char **argv) {
     } else if (argc > 1 && std::string_view(argv[1]) == "retrieval") {
         retrieval_check = true;
         first = 2;
+    } else if (argc > 2 && std::string_view(argv[1]) == "web-search") {
+        web_query = argv[2];
+        first = 3;
     } else if (argc > 1 && std::string_view(argv[1]) == "feedback") {
         feedback_tool = true;
         first = 2;
@@ -925,7 +960,7 @@ int main(int argc, char **argv) {
     // fall through to it (a tool run with the live config would join the
     // groups and migrate the live database).
     const bool subcommand = argc > 1 && !std::string_view(argv[1]).starts_with('-');
-    const bool tool = replay || learn_log || learn_history || review || retrieval_check || sticker_tool || feedback_tool;
+    const bool tool = replay || learn_log || learn_history || review || retrieval_check || web_query || sticker_tool || feedback_tool;
     if (subcommand && !tool) {
         log::error("unhandled subcommand {}", argv[1]);
         return 2;
@@ -945,6 +980,7 @@ int main(int argc, char **argv) {
         learn_history   ? run_learn_history(*config, history_groups, history_count) :
         review          ? review_expressions(*config, apply, keep) :
         retrieval_check ? run_retrieval(*config, database_path.value_or(database), queries, labels_path) :
+        web_query       ? run_web_search(*config, *web_query) :
         sticker_tool    ? run_stickers(*config, database_path, stickers) :
         feedback_tool   ? run_feedback(*config, database_path, database, feedback_options) :
                           run_app(*config),

@@ -163,6 +163,14 @@ void test_config() {
                 opencode->model.planner_fallbacks[0].provider == "opencode",
             "an endpoint may be OpenCode");
     require(parse_config(R"({"model": {"provider": "openai"}})").has_error(), "an unknown provider is refused");
+    require(parsed->search.engines.empty() && parsed->search.hosted_fallback, "by default only the hosted search");
+    auto search = parse_config(R"({"model": {"helper_fallbacks": [{"model": "deepseek-flash"}]},
+                                   "search": {"engines": [{"kind": "deepseek", "api_key": "$DEEPSEEK_API_KEY"}, {"kind": "exa"}],
+                                              "results": 3, "hosted": {"base_url": "https://api.deepseek.com/anthropic"}}})");
+    require(search.has_value() && search->search.engines.size() == 2 && search->search.results == 3 &&
+                search->model.helper_fallbacks.size() == 1,
+            "engines, hosted search and helper fallbacks parse");
+    require(parse_config(R"({"search": {"engines": [{"kind": "bing"}]}})").has_error(), "an unknown engine is refused");
     require(parse_config(R"({"model": {"writer_fallbacks": [{"model": "m", "provider": "x"}]}})").has_error(), "a fallback's too");
 
     set_env("LILIA_TEST_KEY", "sk-test");

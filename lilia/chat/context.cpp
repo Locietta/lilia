@@ -320,6 +320,28 @@ provider::History build_search_history(std::string_view query, i64 now, i32 utc_
     return history;
 }
 
+provider::History build_digest_history(std::string_view query, const std::vector<search::Hit> &hits, i64 now, i32 utc_offset_minutes) {
+    // An engine's text per page is a summary or excerpts of up to ~800
+    // characters; more than that is page clutter.
+    constexpr usize k_hit_bytes = 2'400;
+    provider::History history;
+    provider::append_system(history,
+                            std::format("你是搜索助手。现在是 {}。下面是搜索引擎找到的资料，用三四句中文客观总结和要查的事有关的要点"
+                                        "（发生了什么、什么时候、关键细节和争议），不评论，不用 Markdown。只说资料里有的；"
+                                        "资料回答不了就直说查不到。",
+                                        format_local_time(now, utc_offset_minutes)));
+    std::string found = std::format("要查的：{}\n\n搜到的资料：", query);
+    for (usize i = 0; i < hits.size(); ++i) {
+        const auto &hit = hits[i];
+        std::string source = hit.site;
+        if (!hit.date.empty()) source += (source.empty() ? "" : "，") + hit.date;
+        found += std::format("\n\n{}. {}{}\n{}", i + 1, hit.title, source.empty() ? "" : "（" + source + "）",
+                             bounded_utf8(hit.text, k_hit_bytes));
+    }
+    provider::append_user(history, std::move(found));
+    return history;
+}
+
 std::string_view search_rule(bool enabled) {
     if (!enabled) return "";
     return "- 有人提到具体的新闻、发布、事件、数据或者说法，她不确定真假、不了解细节，或者被问到要查才知道的事（天气、价格、时间、"

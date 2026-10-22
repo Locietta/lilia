@@ -6,7 +6,8 @@ ConditionPathExists=%h/.config/lilia/config.json
 
 [Service]
 Type=simple
-# Holds LILIA_ONEBOT_TOKEN and DEEPSEEK_API_KEY; mode 600.
+# Holds LILIA_ONEBOT_TOKEN and the model and search API keys the config
+# names (DEEPSEEK_API_KEY, ...); mode 600.
 EnvironmentFile=%h/.config/lilia/secrets.env
 ExecStart=%h/services/lilia/bin/current --config %h/.config/lilia/config.json
 Restart=on-failure

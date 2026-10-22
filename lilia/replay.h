@@ -13,10 +13,15 @@
 namespace lilia {
 
 /// Model clients, Anthropic-compatible or OpenCode by each endpoint's
-/// `provider`. The planner must call a tool; the searcher
-/// uses the planner's model with the hosted web_search tool.
+/// `provider`. The planner must call a tool. The roles on `base_url` (vision,
+/// learner, judge, summarizer, digester) have `model.helper_fallbacks`
+/// behind them.
 provider::Provider make_planner(const ModelConfig &model);
-provider::Provider make_searcher(const ModelConfig &model);
+/// Searches with its host's own web_search tool when no search engine found
+/// anything (`search.hosted`, else the helper model on `base_url`).
+provider::Provider make_searcher(const Config &config);
+/// Sums up what the search engines found (the helper model).
+provider::Provider make_digester(const ModelConfig &model);
 provider::Provider make_writer(const ModelConfig &model);
 std::vector<chat::Responder::NamedProvider> make_writer_fallbacks(const ModelConfig &model);
 /// Planner backups: the planner's tool forcing and token limit, each on its

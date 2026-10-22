@@ -106,7 +106,8 @@ WRITER_TIMEOUT = 2
 
 def start_model_server():
     # "opencode": (model, session, user agent) of each call on OpenCode's route.
-    state = {"bodies": [], "errors": [], "gets": [], "opencode": []}
+    # "searches": (path, auth header, body) of each search engine request.
+    state = {"bodies": [], "errors": [], "gets": [], "opencode": [], "searches": []}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -122,6 +123,18 @@ def start_model_server():
             self.wfile.write(PNG_BYTES)
 
         def do_POST(self):
+            if self.path in ("/v1/tools/search", "/search"):
+                # Stands in for DeepSeek's, Tavily's and Exa's search APIs.
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                auth = self.headers["authorization"] or self.headers["x-api-key"]
+                state["searches"].append((self.path, auth, body))
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps(search_answer(self.path, self.headers)).encode()
+                )
+                return
             try:
                 assert self.path in ("/v1/messages", "/anthropic/v1/messages"), (
                     f"unexpected path {self.path}"
@@ -269,6 +282,38 @@ def planner_answer(body):
             *message_end("tool_use", 3),
         ]
     )
+
+
+def search_answer(path, headers):
+    """One result in the shape of the engine asked: DeepSeek by its path, Exa
+    by its x-api-key header, else Tavily."""
+    if path == "/v1/tools/search":
+        return {
+            "results": [
+                {
+                    "title": "深度求索搜索",
+                    "url": "https://www.example.com/ds",
+                    "summary": "摘要",
+                    "site_name": "示例",
+                    "date": "2026-10-20T00:00:00+00:00",
+                }
+            ]
+        }
+    if headers["x-api-key"]:
+        return {
+            "results": [
+                {
+                    "title": "Exa result",
+                    "url": "https://example.net/exa",
+                    "highlights": ["a passage"],
+                }
+            ]
+        }
+    return {
+        "results": [
+            {"title": "Tavily result", "url": "https://example.org/t", "content": "c"}
+        ]
+    }
 
 
 def has_image(body):
@@ -1134,3 +1179,66 @@ def test_replay_segments(tmp_path):
     assert (
         len(images) == 1 and base64.b64decode(images[0]["source"]["data"]) == PNG_BYTES
     ), "her picture, archived from beside the log"
+
+
+def test_web_search(tmp_path):
+    """`lilia web-search` asks every configured engine over HTTP, each in its
+    own request format and auth header, and prints what each found."""
+    model, model_state = start_model_server()
+    root = f"http://127.0.0.1:{model.server_port}"
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "model": {"api_key": "$LILIA_TEST_KEY"},
+                "search": {
+                    "engines": [
+                        {"kind": "deepseek", "api_key": "$LILIA_TEST_KEY", "url": root},
+                        {"kind": "tavily", "api_key": "tvly-test", "url": root},
+                        {"kind": "exa", "api_key": "exa-test", "url": root},
+                    ],
+                    "results": 3,
+                },
+                "data_dir": str(tmp_path / "data"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    if os.name != "nt":
+        config.chmod(0o600)  # literal keys need a private file
+    env = dict(os.environ, LILIA_TEST_KEY=API_KEY)
+    try:
+        ran = subprocess.run(
+            [
+                str(find_binary()),
+                "web-search",
+                "hangzhou weather",
+                "--config",
+                str(config),
+            ],
+            env=env,
+            capture_output=True,
+            timeout=60,
+        )
+    finally:
+        model.shutdown()
+    stdout = ran.stdout.decode("utf-8", errors="replace")
+    stderr = ran.stderr.decode("utf-8", errors="replace")
+    assert ran.returncode == 0, f"{stdout}\n{stderr}"
+    assert [(path, auth) for path, auth, _ in model_state["searches"]] == [
+        ("/v1/tools/search", f"Bearer {API_KEY}"),
+        ("/search", "Bearer tvly-test"),
+        ("/search", "exa-test"),
+    ], model_state["searches"]
+    deepseek, tavily, exa = (body for _, _, body in model_state["searches"])
+    assert deepseek == {"query": "hangzhou weather", "count": 3}, deepseek
+    assert tavily["max_results"] == 3 and tavily["search_depth"] == "basic", tavily
+    assert exa["numResults"] == 3 and exa["contents"]["highlights"], exa
+    assert (
+        "deepseek: 1 result(s)" in stdout and "深度求索搜索 (示例 2026-10-20)" in stdout
+    ), stdout
+    assert "tavily: 1 result(s)" in stdout and "Tavily result (example.org" in stdout, (
+        stdout
+    )
+    assert "exa: 1 result(s)" in stdout and "https://example.net/exa" in stdout, stdout
+    assert API_KEY not in stdout + stderr, "keys are never printed"

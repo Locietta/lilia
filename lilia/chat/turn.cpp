@@ -112,14 +112,43 @@ std::string jargon_notes(Responder *r, const store::ChatKey &chat, const std::ve
                                    r->config.learning.jargon_matches);
 }
 
-/// The planner's search_web tool: a call with only the provider-hosted
-/// web_search tool, summarised in a few sentences; empty on failure.
+/// The planner's search_web tool: what the search engines found, summed up
+/// in a few sentences by the helper model; when they found nothing (or the
+/// summing up failed), a model searching with its host's own web_search
+/// tool. Empty when nothing was found.
 Task<std::string> search_web(Responder *r, store::ChatKey chat, ChatInfo info, std::string query) {
-    const auto search_history = build_search_history(query, r->now(), r->config.chat.utc_offset_minutes);
-    const std::vector<provider::ToolDefinition> search_tools{{.kind = provider::ToolKind::WEB_SEARCH, .name = "web_search"}};
+    const auto &config = r->config;
     std::string found;
-    if (const auto items = co_await call_model(r, r->searcher, r->config.model.helper(), "search", chat, search_history, search_tools)) {
-        found = clean_reply(final_text(*items), info, {}, 2'000);
+    if (r->web && !r->web->engines.empty()) {
+        const auto web = co_await r->web->search(query);
+        // Paid per call: each one goes in llm_calls, with no tokens.
+        for (const auto &attempt : web.attempts) {
+            if (attempt.error.empty()) {
+                log::info("{} search for {}: {} result(s) in {} ms", attempt.kind, describe(chat), attempt.hits, attempt.milliseconds);
+            } else {
+                log::warn("{} search for {} failed after {} ms: {}", attempt.kind, describe(chat), attempt.milliseconds, attempt.error);
+            }
+            if (auto recorded = r->store.add_llm_call({.time = r->now(),
+                                                       .chat = chat,
+                                                       .model = "search:" + attempt.kind,
+                                                       .stop = std::format("{} results", attempt.hits),
+                                                       .error = attempt.error});
+                recorded.has_error())
+                log::error("cannot record a search call: {}", recorded.error().message());
+        }
+        if (!web.hits.empty()) {
+            const auto digest = build_digest_history(query, web.hits, r->now(), config.chat.utc_offset_minutes);
+            auto &digester = r->digester ? *r->digester : r->searcher;
+            if (const auto items = co_await call_model(r, digester, config.model.helper(), "search", chat, digest, {}))
+                found = clean_reply(final_text(*items), info, {}, 2'000);
+        }
+    }
+    if (found.empty() && config.search.hosted_fallback) {
+        const auto search_history = build_search_history(query, r->now(), config.chat.utc_offset_minutes);
+        const std::vector<provider::ToolDefinition> search_tools{{.kind = provider::ToolKind::WEB_SEARCH, .name = "web_search"}};
+        const auto &model = config.search.hosted.model.empty() ? config.model.helper() : config.search.hosted.model;
+        if (const auto items = co_await call_model(r, r->searcher, model, "search", chat, search_history, search_tools))
+            found = clean_reply(final_text(*items), info, {}, 2'000);
     }
     log::info("{} searched the web for \"{}\": {} bytes", describe(chat), query, found.size());
     log::debug("search result: {}", found);

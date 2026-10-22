@@ -4,8 +4,10 @@
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <string>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 #include <glaze/json.hpp>
 
@@ -64,6 +66,20 @@ void expand_paths(Config &config) {
     }
 }
 
+/// Every secret setting, with its name for error messages.
+std::vector<std::pair<std::string *, std::string>> secret_fields(Config &config) {
+    std::vector<std::pair<std::string *, std::string>> fields{
+        {&config.onebot.access_token, "onebot.access_token"},     {&config.model.api_key, "model.api_key"},
+        {&config.model.writer_api_key, "model.writer_api_key"},   {&config.model.planner_api_key, "model.planner_api_key"},
+        {&config.search.hosted.api_key, "search.hosted.api_key"},
+    };
+    for (auto &fallback : config.model.writer_fallbacks) fields.emplace_back(&fallback.api_key, "model.writer_fallbacks.api_key");
+    for (auto &fallback : config.model.planner_fallbacks) fields.emplace_back(&fallback.api_key, "model.planner_fallbacks.api_key");
+    for (auto &fallback : config.model.helper_fallbacks) fields.emplace_back(&fallback.api_key, "model.helper_fallbacks.api_key");
+    for (auto &engine : config.search.engines) fields.emplace_back(&engine.api_key, "search.engines." + engine.kind + ".api_key");
+    return fields;
+}
+
 } // namespace
 
 Result<std::string> resolve_secret(std::string_view value, std::string_view field) {
@@ -88,10 +104,17 @@ Result<Config> parse_config(std::string_view text) {
     }
     const auto known_provider = [](const std::string &kind) { return kind == "anthropic" || kind == "opencode"; };
     const auto &model = config.model;
+    const auto known_fallbacks = [&](const std::vector<ModelFallback> &fallbacks) {
+        return std::ranges::all_of(fallbacks, [&](const ModelFallback &f) { return known_provider(f.provider); });
+    };
     if (!known_provider(model.provider) || !known_provider(model.writer_provider) || !known_provider(model.planner_provider) ||
-        !std::ranges::all_of(model.writer_fallbacks, [&](const ModelFallback &f) { return known_provider(f.provider); }) ||
-        !std::ranges::all_of(model.planner_fallbacks, [&](const ModelFallback &f) { return known_provider(f.provider); })) {
+        !known_fallbacks(model.writer_fallbacks) || !known_fallbacks(model.planner_fallbacks) || !known_fallbacks(model.helper_fallbacks) ||
+        !known_provider(config.search.hosted.provider)) {
         return lighter::outcome_error(Error::config("model providers must be \"anthropic\" or \"opencode\""));
+    }
+    for (const auto &engine : config.search.engines) {
+        if (engine.kind != "deepseek" && engine.kind != "tavily" && engine.kind != "exa")
+            return lighter::outcome_error(Error::config("search.engines: kind must be \"deepseek\", \"tavily\" or \"exa\""));
     }
     return config;
 }
@@ -104,51 +127,22 @@ Result<Config> load_config(const std::filesystem::path &path, bool resolve_secre
 
     auto config = parse_config(buffer.str());
     if (config.has_error()) return config;
+    const auto secrets = secret_fields(*config);
     if (!resolve_secrets) {
-        config->onebot.access_token.clear();
-        config->model.api_key.clear();
-        config->model.writer_api_key.clear();
-        config->model.planner_api_key.clear();
-        for (auto &fallback : config->model.writer_fallbacks) fallback.api_key.clear();
-        for (auto &fallback : config->model.planner_fallbacks) fallback.api_key.clear();
+        for (const auto &[secret, field] : secrets) secret->clear();
         expand_paths(*config);
         return config;
     }
 
     const auto literal = [](const std::string &secret) { return !secret.empty() && !is_reference(secret); };
-    if (literal(config->onebot.access_token) || literal(config->model.api_key) || literal(config->model.writer_api_key) ||
-        literal(config->model.planner_api_key) ||
-        std::ranges::any_of(config->model.writer_fallbacks, [&](const ModelFallback &f) { return literal(f.api_key); }) ||
-        std::ranges::any_of(config->model.planner_fallbacks, [&](const ModelFallback &f) { return literal(f.api_key); })) {
+    if (std::ranges::any_of(secrets, [&](const auto &entry) { return literal(*entry.first); })) {
         auto checked = check_private(path);
         if (checked.has_error()) return lighter::outcome_error(std::move(checked).error());
     }
-
-    auto token = resolve_secret(config->onebot.access_token, "onebot.access_token");
-    if (token.has_error()) return lighter::outcome_error(std::move(token).error());
-    config->onebot.access_token = *std::move(token);
-
-    auto key = resolve_secret(config->model.api_key, "model.api_key");
-    if (key.has_error()) return lighter::outcome_error(std::move(key).error());
-    config->model.api_key = *std::move(key);
-
-    auto writer_key = resolve_secret(config->model.writer_api_key, "model.writer_api_key");
-    if (writer_key.has_error()) return lighter::outcome_error(std::move(writer_key).error());
-    config->model.writer_api_key = *std::move(writer_key);
-
-    auto planner_key = resolve_secret(config->model.planner_api_key, "model.planner_api_key");
-    if (planner_key.has_error()) return lighter::outcome_error(std::move(planner_key).error());
-    config->model.planner_api_key = *std::move(planner_key);
-
-    for (auto &fallback : config->model.writer_fallbacks) {
-        auto fallback_key = resolve_secret(fallback.api_key, "model.writer_fallbacks.api_key");
-        if (fallback_key.has_error()) return lighter::outcome_error(std::move(fallback_key).error());
-        fallback.api_key = *std::move(fallback_key);
-    }
-    for (auto &fallback : config->model.planner_fallbacks) {
-        auto fallback_key = resolve_secret(fallback.api_key, "model.planner_fallbacks.api_key");
-        if (fallback_key.has_error()) return lighter::outcome_error(std::move(fallback_key).error());
-        fallback.api_key = *std::move(fallback_key);
+    for (const auto &[secret, field] : secrets) {
+        auto resolved = resolve_secret(*secret, field);
+        if (resolved.has_error()) return lighter::outcome_error(std::move(resolved).error());
+        *secret = *std::move(resolved);
     }
     if (config->model.api_key.empty()) {
         return lighter::outcome_error(Error::config("model.api_key is required", ErrorCode::AUTH_NOT_CONFIGURED));

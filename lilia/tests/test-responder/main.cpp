@@ -410,6 +410,97 @@ Task<> test_the_planner_searches() {
     co_await tasks.join();
 }
 
+/// A search engine answering from a script.
+struct FakeEngine {
+    std::optional<std::vector<search::Hit>> hits; ///< nullopt: fails
+    std::shared_ptr<std::vector<std::string>> queries = std::make_shared<std::vector<std::string>>();
+
+    Task<Result<std::vector<search::Hit>>> search(std::string query, usize) {
+        queries->push_back(std::move(query));
+        if (!hits) co_return lighter::outcome_error(Error::http_status(503, "", "down", ""));
+        co_return *hits;
+    }
+};
+
+Task<> test_the_planner_searches_engines() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    h.config.model.web_search = true;
+    FakeEngine engine{
+        .hits = std::vector<search::Hit>{
+            {.title = "西湖区天气", .url = "https://weather.example.com/xh", .site = "天气网", .date = "2026-10-03", .text = "午后小雨"}}};
+    const auto queries = engine.queries;
+    search::Web web;
+    web.engines.push_back({.kind = "deepseek", .engine = pro::make_proxy<search::EngineFacade, FakeEngine>(std::move(engine))});
+    h.responder->web = &web;
+    auto digester = std::make_shared<test::FakeProvider::State>();
+    digester->answer = [](const provider::History &history, const auto &tools) -> std::optional<std::vector<provider::OutputItem>> {
+        const auto asked = text_of(history.back());
+        if (!tools.empty() || !asked.contains("午后小雨") || !asked.contains("天气网，2026-10-03")) return std::nullopt;
+        return std::vector{test::text_answer("西湖区今天午后有小雨")};
+    };
+    h.responder->digester = test::fake_provider(digester);
+    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        std::string seen;
+        for (const auto &item : history) seen += text_of(item);
+        if (seen.contains("她回复了")) return analysed("答完了", test::tool_call("stay_silent", R"({"reason":"说完了"})"));
+        if (seen.contains("查到的：")) {
+            const auto target = line_number(history, "西湖区");
+            return analysed("查到了", test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","intent":"说有小雨"})"));
+        }
+        return analysed("先查", test::tool_call("search_web", R"({"query":"杭州西湖区今天下雨吗"})"));
+    };
+    h.writer->answer = [](const auto &,
+                          const std::vector<provider::ToolDefinition> &tools) -> std::optional<std::vector<provider::OutputItem>> {
+        if (!tools.empty()) return std::nullopt; // the hosted search must not run
+        return std::vector{test::text_answer("下午有点小雨")};
+    };
+    std::ignore = h.say(1, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 西湖区今天下雨吗")});
+    co_await h.responder->run_turn(k_chat);
+    require(*queries == std::vector<std::string>{"杭州西湖区今天下雨吗"}, "the engine gets the planner's query");
+    require(digester->requests.size() == 1, "what it found is summed up once");
+    std::string second;
+    for (const auto &item : h.planner->requests[1]) second += text_of(item);
+    require(second.contains("查到的：西湖区今天午后有小雨"), "the planner sees the summary");
+    require(text_of(h.writer->requests.back().back()).contains("西湖区今天午后有小雨"), "and so does the writer");
+    require(std::ranges::none_of(h.writer->tools, [](const auto &tools) { return !tools.empty(); }), "no hosted search");
+    co_await tasks.join();
+}
+
+Task<> test_search_falls_back() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    h.config.model.web_search = true;
+    search::Web web;
+    web.engines.push_back({.kind = "deepseek", .engine = pro::make_proxy<search::EngineFacade, FakeEngine>(FakeEngine{})});
+    h.responder->web = &web;
+    std::vector<std::string> receipts;
+    h.planner->answer = [&receipts](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) {
+            receipts.push_back(text_of(history.back()));
+            return analysed("算了", test::tool_call("stay_silent", R"({"reason":"查不到"})"));
+        }
+        return analysed("先查", test::tool_call("search_web", R"({"query":"今天的新闻"})"));
+    };
+    // The engine is down: the hosted search answers (the writer fake plays it).
+    h.writer->answer = [](const auto &,
+                          const std::vector<provider::ToolDefinition> &tools) -> std::optional<std::vector<provider::OutputItem>> {
+        if (!tools.empty() && tools.front().kind == provider::ToolKind::WEB_SEARCH) return std::vector{test::text_answer("托管搜到的")};
+        return std::nullopt;
+    };
+    std::ignore = h.say(1, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 今天有什么新闻")});
+    co_await h.responder->run_turn(k_chat);
+    require(receipts.size() == 1 && receipts.front().contains("查到的：托管搜到的"), "the engine failed: the hosted search answers");
+
+    // With the hosted search off nothing is found.
+    h.config.search.hosted_fallback = false;
+    receipts.clear();
+    std::ignore = h.say(2, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 再查查")});
+    co_await h.responder->run_turn(k_chat);
+    require(!receipts.empty() && receipts.back().contains("没查到"), "no engine, no hosted search: nothing found");
+    co_await tasks.join();
+}
+
 Task<> test_pokes_and_repeats() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
@@ -936,6 +1027,8 @@ int main() {
                            &test_conversations_go_on,
                            &test_history_survives_many_turns,
                            &test_the_planner_searches,
+                           &test_the_planner_searches_engines,
+                           &test_search_falls_back,
                            &test_pokes_and_repeats,
                            &test_stickers,
                            &test_several_calls_a_round,

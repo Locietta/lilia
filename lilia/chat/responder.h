@@ -27,6 +27,7 @@
 #include <lilia/sticker/sticker.h>
 #include <lilia/onebot/session.h>
 #include <lilia/provider/provider.h>
+#include <lilia/search/search.h>
 #include <lilia/store/store.h>
 
 namespace lilia::chat {
@@ -159,8 +160,15 @@ struct Responder {
     const Config &config;
     store::Store &store;
     provider::Provider planner;
+    /// Searches with its host's own web_search tool, when the engines found
+    /// nothing (`search.hosted_fallback`).
     provider::Provider searcher;
     provider::Provider writer;
+    /// The search engines search_web asks first; null or empty: only the
+    /// hosted search.
+    search::Web *web = nullptr;
+    /// Sums up what the engines found; unset: the searcher.
+    std::optional<provider::Provider> digester;
     /// Tried in order when `writer` fails or returns nothing.
     struct NamedProvider {
         std::string model;

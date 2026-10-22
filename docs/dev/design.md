@@ -291,10 +291,28 @@ Model calls (2026-10-11):
   but refuses a call without `x-opencode-session`. Every call carries its
   conversation (`provider::CallContext`): a hash of the chat key
   (`session_id()` in `calls.h`), stable across restarts and without the QQ
-  number. Its hosted `web_search` does nothing, so search stays on another
-  `base_url`.
+  number. Its hosted `web_search` does nothing (see web search below).
 - A `retry-after` over 10 s (a used-up subscription window) is not waited out;
   the call fails and the fallbacks answer.
+- The roles on `base_url` (learning, judging, summaries, facts, pictures, the
+  search digest) have `model.helper_fallbacks` behind them (2026-10-22):
+  `provider::Chain` (`provider/fallback.*`) is itself a provider that tries
+  each in turn, keeping an attempt's output until it succeeds. A primary that
+  hangs instead of failing still uses up the call's deadline.
+
+Web search (2026-10-22): `search_web` no longer depends on the API host. The
+engines in `search.engines` (`search/`: DeepSeek's `/v1/tools/search`,
+Tavily, Exa; one JSON POST each) are asked in order, the first with results
+answering, and each call is recorded in `llm_calls` as `search:<kind>` with no
+tokens (they are paid per call). The helper model (`Responder::digester`) sums
+up the results (title, site, date and each engine's summary or excerpts) in
+three or four sentences, the same receipt as before, so the planner's prompt
+is unchanged. When no engine found anything, or the summing up failed, the old
+path runs if `search.hosted_fallback`: a model with only its host's hosted
+`web_search` tool, on `search.hosted` (DeepSeek's or Claude's endpoint; not
+OpenCode). That path costs tens of thousands of input tokens a search with
+DeepSeek; five engine summaries come to about 2–3k. `lilia web-search <query>`
+asks every configured engine and prints what each found.
 
 ## Roadmap
 

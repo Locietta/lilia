@@ -23,7 +23,16 @@
     "thinking": false,
     // Describes images and stickers of allowed chats ("" turns it off).
     "vision_model": "deepseek-flash",
+    // Lets the planner look things up online (see "search").
     "web_search": true
+  },
+  "search": {
+    // Asked in order; the first with results answers ("deepseek", "tavily", "exa").
+    "engines": [{ "kind": "deepseek", "api_key": "$DEEPSEEK_API_KEY" }],
+    "results": 5,
+    // When no engine found anything: a model with its host's own web_search
+    // tool, on "hosted" (empty base_url: model.base_url; OpenCode has none).
+    "hosted_fallback": true
   },
   "chat": {
     // Only these groups are logged and answered.

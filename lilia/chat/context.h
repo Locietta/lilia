@@ -6,6 +6,7 @@
 
 #include <lilia/provider/common.h>
 #include <lilia/provider/history.h>
+#include <lilia/search/search.h>
 #include <lilia/store/store.h>
 
 namespace lilia::chat {
@@ -113,9 +114,14 @@ struct WriterInput {
     std::vector<provider::ImagePart> pictures;
 };
 
-/// The planner's web_search tool: one call with only the provider-hosted
-/// web_search tool, asked to summarise what it finds about `query`.
+/// search_web when no engine found anything: one call with only the
+/// provider-hosted web_search tool, asked to summarise what it finds about
+/// `query`.
 provider::History build_search_history(std::string_view query, i64 now, i32 utc_offset_minutes);
+
+/// search_web: the pages the engines found about `query`, numbered with
+/// their site and date, to be summed up in a few sentences.
+provider::History build_digest_history(std::string_view query, const std::vector<search::Hit> &hits, i64 now, i32 utc_offset_minutes);
 
 /// SYSTEM persona and rules; then the chat log as alternating turns (lilia's
 /// own lines are assistant turns; the last one ends a cached prefix); then a
