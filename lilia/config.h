@@ -26,6 +26,9 @@ struct ModelFallback {
     std::string model;
     std::string base_url; ///< empty means ModelConfig::base_url
     std::string api_key;  ///< secret; empty means ModelConfig::api_key
+    /// What `base_url` serves (see ModelConfig::provider); used only with
+    /// this fallback's own `base_url`.
+    std::string provider = "anthropic";
     bool bearer = false;
     std::string thinking_off; ///< empty means "disabled"
     /// Thinking with this effort ("low", "medium", "high"); unset: as the
@@ -35,6 +38,12 @@ struct ModelFallback {
 
 struct ModelConfig {
     std::string base_url = "https://api.deepseek.com/anthropic";
+    /// What `base_url` serves: "anthropic", an Anthropic-compatible Messages
+    /// API, or "opencode", OpenCode Go with `base_url` its API root
+    /// ("https://opencode.ai/inference/go"), which needs a conversation id
+    /// on every call. The planner, the writer and the fallbacks with an
+    /// endpoint of their own say it for theirs.
+    std::string provider = "anthropic";
     std::string model = "deepseek-flash";
     std::string api_key; ///< secret; usually "$DEEPSEEK_API_KEY"
     u32 max_tokens = 2048;
@@ -55,7 +64,8 @@ struct ModelConfig {
     /// Optional separate endpoint for the writer (`model`), e.g. MiniMax for
     /// style while the planner stays on `base_url`. Empty means the same.
     std::string writer_base_url;
-    std::string writer_api_key; ///< secret; e.g. "$MINIMAX_API_KEY"
+    std::string writer_provider = "anthropic"; ///< like `provider`, for `writer_base_url`
+    std::string writer_api_key;                ///< secret; e.g. "$MINIMAX_API_KEY"
     /// Send the writer key as "Authorization: Bearer" instead of x-api-key
     /// (some gateways want that).
     bool writer_bearer = false;
@@ -66,7 +76,8 @@ struct ModelConfig {
     /// means `base_url`. Search, vision and learning stay on `base_url`
     /// (see helper_model).
     std::string planner_base_url;
-    std::string planner_api_key; ///< secret
+    std::string planner_provider = "anthropic"; ///< like `provider`, for `planner_base_url`
+    std::string planner_api_key;                ///< secret
     bool planner_bearer = false;
     std::string planner_thinking_off; ///< like writer_thinking_off
     /// Force a tool call with tool_choice "any". Off by default: the planner

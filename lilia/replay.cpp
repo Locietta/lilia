@@ -26,6 +26,7 @@
 #include <lilia/onebot/message.h>
 #include <lilia/onebot/session.h>
 #include <lilia/provider/anthropic.h>
+#include <lilia/provider/opencode.h>
 #include <lilia/store/store.h>
 
 namespace lilia {
@@ -124,55 +125,63 @@ std::string clock(i64 t) { return std::format("{:02}:{:02}", t / 60, t % 60); }
 
 namespace {
 
+/// The client for what an endpoint serves (ModelConfig::provider).
+provider::Provider make_provider(const std::string &kind, anthropic::ClientOptions options) {
+    if (kind == "opencode") return opencode::make_client(std::move(options));
+    return pro::make_proxy<provider::ProviderFacade, anthropic::Client>(std::move(options));
+}
+
 /// Claude caches only when asked; `cache` false for prompts that are never
 /// sent twice, where a cache write only costs more.
-provider::Provider make_client(const ModelConfig &model, const std::string &base_url, const std::string &api_key, const std::string &name,
-                               u32 max_tokens, bool require_tool = false, bool bearer = false, const std::string &thinking_off = {},
-                               bool cache = true, const std::optional<std::string> &effort = {}) {
-    return pro::make_proxy<provider::ProviderFacade, anthropic::Client>(anthropic::ClientOptions{
-        .auth = provider::api_key_auth(api_key, bearer),
-        .base_url = base_url,
-        .model = name,
-        .reasoning_effort = effort ? effort : model.reasoning_effort,
-        .disable_thinking = !model.thinking,
-        .thinking_off = thinking_off.empty() ? "disabled" : thinking_off,
-        .require_tool = require_tool,
-        .max_tokens = max_tokens,
-        .prompt_cache = cache && name.starts_with("claude"),
-    });
+provider::Provider make_client(const ModelConfig &model, const std::string &kind, const std::string &base_url, const std::string &api_key,
+                               const std::string &name, u32 max_tokens, bool require_tool = false, bool bearer = false,
+                               const std::string &thinking_off = {}, bool cache = true, const std::optional<std::string> &effort = {}) {
+    return make_provider(kind, anthropic::ClientOptions{
+                                   .auth = provider::api_key_auth(api_key, bearer),
+                                   .base_url = base_url,
+                                   .model = name,
+                                   .reasoning_effort = effort ? effort : model.reasoning_effort,
+                                   .disable_thinking = !model.thinking,
+                                   .thinking_off = thinking_off.empty() ? "disabled" : thinking_off,
+                                   .require_tool = require_tool,
+                                   .max_tokens = max_tokens,
+                                   .prompt_cache = cache && name.starts_with("claude"),
+                               });
 }
 
 } // namespace
 
 provider::Provider make_planner(const ModelConfig &model) {
     const bool own = !model.planner_base_url.empty();
-    return make_client(model, own ? model.planner_base_url : model.base_url, own ? model.planner_api_key : model.api_key,
-                       model.planner_model, model.planner_max_tokens, model.planner_force_tool, own && model.planner_bearer,
-                       own ? model.planner_thinking_off : std::string(), true, model.planner_reasoning_effort);
+    return make_client(model, own ? model.planner_provider : model.provider, own ? model.planner_base_url : model.base_url,
+                       own ? model.planner_api_key : model.api_key, model.planner_model, model.planner_max_tokens, model.planner_force_tool,
+                       own && model.planner_bearer, own ? model.planner_thinking_off : std::string(), true, model.planner_reasoning_effort);
 }
 
 provider::Provider make_selector(const ModelConfig &model) {
     const bool own = !model.planner_base_url.empty();
-    return make_client(model, own ? model.planner_base_url : model.base_url, own ? model.planner_api_key : model.api_key,
-                       model.planner_model, model.planner_max_tokens, true, own && model.planner_bearer,
-                       own ? model.planner_thinking_off : std::string(), false, model.planner_reasoning_effort);
+    return make_client(model, own ? model.planner_provider : model.provider, own ? model.planner_base_url : model.base_url,
+                       own ? model.planner_api_key : model.api_key, model.planner_model, model.planner_max_tokens, true,
+                       own && model.planner_bearer, own ? model.planner_thinking_off : std::string(), false,
+                       model.planner_reasoning_effort);
 }
 
 provider::Provider make_warmer(const ModelConfig &model) {
     // The planner's request but one output token: max_tokens is not part of
     // what the cache matches; tool_choice and thinking are, so they stay.
     const bool own = !model.planner_base_url.empty();
-    return make_client(model, own ? model.planner_base_url : model.base_url, own ? model.planner_api_key : model.api_key,
-                       model.planner_model, 1, model.planner_force_tool, own && model.planner_bearer,
-                       own ? model.planner_thinking_off : std::string(), true, model.planner_reasoning_effort);
+    return make_client(model, own ? model.planner_provider : model.provider, own ? model.planner_base_url : model.base_url,
+                       own ? model.planner_api_key : model.api_key, model.planner_model, 1, model.planner_force_tool,
+                       own && model.planner_bearer, own ? model.planner_thinking_off : std::string(), true, model.planner_reasoning_effort);
 }
 
 std::vector<chat::Responder::NamedProvider> make_planner_fallbacks(const ModelConfig &model) {
     std::vector<chat::Responder::NamedProvider> fallbacks;
     for (const auto &fallback : model.planner_fallbacks) {
+        const bool own = !fallback.base_url.empty();
         fallbacks.push_back({
             .model = fallback.model,
-            .provider = make_client(model, fallback.base_url.empty() ? model.base_url : fallback.base_url,
+            .provider = make_client(model, own ? fallback.provider : model.provider, own ? fallback.base_url : model.base_url,
                                     fallback.api_key.empty() ? model.api_key : fallback.api_key, fallback.model, model.planner_max_tokens,
                                     model.planner_force_tool, !fallback.api_key.empty() && fallback.bearer, fallback.thinking_off, true,
                                     fallback.reasoning_effort),
@@ -182,60 +191,65 @@ std::vector<chat::Responder::NamedProvider> make_planner_fallbacks(const ModelCo
 }
 
 provider::Provider make_vision(const ModelConfig &model) {
-    return make_client(model, model.base_url, model.api_key, model.vision_model, 400);
+    return make_client(model, model.provider, model.base_url, model.api_key, model.vision_model, 400);
 }
 
 provider::Provider make_learner(const ModelConfig &model) {
-    return make_client(model, model.base_url, model.api_key, model.helper(), 1'000, true);
+    return make_client(model, model.provider, model.base_url, model.api_key, model.helper(), 1'000, true);
 }
 
 provider::Provider make_judge(const ModelConfig &model) {
     // A verdict for each of up to 60 lines does not fit the learner's 1000 tokens.
-    return make_client(model, model.base_url, model.api_key, model.helper(), 6'000, true);
+    return make_client(model, model.provider, model.base_url, model.api_key, model.helper(), 6'000, true);
 }
 
 provider::Provider make_summarizer(const ModelConfig &model) {
     // A window of 40 to 80 lines with pictures and her stances ran past the
     // learner's 1000 tokens, and the cut tool call failed to parse.
-    return make_client(model, model.base_url, model.api_key, model.helper(), 2'000, true);
+    return make_client(model, model.provider, model.base_url, model.api_key, model.helper(), 2'000, true);
 }
 
 provider::Provider make_searcher(const ModelConfig &model) {
-    return make_client(model, model.base_url, model.api_key, model.helper(), 1'200);
+    return make_client(model, model.provider, model.base_url, model.api_key, model.helper(), 1'200);
 }
 
 provider::Provider make_writer(const ModelConfig &model) {
-    return pro::make_proxy<provider::ProviderFacade, anthropic::Client>(anthropic::ClientOptions{
-        .auth = provider::api_key_auth(model.writer_api_key.empty() ? model.api_key : model.writer_api_key,
-                                       !model.writer_api_key.empty() && model.writer_bearer),
-        .base_url = model.writer_base_url.empty() ? model.base_url : model.writer_base_url,
-        .model = model.model,
-        .reasoning_effort = model.writer_reasoning_effort ? model.writer_reasoning_effort : model.reasoning_effort,
-        .disable_thinking = !model.thinking,
-        .thinking_off = model.writer_thinking_off.empty() ? "disabled" : model.writer_thinking_off,
-        .temperature = model.writer_temperature,
-        .max_tokens = model.max_tokens,
-        .prompt_cache = model.model.starts_with("claude"),
-    });
+    const bool own = !model.writer_base_url.empty();
+    return make_provider(own ? model.writer_provider : model.provider,
+                         anthropic::ClientOptions{
+                             .auth = provider::api_key_auth(model.writer_api_key.empty() ? model.api_key : model.writer_api_key,
+                                                            !model.writer_api_key.empty() && model.writer_bearer),
+                             .base_url = own ? model.writer_base_url : model.base_url,
+                             .model = model.model,
+                             .reasoning_effort = model.writer_reasoning_effort ? model.writer_reasoning_effort : model.reasoning_effort,
+                             .disable_thinking = !model.thinking,
+                             .thinking_off = model.writer_thinking_off.empty() ? "disabled" : model.writer_thinking_off,
+                             .temperature = model.writer_temperature,
+                             .max_tokens = model.max_tokens,
+                             .prompt_cache = model.model.starts_with("claude"),
+                         });
 }
 
 std::vector<chat::Responder::NamedProvider> make_writer_fallbacks(const ModelConfig &model) {
     std::vector<chat::Responder::NamedProvider> fallbacks;
     for (const auto &fallback : model.writer_fallbacks) {
+        const bool own = !fallback.base_url.empty();
         fallbacks.push_back({
             .model = fallback.model,
-            .provider = pro::make_proxy<provider::ProviderFacade, anthropic::Client>(anthropic::ClientOptions{
-                .auth = provider::api_key_auth(fallback.api_key.empty() ? model.api_key : fallback.api_key,
-                                               !fallback.api_key.empty() && fallback.bearer),
-                .base_url = fallback.base_url.empty() ? model.base_url : fallback.base_url,
-                .model = fallback.model,
-                .reasoning_effort = fallback.reasoning_effort ? fallback.reasoning_effort : model.reasoning_effort,
-                .disable_thinking = !model.thinking,
-                .thinking_off = fallback.thinking_off.empty() ? "disabled" : fallback.thinking_off,
-                .temperature = model.writer_temperature,
-                .max_tokens = model.max_tokens,
-                .prompt_cache = fallback.model.starts_with("claude"),
-            }),
+            .provider =
+                make_provider(own ? fallback.provider : model.provider,
+                              anthropic::ClientOptions{
+                                  .auth = provider::api_key_auth(fallback.api_key.empty() ? model.api_key : fallback.api_key,
+                                                                 !fallback.api_key.empty() && fallback.bearer),
+                                  .base_url = own ? fallback.base_url : model.base_url,
+                                  .model = fallback.model,
+                                  .reasoning_effort = fallback.reasoning_effort ? fallback.reasoning_effort : model.reasoning_effort,
+                                  .disable_thinking = !model.thinking,
+                                  .thinking_off = fallback.thinking_off.empty() ? "disabled" : fallback.thinking_off,
+                                  .temperature = model.writer_temperature,
+                                  .max_tokens = model.max_tokens,
+                                  .prompt_cache = fallback.model.starts_with("claude"),
+                              }),
         });
     }
     return fallbacks;

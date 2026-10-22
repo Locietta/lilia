@@ -6,7 +6,7 @@
 NapCat (Podman, OneBot 11 ws server on 127.0.0.1:3001)
    │  forward websocket, Authorization: Bearer
    ▼
-net::WebSocket ── onebot::Session ── chat::Responder ── provider::anthropic::Client ── model API
+net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::Client (or opencode::) ── model API
                                           │
                                      store::Store (SQLite: messages, llm_calls)
 ```
@@ -284,6 +284,17 @@ Model calls (2026-10-11):
 - `chat.daily_token_budget` counts only calls made for chats.
   `learning.daily_token_budget` (rolling 24 h) holds back learning batches;
   learning from busy groups can no longer silence her.
+- Each endpoint (`base_url`, the planner's, the writer's, each fallback's)
+  names its `provider` (2026-10-22): `anthropic`, any Anthropic-compatible
+  Messages API, or `opencode`, OpenCode Go (`provider/opencode.*`). OpenCode
+  speaks the same Messages API on its `/anthropic` route, DeepSeek included,
+  but refuses a call without `x-opencode-session`. Every call carries its
+  conversation (`provider::CallContext`): a hash of the chat key
+  (`session_id()` in `calls.h`), stable across restarts and without the QQ
+  number. Its hosted `web_search` does nothing, so search stays on another
+  `base_url`.
+- A `retry-after` over 10 s (a used-up subscription window) is not waited out;
+  the call fails and the fallbacks answer.
 
 ## Roadmap
 

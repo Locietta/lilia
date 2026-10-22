@@ -155,6 +155,16 @@ void test_config() {
     auto typo = parse_config(R"({"chat": {"grups": []}})");
     require(typo.has_error(), "unknown keys must be rejected");
 
+    require(parsed->model.provider == "anthropic" && parsed->model.writer_provider == "anthropic", "endpoints are Anthropic by default");
+    auto opencode = parse_config(R"({"model": {"writer_base_url": "https://opencode.ai/inference/go", "writer_provider": "opencode",
+                                     "planner_fallbacks": [{"model": "deepseek-v4.1-flash", "base_url": "https://opencode.ai/inference/go",
+                                                            "provider": "opencode"}]}})");
+    require(opencode.has_value() && opencode->model.writer_provider == "opencode" &&
+                opencode->model.planner_fallbacks[0].provider == "opencode",
+            "an endpoint may be OpenCode");
+    require(parse_config(R"({"model": {"provider": "openai"}})").has_error(), "an unknown provider is refused");
+    require(parse_config(R"({"model": {"writer_fallbacks": [{"model": "m", "provider": "x"}]}})").has_error(), "a fallback's too");
+
     set_env("LILIA_TEST_KEY", "sk-test");
     auto resolved = resolve_secret("$LILIA_TEST_KEY", "model.api_key");
     require(resolved.has_value() && *resolved == "sk-test", "secret reference resolves");

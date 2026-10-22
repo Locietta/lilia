@@ -86,6 +86,13 @@ Result<Config> parse_config(std::string_view text) {
     if (config.memory.instruction_mode != "inline" && config.memory.instruction_mode != "field") {
         return lighter::outcome_error(Error::config("memory.instruction_mode must be \"inline\" or \"field\""));
     }
+    const auto known_provider = [](const std::string &kind) { return kind == "anthropic" || kind == "opencode"; };
+    const auto &model = config.model;
+    if (!known_provider(model.provider) || !known_provider(model.writer_provider) || !known_provider(model.planner_provider) ||
+        !std::ranges::all_of(model.writer_fallbacks, [&](const ModelFallback &f) { return known_provider(f.provider); }) ||
+        !std::ranges::all_of(model.planner_fallbacks, [&](const ModelFallback &f) { return known_provider(f.provider); })) {
+        return lighter::outcome_error(Error::config("model providers must be \"anthropic\" or \"opencode\""));
+    }
     return config;
 }
 

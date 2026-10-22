@@ -12,7 +12,8 @@
 
 namespace lilia {
 
-/// Anthropic-compatible clients. The planner must call a tool; the searcher
+/// Model clients, Anthropic-compatible or OpenCode by each endpoint's
+/// `provider`. The planner must call a tool; the searcher
 /// uses the planner's model with the hosted web_search tool.
 provider::Provider make_planner(const ModelConfig &model);
 provider::Provider make_searcher(const ModelConfig &model);

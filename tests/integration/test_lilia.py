@@ -105,7 +105,8 @@ WRITER_TIMEOUT = 2
 
 
 def start_model_server():
-    state = {"bodies": [], "errors": [], "gets": []}
+    # "opencode": (model, session, user agent) of each call on OpenCode's route.
+    state = {"bodies": [], "errors": [], "gets": [], "opencode": []}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -122,10 +123,19 @@ def start_model_server():
 
         def do_POST(self):
             try:
-                assert self.path == "/v1/messages", f"unexpected path {self.path}"
+                assert self.path in ("/v1/messages", "/anthropic/v1/messages"), (
+                    f"unexpected path {self.path}"
+                )
                 assert self.headers["x-api-key"] == API_KEY, "missing/wrong x-api-key"
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 state["bodies"].append(body)
+                if self.path.startswith("/anthropic/"):
+                    # OpenCode refuses a call without its conversation id.
+                    session = self.headers["x-opencode-session"]
+                    assert session, "missing x-opencode-session"
+                    state["opencode"].append(
+                        (body.get("model"), session, self.headers["user-agent"])
+                    )
             except AssertionError as error:
                 state["errors"].append(str(error))
                 self.send_error(500, str(error))
@@ -607,9 +617,22 @@ def test_reply_and_reconnect(tmp_path):
                 "model": {
                     "base_url": f"http://127.0.0.1:{model.server_port}",
                     "model": BROKEN_WRITER,
-                    "writer_fallbacks": [{"model": "fake-model"}],
+                    # The fallbacks stand in for OpenCode: same server, its route.
+                    "writer_fallbacks": [
+                        {
+                            "model": "fake-model",
+                            "base_url": f"http://127.0.0.1:{model.server_port}",
+                            "provider": "opencode",
+                        }
+                    ],
                     "planner_model": BROKEN_PLANNER,
-                    "planner_fallbacks": [{"model": "fake-model"}],
+                    "planner_fallbacks": [
+                        {
+                            "model": "fake-model",
+                            "base_url": f"http://127.0.0.1:{model.server_port}",
+                            "provider": "opencode",
+                        }
+                    ],
                     "helper_model": "fake-model",
                     "writer_timeout_seconds": WRITER_TIMEOUT,
                     "api_key": "$LILIA_TEST_KEY",
@@ -687,6 +710,15 @@ def test_reply_and_reconnect(tmp_path):
     assert learned_from == "1. 群友1: 别理我\n2. 群友1: 笑死 这也行", learned_from
     assert len(turns) == 4, (
         "a planner round, the broken writer, its fallback, and the round after the reply"
+    )
+    # Both planner fallbacks and the writer fallback went the OpenCode way,
+    # each with the group's conversation id: a hash, not the group number.
+    session = "lilia-" + hashlib.sha1(f"group:{GROUP}".encode()).hexdigest()[:16]
+    assert [(m, s) for m, s, _ in model_state["opencode"]] == [
+        ("fake-model", session)
+    ] * 3, model_state["opencode"]
+    assert all(ua.startswith("lilia/") for _, _, ua in model_state["opencode"]), (
+        "lilia names herself"
     )
     planner, broken, writer, follow_up = turns
     assert broken["model"] == BROKEN_WRITER and writer["model"] == "fake-model"
