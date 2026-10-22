@@ -302,9 +302,14 @@ Model calls (2026-10-11):
 
 Web search (2026-10-22): `search_web` no longer depends on the API host. The
 engines in `search.engines` (`search/`: DeepSeek's `/v1/tools/search`,
-Tavily, Exa; one JSON POST each) are asked in order, the first with results
-answering, and each call is recorded in `llm_calls` as `search:<kind>` with no
-tokens (they are paid per call). The helper model (`Responder::digester`) sums
+Tavily, Exa; one JSON POST each) are all asked at once, `search.results` of
+each (default 3), and merged: each engine's best first, a page two of them
+found once. They fail differently (2026-10-23, ten Chinese queries:
+DeepSeek's had the fresh Chinese news and posts but duplicates and stale
+pages, Exa's the official pages but less of what was posted this week), so
+one engine answering alone gave worse results on four of ten. Each call is
+recorded in `llm_calls` as `search:<kind>` with no tokens (they are paid per
+call). The helper model (`Responder::digester`) sums
 up the results (title, site, date and each engine's summary or excerpts) in
 three or four sentences, the same receipt as before, so the planner's prompt
 is unchanged. When no engine found anything, or the summing up failed, the old

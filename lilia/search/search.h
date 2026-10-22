@@ -71,8 +71,8 @@ struct Attempt {
     i64 milliseconds = 0;
 };
 
-/// What search_web looks things up with: the engines in order, the first
-/// with results answering.
+/// What search_web looks things up with: every engine at once, `results`
+/// of each, merged.
 struct Web {
     struct Named {
         std::string kind;
@@ -80,10 +80,14 @@ struct Web {
     };
 
     struct Found {
-        std::vector<Hit> hits; ///< empty: no engine found anything
-        std::vector<Attempt> attempts;
+        /// Each engine's best first, then their second best, ..., in the
+        /// engines' order; a page two of them found comes once. Empty: no
+        /// engine found anything.
+        std::vector<Hit> hits;
+        std::vector<Attempt> attempts; ///< one per engine, in order
     };
 
+    /// Asks every engine at once; one failing leaves the others' results.
     lighter::Task<Found> search(std::string query);
 
     std::vector<Named> engines;
@@ -102,6 +106,10 @@ lighter::Task<Result<std::string>> post_json(lighter::http::Client &http, std::s
 
 /// "https://www.example.com/a?b" -> "example.com".
 std::string host_of(std::string_view url);
+
+/// The same page, however an engine wrote its address: no scheme, "www.",
+/// fragment or trailing slash ("https://www.a.com/b/#1" -> "a.com/b").
+std::string page_key(std::string_view url);
 
 /// A search service: its codec, where it is and the headers it wants.
 struct JsonEngine {

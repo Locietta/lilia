@@ -73,6 +73,9 @@ void test_exa() {
 void test_host() {
     require(search::detail::host_of("https://www.example.com/a?b") == "example.com", "scheme, www and path go");
     require(search::detail::host_of("example.org") == "example.org", "a bare host stays");
+    require(search::detail::page_key("https://www.a.com/b/#1") == "a.com/b" && search::detail::page_key("http://a.com/b") == "a.com/b",
+            "one page however it is written");
+    require(search::detail::page_key("https://a.com/b?p=1") != search::detail::page_key("https://a.com/b?p=2"), "the query counts");
 }
 
 /// An engine answering from a script, counting its calls.
@@ -91,23 +94,35 @@ search::Engine scripted(std::shared_ptr<usize> calls, std::optional<std::vector<
     return pro::make_proxy<search::EngineFacade, ScriptedEngine>(ScriptedEngine{.calls = std::move(calls), .hits = std::move(hits)});
 }
 
-lighter::Task<> test_web_order() {
-    const std::vector<search::Hit> two{{.title = "a"}, {.title = "b"}};
+std::vector<std::string> titles(const std::vector<search::Hit> &hits) {
+    std::vector<std::string> out;
+    for (const auto &hit : hits) out.push_back(hit.title);
+    return out;
+}
+
+lighter::Task<> test_web_merge() {
     auto calls = std::make_shared<usize>(0);
-    search::Web web{.results = 1};
+    search::Web web{.results = 2};
     web.engines.push_back({.kind = "deepseek", .engine = scripted(calls, std::nullopt)});
     web.engines.push_back({.kind = "tavily", .engine = scripted(calls, std::vector<search::Hit>{})});
-    web.engines.push_back({.kind = "exa", .engine = scripted(calls, two)});
-    web.engines.push_back({.kind = "never", .engine = scripted(calls, two)});
+    web.engines.push_back({.kind = "exa",
+                           .engine = scripted(calls, std::vector<search::Hit>{{.title = "e1", .url = "https://www.a.com/x/#1"},
+                                                                              {.title = "e2", .url = "https://b.com/y"},
+                                                                              {.title = "e3", .url = "https://c.com/z"}})});
+    web.engines.push_back({.kind = "deepseek",
+                           .engine = scripted(calls, std::vector<search::Hit>{{.title = "d1", .url = "http://a.com/x"},
+                                                                              {.title = "d2", .url = "https://d.com/w"}})});
     const auto found = co_await web.search("q");
-    require(*calls == 3, "asks in order until one has results");
-    require(found.hits.size() == 1 && found.hits.front().title == "a", "the first with results answers, cut to `results`");
-    require(found.attempts.size() == 3 && !found.attempts[0].error.empty() && found.attempts[1].hits == 0 &&
-                found.attempts[1].error.empty() && found.attempts[2].hits == 2 && found.attempts[2].kind == "exa",
-            "every attempt is reported");
+    require(*calls == 4, "every engine is asked");
+    require(titles(found.hits) == std::vector<std::string>{"e1", "e2", "d2"},
+            "best of each first, `results` of each, a page found twice once: " + std::to_string(found.hits.size()));
+    require(found.attempts.size() == 4 && !found.attempts[0].error.empty() && found.attempts[1].hits == 0 &&
+                found.attempts[1].error.empty() && found.attempts[2].hits == 3 && found.attempts[3].kind == "deepseek",
+            "every engine's attempt is reported, failures too");
 
     search::Web empty{};
     empty.engines.push_back({.kind = "deepseek", .engine = scripted(calls, std::vector<search::Hit>{})});
+    empty.engines.push_back({.kind = "exa", .engine = scripted(calls, std::nullopt)});
     require((co_await empty.search("q")).hits.empty(), "no results anywhere: none");
 }
 
@@ -120,7 +135,7 @@ int main() {
         test_exa();
         test_host();
         lighter::EventLoop loop;
-        auto task = test_web_order();
+        auto task = test_web_merge();
         loop.schedule(task);
         loop.run();
         std::ignore = task.value();

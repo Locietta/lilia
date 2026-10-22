@@ -1,7 +1,9 @@
 #include "search.h"
 
 #include <chrono>
+#include <unordered_set>
 
+#include <lighter/async/runtime/when.h>
 #include <lighter/http/bound_client.h>
 
 namespace lilia::search {
@@ -37,6 +39,14 @@ std::string host_of(std::string_view url) {
     return std::string(url);
 }
 
+std::string page_key(std::string_view url) {
+    url = url.substr(0, url.find('#'));
+    if (const auto scheme = url.find("://"); scheme != std::string_view::npos) url.remove_prefix(scheme + 3);
+    if (url.starts_with("www.")) url.remove_prefix(4);
+    while (url.ends_with('/')) url.remove_suffix(1);
+    return std::string(url);
+}
+
 } // namespace detail
 
 Engine make_engine(const SearchEngineConfig &config) {
@@ -65,24 +75,55 @@ Engine make_engine(const SearchEngineConfig &config) {
     return pro::make_proxy<EngineFacade, detail::JsonEngine>(std::move(engine));
 }
 
+namespace {
+
+/// What one engine answered, and how long it took.
+struct Answer {
+    Result<std::vector<Hit>> hits;
+    i64 milliseconds = 0;
+};
+
+Task<Answer> ask(Engine &engine, std::string query, usize count) {
+    const auto started = std::chrono::steady_clock::now();
+    auto hits = co_await engine->search(std::move(query), count);
+    co_return Answer{
+        .hits = std::move(hits),
+        .milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count(),
+    };
+}
+
+} // namespace
+
 Task<Web::Found> Web::search(std::string query) {
+    std::vector<Task<Answer>> asks;
+    asks.reserve(engines.size());
+    for (auto &named : engines) asks.push_back(ask(named.engine, query, results));
+    auto answers = co_await lighter::when_all(std::move(asks));
+
     Found found;
-    for (auto &[kind, engine] : engines) {
-        const auto started = std::chrono::steady_clock::now();
-        auto hits = co_await engine->search(query, results);
-        auto &attempt = found.attempts.emplace_back(Attempt{
-            .kind = kind,
-            .milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count(),
-        });
-        if (hits.has_error()) {
-            attempt.error = hits.error().message();
+    std::vector<std::vector<Hit>> lists;
+    for (usize i = 0; i < engines.size(); ++i) {
+        auto &answer = answers[i];
+        auto &attempt = found.attempts.emplace_back(Attempt{.kind = engines[i].kind, .milliseconds = answer.milliseconds});
+        if (answer.hits.has_error()) {
+            attempt.error = answer.hits.error().message();
             continue;
         }
-        attempt.hits = hits->size();
-        if (hits->empty()) continue;
-        if (hits->size() > results) hits->resize(results);
-        found.hits = *std::move(hits);
-        break;
+        attempt.hits = answer.hits->size();
+        if (answer.hits->size() > results) answer.hits->resize(results);
+        lists.push_back(*std::move(answer.hits));
+    }
+    // Each engine's best first, in the engines' order; a page two of them
+    // found is shown once.
+    std::unordered_set<std::string> seen;
+    for (usize rank = 0;; ++rank) {
+        bool more = false;
+        for (auto &list : lists) {
+            if (rank >= list.size()) continue;
+            more = true;
+            if (seen.insert(detail::page_key(list[rank].url)).second) found.hits.push_back(std::move(list[rank]));
+        }
+        if (!more) break;
     }
     co_return found;
 }

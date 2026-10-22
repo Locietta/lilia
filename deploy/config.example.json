@@ -27,9 +27,10 @@
     "web_search": true
   },
   "search": {
-    // Asked in order; the first with results answers ("deepseek", "tavily", "exa").
+    // All asked at once, their results merged ("deepseek", "tavily", "exa").
     "engines": [{ "kind": "deepseek", "api_key": "$DEEPSEEK_API_KEY" }],
-    "results": 5,
+    // Results asked of each engine.
+    "results": 3,
     // When no engine found anything: a model with its host's own web_search
     // tool, on "hosted" (empty base_url: model.base_url; OpenCode has none).
     "hosted_fallback": true

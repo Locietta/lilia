@@ -352,12 +352,14 @@ struct SearchEngineConfig {
     std::string url;     ///< empty: the service's own (tests point it elsewhere)
 };
 
-/// How search_web looks things up: the engines in order, the first with
-/// results answering, and a helper model sums up what they found.
+/// How search_web looks things up: every engine at once, their results
+/// merged (engines fail differently: on 2026-10-23 DeepSeek's was best for
+/// fresh Chinese news, Exa's for official pages), and a helper model sums up
+/// what they found.
 struct SearchConfig {
     std::vector<SearchEngineConfig> engines;
-    /// Results asked of an engine and shown to the summing-up call.
-    u32 results = 5;
+    /// Results asked of each engine and shown to the summing-up call.
+    u32 results = 3;
     /// When no engine found anything, a model searches with its host's own
     /// web_search tool (DeepSeek's and Claude's have one; OpenCode drops
     /// it). A searched answer costs tens of thousands of input tokens with
