@@ -1,5 +1,7 @@
 #include <chrono>
 #include <cstdio>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -11,7 +13,9 @@
 #include <lilia/calls.h>
 #include <lilia/provider/detail/anthropic_protocol.h>
 #include <lilia/provider/detail/completion_retry.h>
+#include <lilia/provider/fallback.h>
 #include <lilia/provider/opencode.h>
+#include <lilia/tests/support/fake_provider.h>
 #include <lilia/tests/support/fake_ws_peer.h>
 
 namespace {
@@ -148,6 +152,36 @@ lighter::Task<> test_retry_after() {
     }
 }
 
+/// A chain passes on only the answering provider's items, and its model;
+/// when all fail, the last error.
+lighter::Task<> test_chain() {
+    auto failing = std::make_shared<test::FakeProvider::State>();
+    failing->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> { return std::nullopt; };
+    auto answering = std::make_shared<test::FakeProvider::State>();
+    answering->answer = [](const auto &, const auto &) { return std::optional(std::vector{test::text_answer("second")}); };
+    std::vector<provider::Link> links;
+    links.push_back({"first", test::fake_provider(failing)});
+    links.push_back({"second", test::fake_provider(answering)});
+    auto chain = provider::make_chain(std::move(links));
+
+    std::vector<provider::OutputItem> seen;
+    const provider::StreamCallbacks callbacks{.on_item_completed = [&seen](const provider::OutputItem &item) { seen.push_back(item); }};
+    provider::History history;
+    provider::append_user(history, "hi");
+    const auto done = co_await chain->complete(history, {}, callbacks, {.session = "s"});
+    require(done.has_value(), "the second answers");
+    require(failing->requests.size() == 1 && answering->requests.size() == 1 && answering->sessions.front() == "s",
+            "each tried once, with the call's session");
+    require(seen.size() == 1 && std::get<provider::AssistantMessageItem>(seen.front()).parts.front().text == "second",
+            "only the answer's items reach the caller");
+
+    std::vector<provider::Link> broken;
+    broken.push_back({"first", test::fake_provider(failing)});
+    broken.push_back({"again", test::fake_provider(failing)});
+    const auto failed = co_await provider::make_chain(std::move(broken))->complete(history, {}, callbacks, {});
+    require(failed.has_error() && failing->requests.size() == 3, "all fail: the error, after trying each");
+}
+
 } // namespace
 
 int main() {
@@ -158,8 +192,11 @@ int main() {
         lighter::EventLoop loop;
         auto task = test_retry_after();
         loop.schedule(task);
+        auto chain = test_chain();
+        loop.schedule(chain);
         loop.run();
         std::ignore = task.value();
+        std::ignore = chain.value();
         return 0;
     } catch (const std::exception &e) {
         std::fputs(e.what(), stderr);
