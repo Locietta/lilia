@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <string>
 #include <vector>
 
 #include <lighter/async/runtime/task.h>
@@ -10,6 +11,10 @@
 #include <lilia/store/store.h>
 
 namespace lilia {
+
+/// The conversation id sent with every call about `chat`: stable across
+/// restarts, and a hash, so no QQ number leaves the host.
+std::string session_id(const store::ChatKey &chat);
 
 /// One model call with a deadline (the client's retries included), recorded
 /// in llm_calls. `call` names the row (time, chat, model) and comes back

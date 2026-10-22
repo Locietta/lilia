@@ -41,6 +41,12 @@ Local changes since the copy:
 - `anthropic::list_models` and `provider::DiscoveredModel` were removed
   (2026-10-19): lilia never lists models.
 - `text.h` gains `trim()`, shared by lilia's own files (2026-10-19).
+- `ProviderFacade::complete` takes a `provider::CallContext` (the
+  conversation's `session`) after the callbacks; `anthropic::ClientOptions`
+  gains `user_agent` and `session_header`, the header that carries it
+  (2026-10-22, for OpenCode). `provider/opencode.*` is lilia's own.
+- `complete_with_retry` fails at once when `retry-after` asks for more than
+  10 s instead of sleeping it out (2026-10-22).
 
 From liminal `main` at `d520ce6`, keeping the relative paths so fixes can be
 ported in either direction:

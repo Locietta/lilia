@@ -851,10 +851,12 @@ std::optional<std::chrono::milliseconds> parse_retry_after(const http::Streaming
 }
 
 Task<provider::ProviderCallCompletion, Error> attempt_stream(http::Client &http_client, const ClientOptions &options,
-                                                             const std::string &body, const provider::StreamCallbacks &callbacks,
-                                                             bool &output_emitted) {
+                                                             const provider::CallContext &context, const std::string &body,
+                                                             const provider::StreamCallbacks &callbacks, bool &output_emitted) {
     auto request = http_client.on().post(options.base_url + "/v1/messages");
     request.header("anthropic-version", "2023-06-01").header("accept", "text/event-stream").json_text(body);
+    if (!options.user_agent.empty()) request.user_agent(options.user_agent);
+    if (!options.session_header.empty() && !context.session.empty()) request.header(options.session_header, context.session);
     if (!options.auth) {
         co_await fail(Error::config("provider has no authentication resolver"));
     }
@@ -1009,12 +1011,13 @@ Client::Client(ClientOptions options) : options(std::move(options)) {
 
 Task<provider::ProviderCallCompletion, Error> Client::complete(const provider::History &history,
                                                                const std::vector<provider::ToolDefinition> &tools,
-                                                               const provider::StreamCallbacks &callbacks) {
+                                                               const provider::StreamCallbacks &callbacks,
+                                                               const provider::CallContext &context) {
     const std::string body = co_await or_fail(protocol::encode_complete_request(history, tools, options));
     provider::detail::CompletionAttempts attempts{
-        .stream = [this](const std::string &request_body, const provider::StreamCallbacks &stream_callbacks,
-                         bool &output_emitted) -> Task<provider::ProviderCallCompletion, Error> {
-            return attempt_stream(http_client, options, request_body, stream_callbacks, output_emitted);
+        .stream = [this, &context](const std::string &request_body, const provider::StreamCallbacks &stream_callbacks,
+                                   bool &output_emitted) -> Task<provider::ProviderCallCompletion, Error> {
+            return attempt_stream(http_client, options, context, request_body, stream_callbacks, output_emitted);
         },
         .sleep = [](std::chrono::milliseconds delay) { return lighter::sleep(delay); },
     };

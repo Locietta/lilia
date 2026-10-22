@@ -3,6 +3,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -24,14 +25,17 @@ struct FakeProvider {
         /// Every request seen, in order.
         std::vector<provider::History> requests;
         std::vector<std::vector<provider::ToolDefinition>> tools;
+        std::vector<std::string> sessions;
     };
     std::shared_ptr<State> state;
 
     lighter::Task<provider::ProviderCallCompletion, Error> complete(const provider::History &history,
                                                                     const std::vector<provider::ToolDefinition> &tools,
-                                                                    const provider::StreamCallbacks &callbacks) {
+                                                                    const provider::StreamCallbacks &callbacks,
+                                                                    const provider::CallContext &context) {
         state->requests.push_back(history);
         state->tools.push_back(tools);
+        state->sessions.push_back(context.session);
         auto items = state->answer ? state->answer(history, tools) : std::nullopt;
         if (!items) co_await lighter::fail(Error::api("overloaded_error", "fake failure", "", false));
         for (const auto &item : *items) {

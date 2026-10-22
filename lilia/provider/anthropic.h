@@ -49,6 +49,11 @@ struct ClientOptions {
     /// when asked; DeepSeek and MiniMax cache by themselves and need not see
     /// the field.
     bool prompt_cache = false;
+    /// Sent as User-Agent; empty sends none.
+    std::string user_agent;
+    /// Header that carries CallContext::session (e.g. OpenCode's
+    /// "x-opencode-session"); empty, or an empty session, sends none.
+    std::string session_header;
 };
 
 /// Anthropic Messages API client, conforming to provider::ProviderFacade.
@@ -62,7 +67,8 @@ struct Client {
     /// text has been surfaced through the callbacks.
     lighter::Task<provider::ProviderCallCompletion, Error> complete(const provider::History &history,
                                                                     const std::vector<provider::ToolDefinition> &tools,
-                                                                    const provider::StreamCallbacks &callbacks);
+                                                                    const provider::StreamCallbacks &callbacks,
+                                                                    const provider::CallContext &context);
 
     ClientOptions options;
     lighter::http::Client http_client;

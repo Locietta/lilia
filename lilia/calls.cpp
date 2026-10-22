@@ -7,6 +7,7 @@
 #include <lighter/async/runtime/timeout.h>
 
 #include <lilia/log.h>
+#include <lilia/net/codec.h>
 
 namespace lilia {
 
@@ -22,12 +23,17 @@ Task<Result<provider::ProviderCallCompletion>> settle(lighter::Task<provider::Pr
 
 } // namespace
 
+std::string session_id(const store::ChatKey &chat) {
+    return "lilia-" + net::sha1_hex(std::format("{}:{}", chat.type, chat.id)).substr(0, 16);
+}
+
 Task<Result<std::vector<provider::OutputItem>>> call_recorded(provider::Provider &provider, const provider::History &history,
                                                               const std::vector<provider::ToolDefinition> &tools,
                                                               std::chrono::seconds deadline, store::Store &store, store::LlmCall &call) {
     std::vector<provider::OutputItem> items;
     const provider::StreamCallbacks callbacks{.on_item_completed = [&items](const provider::OutputItem &item) { items.push_back(item); }};
-    auto settled = co_await lighter::with_timeout(settle(provider->complete(history, tools, callbacks)), deadline);
+    const provider::CallContext context{.session = session_id(call.chat)};
+    auto settled = co_await lighter::with_timeout(settle(provider->complete(history, tools, callbacks, context)), deadline);
     auto completion = settled.has_error() ?
                           Result<provider::ProviderCallCompletion>(lighter::outcome_error(
                               Error::api("timeout", std::format("the call exceeded its {}s deadline", deadline.count()), "", true))) :

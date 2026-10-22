@@ -1,10 +1,17 @@
+#include <chrono>
 #include <cstdio>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <glaze/json.hpp>
 
+#include <lighter/async/io/loop.h>
+
+#include <lilia/calls.h>
 #include <lilia/provider/detail/anthropic_protocol.h>
+#include <lilia/provider/detail/completion_retry.h>
+#include <lilia/provider/opencode.h>
 #include <lilia/tests/support/fake_ws_peer.h>
 
 namespace {
@@ -100,12 +107,59 @@ void test_part_cache() {
     }
 }
 
+void test_opencode() {
+    const auto options = opencode::client_options({.base_url = std::string(opencode::k_base_url) + "/", .model = "deepseek-v4.1-flash"});
+    require(options.base_url == "https://opencode.ai/inference/go/anthropic", "the Anthropic route under the root");
+    require(options.session_header == "x-opencode-session", "the conversation goes in OpenCode's header");
+    require(options.user_agent.starts_with("lilia/"), "lilia names herself");
+    require(options.model == "deepseek-v4.1-flash", "the rest is kept");
+
+    const auto group = session_id({.type = "group", .id = 123456789});
+    require(group == session_id({.type = "group", .id = 123456789}), "a chat keeps its session");
+    require(group.size() == 22 && group.starts_with("lilia-") && group.find("123456789") == std::string::npos,
+            "a hash, never the QQ number");
+    require(group != session_id({.type = "private", .id = 123456789}), "a private chat is another conversation");
+    require(group != session_id({.type = "group", .id = 123456780}), "and so is another group");
+}
+
+/// A 429 that asks to wait hours fails at once (the fallbacks answer); a
+/// short one is waited out and retried.
+lighter::Task<> test_retry_after() {
+    for (const auto wait : {std::chrono::milliseconds(2'000), std::chrono::milliseconds(3'600'000)}) {
+        usize attempts = 0;
+        std::vector<std::chrono::milliseconds> sleeps;
+        const provider::detail::CompletionAttempts calls{
+            .stream = [&](const std::string &, const provider::StreamCallbacks &,
+                          bool &) -> lighter::Task<provider::ProviderCallCompletion, Error> {
+                if (++attempts == 1) co_await lighter::fail(Error::http_status(429, "rate_limit_error", "slow down", "", wait));
+                co_return provider::ProviderCallCompletion{.stop = provider::StopKind::DONE};
+            },
+            .sleep = [&](std::chrono::milliseconds delay) -> lighter::Task<> {
+                sleeps.push_back(delay);
+                co_return;
+            },
+        };
+        const auto done = co_await provider::detail::complete_with_retry(calls, "{}", {}, 2, std::chrono::milliseconds(500));
+        if (wait.count() == 2'000) {
+            require(done.has_value() && attempts == 2 && sleeps == std::vector{wait}, "a short retry-after is waited out");
+        } else {
+            require(done.has_error() && done.error().status == 429 && attempts == 1 && sleeps.empty(), "a long one fails at once");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     try {
         test_system_cache();
         test_part_cache();
+        test_opencode();
+        lighter::EventLoop loop;
+        auto task = test_retry_after();
+        loop.schedule(task);
+        loop.run();
+        std::ignore = task.value();
         return 0;
     } catch (const std::exception &e) {
         std::fputs(e.what(), stderr);

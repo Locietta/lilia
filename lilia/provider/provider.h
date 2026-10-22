@@ -19,13 +19,21 @@ namespace lilia::provider {
 // Every capability here must be satisfiable by every provider, so callers
 // never probe for support.
 
+/// What a call carries besides its request.
+struct CallContext {
+    /// Stable id of the conversation the call belongs to. Providers that
+    /// route or cache by conversation send it; others ignore it.
+    std::string session;
+};
+
 PRO_DEF_MEM_DISPATCH(CompleteDispatch, complete);
 
 struct ProviderFacade
     : pro::facade_builder //
       ::add_convention<CompleteDispatch,
                        lighter::Task<ProviderCallCompletion, Error>(const History &history, const std::vector<ToolDefinition> &tools,
-                                                                    const StreamCallbacks &callbacks)>::build {};
+                                                                    const StreamCallbacks &callbacks, const CallContext &context)>::build {
+};
 
 using Provider = pro::proxy<ProviderFacade>;
 
