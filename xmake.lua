@@ -37,6 +37,10 @@ add_cxxflags(
     "-fcontract-evaluation-semantic=" .. contract_semantic,
     {tools = {"gcc", "gxx"}, force = true})
 
+-- Link with lld from the Pixi environment; it is several times faster than GNU
+-- ld on lilia's large debug builds. See pixi.toml for why not mold.
+add_ldflags("-fuse-ld=lld", {tools = {"gcc", "gxx"}, force = true})
+
 -- The toolchain and the C dependencies both come from the Pixi environment, so
 -- every xmake invocation has to happen under `pixi run`. The script scope has no
 -- error primitives, hence the option below rather than a plain check here.

@@ -40,6 +40,10 @@ websockets = ">=15"       # fake OneBot server in integration tests
 libuv = ">=1.52.1,<2"
 libcurl = ">=8.21.0,<9"
 libiconv = ">=1.18,<2"
+# Links several times faster than GNU ld; xmake.lua selects it with -fuse-ld.
+# mold writes only ELF, and the conda-forge build (2.40) cannot read GCC 16's
+# libatomic_asneeded.so linker script (rui314/mold#1545, fixed in 2.41).
+lld = "23.1.*"
 
 # GCC 16 is the only toolchain currently shipping P2996 static reflection
 # (-freflection) and P2900 contracts, which this project depends on.
