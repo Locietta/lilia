@@ -2,6 +2,7 @@
 
 #include <array>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -21,6 +22,12 @@ std::optional<std::string> base64_decode(std::string_view text);
 /// SHA-1 digest. Only for protocol checks such as the WebSocket accept key
 /// and content addressing; never for anything security sensitive.
 std::array<u8, 20> sha1(std::string_view bytes);
+
+/// Lowercase hex, two digits per byte.
+std::string to_hex(std::span<const u8> bytes);
+
+/// `sha1(bytes)` as lowercase hex.
+std::string sha1_hex(std::string_view bytes);
 
 /// The same digest fed in pieces, so a large file can be hashed a chunk at
 /// a time.

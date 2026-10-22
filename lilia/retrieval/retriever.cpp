@@ -82,15 +82,7 @@ double dot(const Vector &a, const Vector &b) {
 
 std::string profile_of(const MemoryConfig &config) { return std::format("{}/{}", config.embedding_model, k_format_version); }
 
-std::string text_hash(std::string_view text) {
-    static constexpr std::string_view k_hex = "0123456789abcdef";
-    std::string out;
-    for (const u8 byte : net::sha1(text)) {
-        out.push_back(k_hex[byte >> 4]);
-        out.push_back(k_hex[byte & 0xf]);
-    }
-    return out;
-}
+std::string text_hash(std::string_view text) { return net::sha1_hex(text); }
 
 std::string query_text(std::string_view task, std::string_view text) {
     return task.empty() ? std::string(text) : std::format("Instruct: {}\nQuery:{}", task, text);

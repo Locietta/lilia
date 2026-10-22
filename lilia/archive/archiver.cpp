@@ -58,18 +58,12 @@ constexpr usize k_io_chunk = 1 << 20;
 
 /// The SHA-1 of `bytes` as hex, a chunk at a time; `bytes` must outlive it.
 Task<std::string> sha1_hex(std::string_view bytes) {
-    static constexpr std::string_view k_hex = "0123456789abcdef";
     net::Sha1 hash;
     for (usize at = 0; at < bytes.size(); at += k_io_chunk) {
         hash.update(bytes.substr(at, k_io_chunk));
         if (at + k_io_chunk < bytes.size()) co_await lighter::yield();
     }
-    std::string out;
-    for (const u8 byte : hash.finish()) {
-        out.push_back(k_hex[byte >> 4]);
-        out.push_back(k_hex[byte & 0xf]);
-    }
-    co_return out;
+    co_return net::to_hex(hash.finish());
 }
 
 FetchResult too_large(u64 bytes, u64 limit) {

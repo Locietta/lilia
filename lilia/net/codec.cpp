@@ -147,4 +147,17 @@ std::array<u8, 20> sha1(std::string_view bytes) {
     return hash.finish();
 }
 
+std::string to_hex(std::span<const u8> bytes) {
+    static constexpr std::string_view k_hex = "0123456789abcdef";
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (const u8 byte : bytes) {
+        out.push_back(k_hex[byte >> 4]);
+        out.push_back(k_hex[byte & 0xf]);
+    }
+    return out;
+}
+
+std::string sha1_hex(std::string_view bytes) { return to_hex(sha1(bytes)); }
+
 } // namespace lilia::net

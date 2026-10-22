@@ -65,16 +65,6 @@ std::string_view prompt_override_or(const std::string &override, std::string_vie
     return override.empty() ? built_in : std::string_view(override);
 }
 
-std::string sha1_hex(std::string_view bytes) {
-    static constexpr std::string_view k_hex = "0123456789abcdef";
-    std::string out;
-    for (const u8 byte : net::sha1(bytes)) {
-        out.push_back(k_hex[byte >> 4]);
-        out.push_back(k_hex[byte & 0xf]);
-    }
-    return out;
-}
-
 /// One model call about a sticker with a deadline, recorded as chat type
 /// "sticker" (the background budget); nullopt when it failed.
 Task<std::optional<std::vector<provider::OutputItem>>>
@@ -408,7 +398,7 @@ Task<> Collector::collect(std::string url, std::string context, std::shared_ptr<
     auto response = co_await std::move(request).send();
     if (response.has_error() || !response->ok() || response->body.size() > config.max_bytes) co_return;
     std::string bytes(response->text());
-    const auto sha1 = sha1_hex(bytes);
+    const auto sha1 = net::sha1_hex(bytes);
 
     auto known = store.sticker_by_hash(sha1);
     if (known.has_error()) co_return;
