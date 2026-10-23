@@ -1014,6 +1014,83 @@ Task<> test_cross_group_frequent_terms() {
     co_await tasks.join();
 }
 
+Task<> test_the_planner_writes() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    h.config.model.planner_writes = true;
+    // First a text with nothing left after repair, then one without text,
+    // then one to send.
+    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        const auto last = text_of(history.back());
+        if (last.contains("她回复了")) return std::vector{test::tool_call("stay_silent", R"({"reason":"说完了"})")};
+        const auto target = line_number(history, "在吗");
+        if (last.contains("text 是空的"))
+            return std::vector{
+                test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","to_her":"called","text":"在的"})")};
+        if (last.contains("什么都不剩"))
+            return std::vector{test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","to_her":"called"})")};
+        return std::vector{
+            test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","to_her":"called","text":"（点头）"})")};
+    };
+    std::ignore = h.say(1, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 在吗")});
+    co_await h.responder->run_turn(k_chat);
+    const auto &requests = h.planner->requests;
+    require(h.sent == std::vector<std::string>{"在的"} && h.writer->requests.empty(), "what the planner wrote goes out; no writer call");
+    require(requests.size() == 4, "a text with nothing left and a missing one are sent back: " + std::to_string(requests.size()));
+    const auto system = text_of(requests.front().front());
+    require(system.contains("就是莉莉娅") && system.contains("- text：") && system.contains("贴吧的回复风格") &&
+                !system.contains("不要替她写台词") && !system.contains("intent"),
+            "it speaks as her, with the writer's voice");
+    const auto &tools = h.planner->tools.front();
+    require(std::ranges::contains(tools.front().input_schema.required, std::string("text")), "reply asks for the text");
+    co_await tasks.join();
+}
+
+Task<> test_reminders() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        const auto last = text_of(history.back());
+        if (last.contains("提醒到了") && !last.contains("她回复了")) {
+            return std::vector{test::tool_call("reply", R"({"target":")" + line_number(history, "提醒到了") +
+                                                            R"(","style":"short","to_her":"called","intent":"喊人"})")};
+        }
+        if (last.contains("定好了：r1"))
+            return std::vector{test::tool_call("set_reminder", R"({"minutes":30,"note":"不用了的"})"),
+                               test::tool_call("cancel_reminder", R"({"reminder":"r2"})"),
+                               test::tool_call("stay_silent", R"({"reason":"等十分钟"})")};
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"好了"})")};
+        return std::vector{test::tool_call("set_reminder", R"({"minutes":10,"note":"喊小明上线"})")};
+    };
+    h.writer->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        return std::vector{test::text_answer("小明上线了")};
+    };
+    std::ignore = h.say(1, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 十分钟后叫我")});
+    co_await h.responder->run_turn(k_chat);
+    const auto pending = *h.store.pending_reminders(k_chat);
+    require(pending.size() == 1 && pending[0].note == "喊小明上线" && pending[0].due == h.clock + 600,
+            "set for ten minutes; the second was cancelled");
+    require(text_of(h.planner->requests[1].back()).contains("r1 ") && text_of(h.planner->requests[1].back()).contains("喊小明上线"),
+            "pending reminders are listed for the planner");
+    const auto &outcomes = h.responder->chats[k_chat].records.back().outcomes;
+    require(outcomes.size() == 3 && outcomes[1].receipt == "r2 取消了。", "a reminder can be cancelled");
+    require(h.sent.empty(), "nothing said yet");
+
+    h.clock += 300;
+    require(h.responder->fire_reminders().empty(), "not due yet");
+    h.clock += 301;
+    require(h.responder->fire_reminders() == std::vector<store::ChatKey>{k_chat}, "due: it calls her");
+    require(h.notices().back().contains("定的提醒到了：喊小明上线"), "as a line of the chat: " + h.notices().back());
+    const auto before = h.planner->requests.size();
+    co_await h.responder->run_turn(k_chat);
+    require(h.planner->requests.size() > before, "a turn");
+    const auto tail = text_of(h.planner->requests[before].back());
+    require(tail.contains("（提醒）") && tail.contains("是她自己定的提醒，到时间了"), "the planner sees why it was woken: " + tail);
+    require(h.sent == std::vector<std::string>{"小明上线了"}, "and acts on it");
+    require(h.store.pending_reminders(k_chat)->empty() && h.responder->fire_reminders().empty(), "a reminder fires once");
+    co_await tasks.join();
+}
+
 } // namespace
 
 int main() {
@@ -1039,7 +1116,9 @@ int main() {
                            &test_rounds_survive_a_restart,
                            &test_expressions_picked_while_planning,
                            &test_reply_style_long_and_jargon,
-                           &test_cross_group_frequent_terms}) {
+                           &test_cross_group_frequent_terms,
+                           &test_the_planner_writes,
+                           &test_reminders}) {
             lighter::EventLoop loop;
             auto task = test();
             loop.schedule(task);

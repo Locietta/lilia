@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -56,6 +57,11 @@ struct ModelConfig {
     /// Decides whether and how lilia speaks; small and fast is enough.
     std::string planner_model = "deepseek-flash";
     u32 planner_max_tokens = 400;
+    /// The planner writes her replies itself (reply's `text`), as one model
+    /// with tools: no writer or expression selector call, and its token limit
+    /// is at least `max_tokens`. The writer then only answers replay's forced
+    /// reply. Off: the planner gives an intent and the writer writes.
+    bool planner_writes = false;
     /// Learning, memory summaries and search, on `base_url`; empty means
     /// `planner_model`. Set it when the planner has its own endpoint.
     std::string helper_model;
@@ -116,6 +122,8 @@ struct ModelConfig {
     bool web_search = true;
 
     const std::string &helper() const { return helper_model.empty() ? planner_model : helper_model; }
+    /// The planner's output limit: room for her replies when it writes them.
+    u32 planner_tokens() const { return planner_writes ? std::max(planner_max_tokens, max_tokens) : planner_max_tokens; }
 };
 
 /// Homophone typos in casual replies (MaiBot's chinese_typo, same defaults).

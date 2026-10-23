@@ -65,7 +65,18 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       `send_sticker(sticker)`, `repeat` (text or a sticker),
       `wait(seconds)`, `poke(target)`, `search_history(query)`,
       `look_up_person(target)` (the facts she noted about whoever wrote it),
-      `search_web(query)` or `stay_silent(reason)`; no call means silence.
+      `search_web(query)`, `set_reminder(minutes, note)` and
+      `cancel_reminder(reminder)`, or `stay_silent(reason)`; no call means
+      silence.
+    - Reminders (2026-10-24) are her own timer, for what she said she would
+      come back to ("十分钟后喊大家"). They are stored (`reminders`), so a
+      restart keeps them; the pending ones are listed in the tail. Every 15 s
+      a watcher fires the due ones: each becomes a notice line
+      "（提醒）她 21:30 定的提醒到了：…" (sender `提醒`) that calls her like an
+      @, and the planner decides what to do; one fired while she was offline
+      says how late it is. At most 5 pending per chat, 1 minute to a day
+      ahead, 2 set per turn. Replay fires them on its own clock, before the
+      next line.
       The calls of a round run in order, as MaiBot runs them (2026-10-12): a
       reply and a sticker, or a look-up and a reply, take one round; `wait`
       and `stay_silent` end the round, and the calls after them are answered
@@ -157,6 +168,22 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       wait without seconds, a target not shown. Nothing is silently repaired.
       Replay's `must_speak` is one guard on the tools that stop a turn plus
       the end of the turn.
+  - One model or two (2026-10-24, `model.planner_writes`, off by default
+    while it is ranked by hand). When the planner model writes too, the
+    prompt's first line has it speak as her, `reply` takes the `text` she
+    says (`prompts/reply_text.md`) instead of an intent
+    (`prompts/reply_intent.md`), and the writer's voice rules
+    (`prompts/voice.md`, which `writer.md` also includes) join its prompt.
+    Its tail adds what the writer would get: 5 learned expressions
+    retrieved against the last lines (no selector call), and what she knows
+    of whoever called her. The text passes the same `repair_reply`; when
+    nothing is left, or `text` is missing, the receipt has the planner
+    write again. That saves the selector and writer calls after the
+    decision: in the live log of 2026-10-24 her first message went out
+    3.7–7.8 s after it, most of that those calls (1.4–5.7 s each), not
+    typing. AstrBot is one model with a tool loop. MaiBot splits planner and
+    replyer, and lilia did so too while the two were different models; since
+    2026-10-20 both are the same flash model.
   - The writer (`prompts/persona.md` + `prompts/writer.md`) sees the log as
     turns (her lines are assistant turns) plus the planner's style and
     intent ("#n" becomes the line it names), never its analysis: that is

@@ -31,12 +31,15 @@ std::string message_ref(Responder *r, const store::ChatKey &chat, i64 message_id
 
 /// Stores a notice line (who did it, when known, in its segments: a poke can
 /// be returned); returns it.
-store::StoredMessage record_notice(Responder *r, const store::ChatKey &chat, i64 time, std::string text, i64 actor = 0) {
+store::StoredMessage record_notice(Responder *r, const store::ChatKey &chat, i64 time, std::string text, i64 actor = 0,
+                                   std::string_view sender = k_notice_sender) {
+    // Negative ids, below any earlier run's (QQ's are positive).
+    if (r->next_notice_id == 0) r->next_notice_id = -r->now() * 1000;
     store::StoredMessage line{
         .chat = chat,
         .message_id = r->next_notice_id--,
         .sender_id = 0,
-        .sender_name = std::string(k_notice_sender),
+        .sender_name = std::string(sender),
         .time = time > 0 ? time : r->now(),
         .segments_json = actor ? std::format(R"([{{"type":"notice","data":{{"user_id":{}}}}}])", actor) : std::string("[]"),
         .text = std::move(text),
@@ -91,6 +94,40 @@ i64 notice_actor(const store::StoredMessage &line) {
 }
 
 } // namespace detail
+
+std::vector<store::ChatKey> Responder::fire_reminders() {
+    std::vector<store::ChatKey> woken;
+    // Nothing could be said yet: they wait for the connection.
+    if (!session && !outbox) return woken;
+    auto due = store.due_reminders(now());
+    if (due.has_error()) {
+        log::error("cannot read reminders: {}", due.error().message());
+        return woken;
+    }
+    const auto offset = config.chat.utc_offset_minutes;
+    const auto clock = [&](i64 time) { return format_local_time(time, offset).substr(11); };
+    for (const auto &reminder : *due) {
+        if (auto ended = store.end_reminder(reminder.chat, reminder.id, "fired"); !ended.has_value() || !*ended) continue;
+        const auto &chat = reminder.chat;
+        if (!(chat.type == "group" ? std::ranges::contains(config.chat.groups, chat.id) :
+                                     std::ranges::contains(config.chat.private_users, chat.id)))
+            continue;
+        auto text = std::format("她 {} 定的提醒到了：{}", clock(reminder.created), reminder.note);
+        // Late (she was offline): she decides whether it still matters.
+        if (const i64 late = now() - reminder.due; late >= 600)
+            text += std::format("（本该 {} 提醒，晚了 {} 分钟）", clock(reminder.due), late / 60);
+        auto line = record_notice(this, chat, now(), std::move(text), 0, k_reminder_sender);
+        log::info("{}: reminder r{} is due: {}", describe(chat), reminder.id, reminder.note);
+        auto &state = chats[chat];
+        if (state.muted_until > now()) continue;
+        // Like being called: the planner looks at once.
+        state.flow.addressed = line.message_id;
+        state.flow.unseen.push_back(std::move(line));
+        state.arrival->set();
+        if (!std::ranges::contains(woken, chat)) woken.push_back(chat);
+    }
+    return woken;
+}
 
 void Responder::recall(const store::ChatKey &chat, i64 message_id) {
     if (auto updated = store.update_message_text(chat, message_id, onebot::k_recalled_text); updated.has_error()) {

@@ -251,6 +251,17 @@ CREATE TABLE IF NOT EXISTS planner_turns (
 );
 CREATE INDEX IF NOT EXISTS planner_turns_by_chat ON planner_turns (chat_type, chat_id, time);
 
+CREATE TABLE IF NOT EXISTS reminders (
+    id INTEGER PRIMARY KEY,
+    chat_type TEXT NOT NULL,
+    chat_id INTEGER NOT NULL,
+    created INTEGER NOT NULL,
+    due INTEGER NOT NULL,
+    note TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending'
+);
+CREATE INDEX IF NOT EXISTS reminders_by_due ON reminders (state, due);
+
 CREATE TABLE IF NOT EXISTS addressee_labels (
     id INTEGER PRIMARY KEY,
     chat_type TEXT NOT NULL,
@@ -1048,6 +1059,66 @@ Result<i64> Store::prune_planner_turns(i64 before) {
     statement->bind(1, before);
     if (auto ran = statement->run(); ran.has_error()) return lighter::outcome_error(std::move(ran).error());
     return static_cast<i64>(sqlite3_changes(database.value));
+}
+
+Result<i64> Store::add_reminder(const Reminder &reminder) {
+    auto statement = database.prepare("INSERT INTO reminders (chat_type, chat_id, created, due, note) VALUES (?1, ?2, ?3, ?4, ?5)");
+    if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
+    statement->bind(1, reminder.chat.type);
+    statement->bind(2, reminder.chat.id);
+    statement->bind(3, reminder.created);
+    statement->bind(4, reminder.due);
+    statement->bind(5, reminder.note);
+    if (auto ran = statement->run(); ran.has_error()) return lighter::outcome_error(std::move(ran).error());
+    return sqlite3_last_insert_rowid(database.value);
+}
+
+namespace {
+
+Result<std::vector<Reminder>> read_reminders(Statement &statement) {
+    std::vector<Reminder> out;
+    for (;;) {
+        auto row = statement.step();
+        if (row.has_error()) return lighter::outcome_error(std::move(row).error());
+        if (!*row) break;
+        out.push_back({.id = statement.column_int(0),
+                       .chat = {.type = statement.column_text(1), .id = statement.column_int(2)},
+                       .created = statement.column_int(3),
+                       .due = statement.column_int(4),
+                       .note = statement.column_text(5)});
+    }
+    return out;
+}
+
+} // namespace
+
+Result<std::vector<Reminder>> Store::pending_reminders(const ChatKey &chat) {
+    auto statement = database.prepare("SELECT id, chat_type, chat_id, created, due, note FROM reminders WHERE state = 'pending' AND "
+                                      "chat_type = ?1 AND chat_id = ?2 ORDER BY due, id");
+    if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
+    statement->bind(1, chat.type);
+    statement->bind(2, chat.id);
+    return read_reminders(*statement);
+}
+
+Result<std::vector<Reminder>> Store::due_reminders(i64 now) {
+    auto statement = database.prepare(
+        "SELECT id, chat_type, chat_id, created, due, note FROM reminders WHERE state = 'pending' AND due <= ?1 ORDER BY due, id");
+    if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
+    statement->bind(1, now);
+    return read_reminders(*statement);
+}
+
+Result<bool> Store::end_reminder(const ChatKey &chat, i64 id, std::string_view state) {
+    auto statement =
+        database.prepare("UPDATE reminders SET state = ?4 WHERE id = ?3 AND chat_type = ?1 AND chat_id = ?2 AND state = 'pending'");
+    if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
+    statement->bind(1, chat.type);
+    statement->bind(2, chat.id);
+    statement->bind(3, id);
+    statement->bind(4, state);
+    if (auto ran = statement->run(); ran.has_error()) return lighter::outcome_error(std::move(ran).error());
+    return sqlite3_changes(database.value) > 0;
 }
 
 Result<std::vector<StoredMessage>> Store::messages_before(const ChatKey &chat, i64 before_row, usize limit) {

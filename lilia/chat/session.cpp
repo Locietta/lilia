@@ -36,9 +36,15 @@ std::string render_tail(const PlannerTail &tail, const ChatInfo &info) {
     for (const auto &fact : tail.facts) text += fact + "\n";
     if (!tail.hint.empty()) text += tail.hint + "\n";
     if (!tail.presence.empty()) text += tail.presence + "\n";
+    if (!tail.reminders.empty()) text += "\n她定好的提醒（到时间会叫她；不需要了可以用 cancel_reminder 取消）：\n" + tail.reminders;
+    if (!tail.known.empty()) text += "\n" + tail.known + "\n";
     if (!tail.self_notes.empty()) {
         text +=
             std::format("\n{}以前说过的关于她自己的事（她的意图要和这些一致，同一件事以日期新的为准）：\n{}", info.name, tail.self_notes);
+    }
+    if (!tail.habits.empty()) {
+        text += "\n她从群里学来的说法（写 text 时可以参考，贴切才用）：\n";
+        for (const auto &habit : tail.habits) text += "- " + habit + "\n";
     }
     if (!tail.jargon.empty()) text += "\n" + tail.jargon;
     if (!tail.recall.empty()) text += "\n聊天回想（以前聊过的相关内容，内部参考；自然相关时才用，别生硬复述）：\n" + tail.recall;
@@ -187,21 +193,52 @@ std::deque<PlannerRecord> restore_records(const std::vector<store::PlannerTurn> 
     return records;
 }
 
+std::string render_reminders(const std::vector<store::Reminder> &reminders, i32 utc_offset_minutes) {
+    std::string out;
+    for (const auto &reminder : reminders) {
+        out += std::format("r{} {}「{}」\n", reminder.id, format_local_time(reminder.due, utc_offset_minutes).substr(5), reminder.note);
+    }
+    return out;
+}
+
+std::optional<i64> parse_reminder(std::string_view text) {
+    text = trim(text);
+    if (text.starts_with('r') || text.starts_with('R')) text.remove_prefix(1);
+    i64 id = 0;
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), id);
+    if (ec != std::errc{} || end != text.data() + text.size() || id <= 0) return std::nullopt;
+    return id;
+}
+
 std::vector<provider::ToolDefinition> planner_tools(const PlannerToolSet &set) {
     std::vector<provider::ToolDefinition> tools;
-    tools.push_back({
-        .name = "reply",
-        .description = "让她说话，回应其中一条消息",
-        .input_schema = {.properties = {{"target", property("string", "要回应的消息编号，例如 \"#18345\"")},
-                                        {"to_her", property("string", "那条消息是不是在对她说：called | likely | group | unsure | no")},
-                                        {"quote", property("boolean", "是否引用那条消息")},
-                                        {"style", property("string", "short | normal | long")},
-                                        {"intent", property("string", "一句话描述她想表达的意思，不是台词")},
-                                        {"picture",
-                                         property("string",
-                                                  "那条消息带图（或者没认识的表情包）时，一两句话说图上是什么、写了什么字；没有图就不填")}},
-                         .required = {"target", "to_her", "style", "intent"}},
-    });
+    if (set.writes) {
+        tools.push_back({
+            .name = "reply",
+            .description = "让她说话，回应其中一条消息：text 是她要发的话",
+            .input_schema = {.properties = {{"target", property("string", "要回应的消息编号，例如 \"#18345\"")},
+                                            {"to_her", property("string", "那条消息是不是在对她说：called | likely | group | unsure | no")},
+                                            {"quote", property("boolean", "是否引用那条消息")},
+                                            {"style", property("string", "short | normal | long")},
+                                            {"text", property("string", "她要发的话，原样发出去")}},
+                             .required = {"target", "to_her", "style", "text"}},
+        });
+    } else {
+        tools.push_back({
+            .name = "reply",
+            .description = "让她说话，回应其中一条消息",
+            .input_schema = {.properties = {{"target", property("string", "要回应的消息编号，例如 \"#18345\"")},
+                                            {"to_her", property("string", "那条消息是不是在对她说：called | likely | group | unsure | no")},
+                                            {"quote", property("boolean", "是否引用那条消息")},
+                                            {"style", property("string", "short | normal | long")},
+                                            {"intent", property("string", "一句话描述她想表达的意思，不是台词")},
+                                            {"picture",
+                                             property(
+                                                 "string",
+                                                 "那条消息带图（或者没认识的表情包）时，一两句话说图上是什么、写了什么字；没有图就不填")}},
+                             .required = {"target", "to_her", "style", "intent"}},
+        });
+    }
     if (set.stickers) {
         // Tools of their own, like MaiBot's send_emoji: buried in reply, a
         // sticker was never picked. The planner sees the candidates and
@@ -266,6 +303,22 @@ std::vector<provider::ToolDefinition> planner_tools(const PlannerToolSet &set) {
                              .required = {"query"}},
         });
     }
+    // Her own timer: what she means to come back to ("十分钟后叫大家") is
+    // stored and brings her back then, as a line of the chat.
+    tools.push_back({
+        .name = "set_reminder",
+        .description =
+            "定一个提醒：过一段时间再叫她回来做某件事（比如答应了“十分钟后喊大家”）。到时间聊天记录里会出现一条「（提醒）…」，她会被叫醒，"
+            "再决定怎么做",
+        .input_schema = {.properties = {{"minutes", property("integer", "多少分钟以后，1 到 1440")},
+                                        {"note", property("string", "到时候要做什么，写清楚，比如\"喊小明和小红上线打游戏\"")}},
+                         .required = {"minutes", "note"}},
+    });
+    tools.push_back({
+        .name = "cancel_reminder",
+        .description = "取消一个还没到时间的提醒（参考里列着她定好的提醒和编号）",
+        .input_schema = {.properties = {{"reminder", property("string", "提醒的编号，例如 \"r3\"")}}, .required = {"reminder"}},
+    });
     tools.push_back({
         .name = "stay_silent",
         .description = "她不说话（或者不再说了），这一轮到此为止",
@@ -300,6 +353,19 @@ std::expected<Plan, std::string> parse_call(const provider::ToolCall &call, cons
         if (!seconds) return std::unexpected(std::string("没说等多少秒，没有等；seconds 填 1 到 60 之间的数字。"));
         return Plan{.wait = std::clamp<i64>(*seconds, 1, 60), .reason = string_field(input, "reason")};
     }
+    if (call.name == "set_reminder") {
+        std::optional<i64> minutes;
+        if (const auto *value = field(input, "minutes"); value && value->is_number()) {
+            minutes = static_cast<i64>(value->get_number());
+        } else if (value && value->is_string()) {
+            const auto &text = value->get_string();
+            if (i64 parsed = 0; std::from_chars(text.data(), text.data() + text.size(), parsed).ec == std::errc{}) minutes = parsed;
+        }
+        if (!minutes || *minutes < 1 || *minutes > 1440) return std::unexpected(std::string("没有定；minutes 填 1 到 1440 之间的数字。"));
+        auto note = std::string(trim(string_field(input, "note")));
+        if (note.empty()) return std::unexpected(std::string("没有定；note 要写到时候做什么。"));
+        return Plan{.minutes = *minutes, .note = std::move(note)};
+    }
     if (call.name != "reply") return Plan{};
 
     const auto *target = find_target(string_field(input, "target"), rows);
@@ -316,6 +382,7 @@ std::expected<Plan, std::string> parse_call(const provider::ToolCall &call, cons
                  style == "normal" ? ReplyStyle::NORMAL :
                                      ReplyStyle::SHORT,
         .intent = string_field(input, "intent"),
+        .text = std::string(trim(string_field(input, "text"))),
         .picture = std::string(trim(string_field(input, "picture"))),
     };
 }

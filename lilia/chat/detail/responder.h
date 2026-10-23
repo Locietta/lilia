@@ -129,9 +129,19 @@ struct Findings {
 lighter::Task<std::vector<std::string>> select_habits(Responder *r, store::ChatKey chat, std::vector<store::StoredMessage> log,
                                                       store::StoredMessage target, std::string intent);
 
-/// One reply as the planner asked for it: the writer's text (with what the
-/// turn found and the picked expressions) sent the way MaiBot sends replies.
-/// Records what she said.
+/// When the planner writes her replies: up to `count` learned expressions
+/// retrieved against the last lines of `log`, "当X时，可以Y"; no model call.
+lighter::Task<std::vector<std::string>> spoken_habits(Responder *r, store::ChatKey chat, std::vector<store::StoredMessage> log,
+                                                      usize count);
+
+/// How she talks (prompts/voice.md): the writer's rules, and the planner's
+/// when it writes her replies.
+std::string_view voice_rules();
+
+/// One reply as the planner asked for it, sent the way MaiBot sends replies:
+/// the planner's text when it wrote one (repaired; refused when nothing is
+/// left), else the writer's (with what the turn found and the picked
+/// expressions). Records what she said.
 lighter::Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vector<store::StoredMessage> log_lines,
                                  store::StoredMessage target, ChatInfo info, i64 started, Findings found);
 

@@ -20,6 +20,8 @@
 #include <xmake/bin2obj/planner_group_md.hpp>
 #include <xmake/bin2obj/planner_md.hpp>
 #include <xmake/bin2obj/planner_private_md.hpp>
+#include <xmake/bin2obj/reply_intent_md.hpp>
+#include <xmake/bin2obj/reply_text_md.hpp>
 
 #include <lilia/chat/delivery.h>
 #include <lilia/learn/frequency.h>
@@ -53,6 +55,18 @@ constexpr usize k_max_replies = 3;
 constexpr usize k_max_web_searches = 2;
 constexpr usize k_max_look_ups = 3;
 constexpr usize k_max_sticker_finds = 3;
+/// Reminders set per turn, and pending per chat.
+constexpr usize k_max_reminders_set = 2;
+constexpr usize k_max_pending_reminders = 5;
+/// When the planner writes her replies: learned expressions in its tail.
+constexpr usize k_spoken_habits = 5;
+
+/// The planner prompt's first line: it decides for her and the writer
+/// writes, or it speaks as her (`model.planner_writes`).
+constexpr std::string_view k_planner_role =
+    "你在旁观一段 QQ 聊天，替{name}决定她接下来要不要说话、回应哪条消息、大概怎么说。你不是{name}本人，不要替她写台词。";
+constexpr std::string_view k_speaker_role = "你在 QQ 聊天里就是{name}（下面说的「她」就是你）：每次决定她接下来要不要说话、回应哪条消息；"
+                                            "要说话，就由你写出她要发的话。";
 /// What the planner is told about the addressee hint, when hints are on.
 constexpr std::string_view k_hint_rule =
     "- 「像是在对她说」的估计是根据这个群以往的情况算出来的，只是参考；和聊天内容不一致时，以聊天内容为准。\n";
@@ -85,6 +99,13 @@ std::string_view style_name(ReplyStyle style) {
 
 /// Nothing to add, as a task (the other side of a when_all).
 Task<std::string> no_text() { co_return std::string(); }
+Task<std::vector<std::string>> no_lines() { co_return std::vector<std::string>(); }
+
+/// "她记得的关于小明的事：…", or empty when she knows nothing of them.
+Task<std::string> notes_about(Responder *r, store::ChatKey chat, i64 user, std::string name, std::string context) {
+    const auto facts = co_await r->memory->person_notes(user, chat, std::move(context), r->config.memory.facts_per_person);
+    co_return facts.empty() ? std::string() : std::format("她记得的关于{}的事：{}", name, facts);
+}
 
 /// Slang meanings for the terms others use in `log` (MaiBot's jargon
 /// reference); empty when slang learning is off or nothing matches.
@@ -237,8 +258,16 @@ Task<> Responder::run_turn(store::ChatKey chat) {
     const bool knows_people = memory && config.memory.facts;
     const bool has_stickers = stickers_ready(this);
     const auto rule = memory_rule(memory != nullptr, knows_people);
+    const bool writes = config.model.planner_writes;
+    // One pass fills the prompt, so the parts that carry placeholders of their
+    // own are filled first.
+    const auto role = fill_template(writes ? k_speaker_role : k_planner_role, {{"name", settings.name}});
+    auto reply_rules = fill_template(embedded(writes ? xmake::reply_text_md : xmake::reply_intent_md), {{"voice", voice_rules()}});
+    while (reply_rules.ends_with('\n')) reply_rules.pop_back();
     const auto prompt = situated(planner_prompt.empty() ? embedded(xmake::planner_md) : std::string_view(planner_prompt), chat,
                                  {{"name", settings.name},
+                                  {"role", role},
+                                  {"reply_rules", reply_rules},
                                   {"hint_rule", feedback && config.feedback.hint ? std::string_view(k_hint_rule) : std::string_view()},
                                   {"persona", persona},
                                   {"memory_rule", rule},
@@ -249,7 +278,8 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                                  .people = knows_people,
                                  .web = config.model.web_search,
                                  .stickers = has_stickers,
-                                 .poke = chat.type == "group"};
+                                 .poke = chat.type == "group",
+                                 .writes = writes};
     const auto tools = planner_tools(offered);
     const u64 cycle = ++state.cycles;
 
@@ -266,6 +296,23 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         auto [recalled, own] = co_await lighter::when_all(memory->recall(chat, rows), std::move(self_notes));
         notes.recall = std::move(recalled);
         notes.self_notes = std::move(own);
+    }
+    if (writes) {
+        // What the writer would get: expressions that fit the last lines, and
+        // what she knows of whoever called her (others through look_up_person).
+        const auto called = addressed ? addressed : named;
+        const auto calling = called ? std::ranges::find(rows, *called, &store::StoredMessage::message_id) : rows.end();
+        auto caller = no_text();
+        if (knows_people && calling != rows.end() && !calling->from_self && !is_notice(*calling)) {
+            std::string context;
+            for (auto it = rows.end() - static_cast<std::ptrdiff_t>(std::min<usize>(rows.size(), k_self_context)); it != rows.end(); ++it)
+                context += it->text + "\n";
+            caller = notes_about(this, chat, calling->sender_id, display_name(*calling), std::move(context));
+        }
+        auto habits = config.learning.enabled ? spoken_habits(this, chat, rows, k_spoken_habits) : no_lines();
+        auto [picked, known] = co_await lighter::when_all(std::move(habits), std::move(caller));
+        notes.habits = std::move(picked);
+        notes.known = std::move(known);
     }
     log::info("{} ready to plan in {} ms", describe(chat),
               std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - opened).count());
@@ -306,11 +353,13 @@ Task<> Responder::run_turn(store::ChatKey chat) {
     // Facts about the lines new to this round, not instructions: the planner decides.
     const auto facts = [&](const std::optional<i64> &called, i64 from_row, const std::vector<LineEdges> &edges) {
         std::vector<std::string> out;
-        if (chat.type != "group") return out;
+        // The notice that called her: a poke, or a reminder of hers.
         if (const auto it = called ? std::ranges::find(rows, *called, &store::StoredMessage::message_id) : rows.end();
             it != rows.end() && is_notice(*it)) {
-            out.push_back(std::format("#{} 有人戳了戳她。", it->row_id));
+            out.push_back(it->sender_name == k_reminder_sender ? std::format("#{} 是她自己定的提醒，到时间了。", it->row_id) :
+                                                                 std::format("#{} 有人戳了戳她。", it->row_id));
         }
+        if (chat.type != "group") return out;
         const auto join = [](const std::vector<std::string> &items) {
             std::string joined;
             for (const auto &item : items) joined += (joined.empty() ? "" : "、") + item;
@@ -367,7 +416,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             co_return Delivered{.refused = "那条消息已经被撤回了，没有回。"};
         }
         log::info("{} replies to {} ({}, to her {}, quote {}): {}", describe(chat), plan.target, style_name(plan.style),
-                  plan.to_her.empty() ? "?" : plan.to_her, plan.quote, plan.intent);
+                  plan.to_her.empty() ? "?" : plan.to_her, plan.quote, plan.text.empty() ? plan.intent : plan.text);
         co_return co_await deliver(this, chat, plan, rows, *target, info, now(), found);
     };
 
@@ -398,6 +447,10 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         ToolHandler{
             .name = "reply",
             .run = [&](const provider::ToolCall &, Plan plan, i64 turn_id) -> Task<Step> {
+                // When it writes, the planner says what she says; a call without
+                // it is not sent to the writer behind its back.
+                if (writes && plan.text.empty()) co_return Step{.receipt = "没有发：text 是空的，把她要说的话写进 text。"};
+                if (!writes) plan.text.clear();
                 const auto delivered = co_await reply_to(plan);
                 if (!delivered.refused.empty()) co_return Step{.receipt = delivered.refused};
                 if (!delivered.sent) co_return Step{.receipt = "没发出去。", .next = Next::END, .ended = "the reply failed"};
@@ -565,6 +618,35 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             },
         },
         ToolHandler{
+            // Her own timer, kept in the store: it fires as a line of this chat.
+            .name = "set_reminder",
+            .limit = k_max_reminders_set,
+            .run = [&](const provider::ToolCall &, Plan plan, i64) -> Task<Step> {
+                auto pending = store.pending_reminders(chat);
+                if (pending.has_value() && pending->size() >= k_max_pending_reminders)
+                    co_return Step{.receipt = std::format("这里已经有 {} 个提醒在等了，先取消不需要的再定。", pending->size())};
+                const i64 due = now() + plan.minutes * 60;
+                auto added = store.add_reminder({.chat = chat, .created = now(), .due = due, .note = plan.note});
+                if (added.has_error()) {
+                    log::error("cannot store a reminder: {}", added.error().message());
+                    co_return Step{.receipt = "没定上。"};
+                }
+                log::info("{} sets reminder r{} in {} min: {}", describe(chat), *added, plan.minutes, plan.note);
+                co_return Step{.receipt = std::format("定好了：r{}，{} 提醒她「{}」。", *added,
+                                                      format_local_time(due, settings.utc_offset_minutes).substr(11), plan.note)};
+            },
+        },
+        ToolHandler{
+            .name = "cancel_reminder",
+            .run = [&](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
+                const auto id = parse_reminder(string_field(call.input, "reminder"));
+                auto ended = id ? store.end_reminder(chat, *id, "cancelled") : Result<bool>(false);
+                if (!ended.has_value() || !*ended) co_return Step{.receipt = "没有这个编号的提醒（或者它已经到时间了）。"};
+                log::info("{} cancels reminder r{}", describe(chat), *id);
+                co_return Step{.receipt = std::format("r{} 取消了。", *id)};
+            },
+        },
+        ToolHandler{
             .name = "stay_silent",
             .stops = true,
             .run = [&](const provider::ToolCall &, Plan plan, i64) -> Task<Step> {
@@ -609,6 +691,8 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         }
         const auto edges = edges_of(rows);
         tail.facts = facts(addressed, tail.first_new_row, edges);
+        if (auto pending = store.pending_reminders(chat); pending.has_value())
+            tail.reminders = render_reminders(*pending, settings.utc_offset_minutes);
         tail.now = now();
         // The addressee prior: shown as a hint when on, always logged.
         const auto hint =
@@ -619,11 +703,12 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         const auto pictures = pictures_of(store, config.data_dir, rows, picture_cache);
         const auto rendered = render_session(prompt, info, rows, state.records, tail, edges, earlier, pictures);
         // Called, she will most likely answer the line that called her: its
-        // expressions are picked while the planner decides, not after it.
+        // expressions are picked while the planner decides, not after it (for
+        // the writer; a planner that writes has them in its tail).
         const auto called = addressed ? addressed : named;
         const auto calling = called ? std::ranges::find(rows, *called, &store::StoredMessage::message_id) : rows.end();
         std::optional<std::vector<provider::OutputItem>> planned;
-        if (calling != rows.end() && !calling->from_self && !is_notice(*calling)) {
+        if (!writes && calling != rows.end() && !calling->from_self && !is_notice(*calling)) {
             auto [decided, picked] = co_await lighter::when_all(call_planner(this, "planner", chat, rendered, tools),
                                                                 select_habits(this, chat, rows, *calling, {}));
             planned = std::move(decided);
@@ -684,6 +769,9 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             auto what = string_field(call->input, "feeling");
             if (what.empty()) what = string_field(call->input, "query");
             if (what.empty()) what = string_field(call->input, "sticker");
+            if (what.empty()) what = string_field(call->input, "text");
+            if (what.empty()) what = string_field(call->input, "note");
+            if (what.empty()) what = string_field(call->input, "reminder");
             const i64 turn_id = log_turn(call->name, std::move(what), parsed ? *parsed : Plan{.reason = parsed.error()});
             const auto step = co_await act(*call, std::move(parsed), turn_id);
             record.outcomes.push_back({.call_id = call->id, .receipt = step.receipt});

@@ -202,6 +202,19 @@ Task<> rejoin(Responder *r, i64 group) {
     if (newest.has_value() && !newest->empty()) co_await catch_up(r, group, newest->back().time);
 }
 
+/// Her reminders are looked at this often; a minute's precision is plenty.
+constexpr auto k_reminder_check = std::chrono::seconds(15);
+
+/// For the whole process: due reminders call her in their chat (after a
+/// restart too, late; while disconnected they wait).
+Task<> watch_reminders(Responder *r) {
+    for (;;) {
+        co_await lighter::sleep(k_reminder_check);
+        if (!r->session || !r->session->is_open()) continue;
+        for (const auto &chat : r->fire_reminders()) r->wake(chat);
+    }
+}
+
 Task<> handle_admin(Responder *r, store::StoredMessage command, std::string arguments) {
     std::string reply;
     if (arguments == "status") {
@@ -241,6 +254,7 @@ void Responder::attach(std::shared_ptr<onebot::Session> live, onebot::LoginInfo 
     self = std::move(login);
     if (next_notice_id == 0) next_notice_id = -now() * 1000;
     for (const auto group : config.chat.groups) spawn(rejoin(this, group));
+    if (!std::exchange(reminders_watched, true)) spawn(watch_reminders(this));
 }
 
 std::vector<store::StoredMessage> Responder::log_window(const store::ChatKey &chat) {

@@ -310,15 +310,43 @@ void test_planner() {
         for (const auto &tool : tools) out.push_back(tool.name);
         return out;
     };
-    require(names(chat::planner_tools({})) == std::vector<std::string>{"reply", "repeat", "wait", "stay_silent"},
-            "reply, repeat, wait, stay_silent");
+    require(names(chat::planner_tools({})) ==
+                std::vector<std::string>{"reply", "repeat", "wait", "set_reminder", "cancel_reminder", "stay_silent"},
+            "reply, repeat, wait, reminders, stay_silent");
     require(names(chat::planner_tools({.memory = true, .people = true, .web = true, .stickers = true, .poke = true})) ==
                 std::vector<std::string>{"reply", "find_sticker", "send_sticker", "repeat", "wait", "poke", "search_history",
-                                         "look_up_person", "search_web", "stay_silent"},
+                                         "look_up_person", "search_web", "set_reminder", "cancel_reminder", "stay_silent"},
             "with stickers, pokes, memory, people and the web");
+    const auto reply_schema = [](const chat::PlannerToolSet &set) { return chat::planner_tools(set).front().input_schema.required; };
+    require(std::ranges::contains(reply_schema({.writes = true}), std::string("text")) &&
+                !std::ranges::contains(reply_schema({.writes = true}), std::string("intent")) &&
+                std::ranges::contains(reply_schema({}), std::string("intent")),
+            "a planner that writes gives the text, else an intent");
     auto notice_line = stored(-5, t, std::string(chat::k_notice_sender), "小明戳了戳闭锁");
     notice_line.sender_id = 0;
     require(chat::is_notice(notice_line) && chat::render_line(notice_line, 480) == "[21:05] （群通知）小明戳了戳闭锁", "notice lines");
+    auto reminder_line = stored(-6, t, std::string(chat::k_reminder_sender), "她 20:55 定的提醒到了：喊大家");
+    reminder_line.sender_id = 0;
+    require(chat::is_notice(reminder_line) && chat::render_line(reminder_line, 480) == "[21:05] （提醒）她 20:55 定的提醒到了：喊大家",
+            "reminder lines are notices of their own kind");
+
+    // Her text, and reminders.
+    const auto written =
+        chat::parse_plan({OutputItem(tool_call("reply", R"({"target":"#105","style":"short","to_her":"called","text":" 在的 "})"))}, rows);
+    require(written.reply && written.text == "在的" && written.intent.empty(), "the text she says is read, trimmed");
+    const auto reminder = chat::parse_call(tool_call("set_reminder", R"({"minutes":10,"note":"喊大家上线"})").call, rows);
+    require(reminder && reminder->minutes == 10 && reminder->note == "喊大家上线", "a reminder in minutes, with what for");
+    require(chat::parse_call(tool_call("set_reminder", R"({"minutes":"30分钟","note":"x"})").call, rows)->minutes == 30,
+            "minutes leading a string count");
+    const auto too_late = chat::parse_call(tool_call("set_reminder", R"({"minutes":2000,"note":"x"})").call, rows);
+    const auto no_note = chat::parse_call(tool_call("set_reminder", R"({"minutes":5,"note":" "})").call, rows);
+    require(!too_late && too_late.error().contains("1440") && !no_note && no_note.error().contains("note"),
+            "past a day, or without a note, it is sent back");
+    require(chat::parse_reminder("r12") == 12 && chat::parse_reminder(" 7 ") == 7 && !chat::parse_reminder("r") &&
+                !chat::parse_reminder("r3x") && !chat::parse_reminder("0"),
+            "reminder numbers");
+    const std::vector<store::Reminder> pending{{.id = 3, .due = t + 300, .note = "喊大家"}};
+    require(chat::render_reminders(pending, 480) == "r3 10-03 21:10「喊大家」\n", chat::render_reminders(pending, 480));
 
     // Quotes become part of the text.
     const auto quoted = stored(7, t, "小明", "[回复 小红: 早] 今晚打不打 apex 啊大家都来吗来的扣1");

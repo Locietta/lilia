@@ -35,6 +35,9 @@ struct Plan {
     bool quote = false;
     ReplyStyle style = ReplyStyle::SHORT;
     std::string intent;
+    /// What she says, when the planner writes it (`model.planner_writes`);
+    /// empty: the writer writes from `intent`.
+    std::string text;
     /// What the picture in the target shows, in the planner's words; the
     /// writer always gets it (it may not see, or see well).
     std::string picture;
@@ -48,6 +51,9 @@ struct Plan {
     bool repeat = false;
     /// The poke tool: poke whoever wrote `target` (or poked her, for a poke notice).
     bool poke = false;
+    /// The set_reminder tool: in how many minutes, and what for.
+    i64 minutes = 0;
+    std::string note;
     std::string reason; ///< why she stays silent or waits
     /// What the planner wrote before its tool calls (its view of the chat);
     /// logged, never shown to the writer.
@@ -130,17 +136,22 @@ provider::History build_digest_history(std::string_view query, const std::vector
 provider::History build_writer_history(const WriterInput &input);
 
 /// "[HH:MM] name(qq): text", with "(她自己)" marking lilia's own lines (the
-/// planner is told it is not her); group notices as "[HH:MM] （群通知）text".
+/// planner is told it is not her); notices as "[HH:MM] （群通知）text".
 std::string render_line(const store::StoredMessage &message, i32 utc_offset_minutes);
 
 /// The sender's name as stored (card or nickname), else the QQ number.
 std::string display_name(const store::StoredMessage &message);
 
-/// Sender name of the group notice lines lilia stores (sender_id 0).
+/// Sender names of the notice lines lilia stores (sender_id 0): group
+/// notices, and her own reminders coming due.
 inline constexpr std::string_view k_notice_sender = "群通知";
+inline constexpr std::string_view k_reminder_sender = "提醒";
 
-/// A stored group notice ("小明戳了戳莉莉娅"), not someone's message.
+/// A stored notice ("小明戳了戳莉莉娅", a reminder of hers), not someone's message.
 inline bool is_notice(const store::StoredMessage &message) { return !message.from_self && message.sender_id == 0; }
+
+/// "（群通知）" / "（提醒）": what a notice line is, before its text.
+std::string notice_label(const store::StoredMessage &message);
 
 /// "[回复 小明: 前二十个字…] " for a message quoting `quoted`, which is named
 /// `self_name` when it is hers; "[回复] " when the quoted message is unknown.

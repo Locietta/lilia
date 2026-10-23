@@ -10,6 +10,7 @@
 #include <xmake/bin2obj/facts_md.hpp>
 #include <xmake/bin2obj/select_md.hpp>
 #include <xmake/bin2obj/self_facts_md.hpp>
+#include <xmake/bin2obj/voice_md.hpp>
 #include <xmake/bin2obj/writer_group_md.hpp>
 #include <xmake/bin2obj/writer_private_md.hpp>
 
@@ -77,21 +78,22 @@ std::string_view quoted_phrase(std::string_view style) {
     return style;
 }
 
-} // namespace
+/// The last `count` lines of `log` as "name: text".
+std::vector<std::string> recent_lines(const Responder *r, const std::vector<store::StoredMessage> &log, usize count) {
+    std::vector<std::string> recent;
+    for (usize i = log.size() > count ? log.size() - count : 0; i < log.size(); ++i)
+        recent.push_back(speaker(r, log[i]) + ": " + log[i].text);
+    return recent;
+}
 
-namespace detail {
-
-/// MaiBot's expression selection, after the planner (or beside it when she is
-/// called, without its intent): candidates retrieved by embedding against the
-/// intent and the chat (MMR for variety), or a weighted sample without
-/// embeddings; then a selector call with the recent chat picks 0 to
-/// `max_selected`. Picks are marked active.
-Task<std::vector<std::string>> select_habits(Responder *r, store::ChatKey chat, std::vector<store::StoredMessage> log,
-                                             store::StoredMessage target, std::string intent) {
+/// The learned expressions `chat` may use, retrieved against `query` by
+/// embedding (MMR for variety, at most `top_k`), or a weighted sample without
+/// embeddings; empty when too few are learned.
+Task<std::vector<store::Expression>> expression_candidates(Responder *r, store::ChatKey chat, std::string query, usize top_k) {
     const auto &learning = r->config.learning;
-    if (!learning.enabled) co_return std::vector<std::string>{};
+    if (!learning.enabled) co_return std::vector<store::Expression>{};
     auto rows = r->store.expressions(0);
-    if (rows.has_error()) co_return std::vector<std::string>{};
+    if (rows.has_error()) co_return std::vector<store::Expression>{};
     const auto frequent = r->store.frequent_terms(chat);
     std::erase_if(*rows, [&](const store::Expression &row) {
         if (learning.checked_only && !row.checked) return true;
@@ -109,26 +111,38 @@ Task<std::vector<std::string>> select_habits(Responder *r, store::ChatKey chat, 
         }
         return true;
     });
-    if (rows->size() < k_min_candidates) co_return std::vector<std::string>{};
-
-    std::vector<std::string> recent;
-    for (usize i = log.size() > k_selector_context ? log.size() - k_selector_context : 0; i < log.size(); ++i) {
-        recent.push_back(speaker(r, log[i]) + ": " + log[i].text);
-    }
+    if (rows->size() < k_min_candidates) co_return std::vector<store::Expression>{};
 
     std::vector<store::Expression> candidates;
     if (r->memory) {
         // MaiBot's expression retrieval: by meaning, MMR for variety.
         std::vector<retrieval::Document> documents;
         for (const auto &row : *rows) documents.push_back({.id = row.id, .texts = {learn::expression_text(row.situation, row.style)}});
-        std::string query = std::format("{}\n要回应的消息：{}\n最近的聊天：\n", intent, target.text);
-        for (usize i = recent.size() > 3 ? recent.size() - 3 : 0; i < recent.size(); ++i) query += recent[i] + "\n";
         const auto matches = co_await r->memory->retriever.search(retrieval::k_expression_task, std::move(query), documents,
-                                                                  {.top_k = learning.candidates, .mmr_lambda = k_mmr_lambda});
+                                                                  {.top_k = top_k, .mmr_lambda = k_mmr_lambda});
         for (const auto &match : matches) candidates.push_back((*rows)[match.index]);
-        if (candidates.size() < k_min_candidates) candidates.clear();
+        if (candidates.size() < std::min(k_min_candidates, top_k)) candidates.clear();
     }
     if (candidates.empty()) candidates = sample_fallback(*std::move(rows), r->rng);
+    if (candidates.size() > top_k) candidates.resize(top_k);
+    co_return candidates;
+}
+
+} // namespace
+
+namespace detail {
+
+/// MaiBot's expression selection, after the planner (or beside it when she is
+/// called, without its intent): candidates retrieved against the intent and
+/// the chat, then a selector call with the recent chat picks 0 to
+/// `max_selected`. Picks are marked active.
+Task<std::vector<std::string>> select_habits(Responder *r, store::ChatKey chat, std::vector<store::StoredMessage> log,
+                                             store::StoredMessage target, std::string intent) {
+    const auto &learning = r->config.learning;
+    auto recent = recent_lines(r, log, k_selector_context);
+    std::string query = std::format("{}\n要回应的消息：{}\n最近的聊天：\n", intent, target.text);
+    for (usize i = recent.size() > 3 ? recent.size() - 3 : 0; i < recent.size(); ++i) query += recent[i] + "\n";
+    const auto candidates = co_await expression_candidates(r, chat, std::move(query), learning.candidates);
     if (candidates.empty()) co_return std::vector<std::string>{};
 
     learn::SelectionInput input{
@@ -151,6 +165,21 @@ Task<std::vector<std::string>> select_habits(Responder *r, store::ChatKey chat, 
     std::ignore = r->store.touch_expressions(ids, r->now());
     log::info("{} picks {} of {} learned expression(s)", describe(chat), picked.size(), candidates.size());
     co_return picked;
+}
+
+Task<std::vector<std::string>> spoken_habits(Responder *r, store::ChatKey chat, std::vector<store::StoredMessage> log, usize count) {
+    std::string query = "最近的聊天：\n";
+    for (const auto &line : recent_lines(r, log, 3)) query += line + "\n";
+    const auto candidates = co_await expression_candidates(r, chat, std::move(query), count);
+    std::vector<std::string> out;
+    for (const auto &row : candidates) out.push_back(std::format("当{}时，可以{}", row.situation, row.style));
+    co_return out;
+}
+
+std::string_view voice_rules() {
+    auto voice = embedded(xmake::voice_md);
+    while (voice.ends_with('\n') || voice.ends_with('\r')) voice.remove_suffix(1);
+    return voice;
 }
 
 } // namespace detail
@@ -252,45 +281,6 @@ Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vecto
     const auto decided = std::chrono::steady_clock::now();
     auto &state = r->chats[chat];
     const auto &settings = r->config.chat;
-    std::vector<std::string> habits;
-    if (plan.style != ReplyStyle::LONG) {
-        if (found.habits && found.habits_for == plan.target) {
-            habits = *std::move(found.habits);
-        } else {
-            habits = co_await select_habits(r, chat, log_lines, target, plan.intent);
-        }
-    }
-    const auto previous = std::ranges::find(state.replied, plan.target, &std::pair<i64, std::string>::first);
-    const auto people = co_await known_people(r, chat, target, log_lines, found.people);
-    // The planner's description of the picture always goes; the picture too
-    // when the writer can see.
-    std::vector<provider::ImagePart> pictures;
-    if (r->config.model.writer_vision) {
-        auto shown = pictures_of(r->store, r->config.data_dir, {target}, r->picture_cache);
-        if (const auto found_pictures = shown.find(target.row_id); found_pictures != shown.end())
-            pictures = std::move(found_pictures->second);
-    }
-    const auto history = build_writer_history({
-        .persona = r->persona,
-        .rules = situated(r->writer_rules, chat, {}, embedded(xmake::writer_group_md), embedded(xmake::writer_private_md)),
-        .info = info,
-        .recent = log_lines,
-        .target = target,
-        .plan = plan,
-        .now = started,
-        .utc_offset_minutes = settings.utc_offset_minutes,
-        .log_bytes = std::numeric_limits<usize>::max(), // log_window() bounds it
-        .reference = std::move(found.online),
-        .jargon = found.jargon,
-        .habits = habits,
-        .remembered = std::move(found.remembered),
-        .earlier = std::move(found.earlier),
-        .known = people,
-        .self_notes = std::move(found.self_notes),
-        .presence = std::move(found.presence),
-        .previous_reply = previous == state.replied.end() ? std::string() : previous->second,
-        .pictures = std::move(pictures),
-    });
     // Emoji go unless people use them (they show up in learned expressions).
     auto styles = r->store.expression_styles();
     const ReplyLimits limits{
@@ -301,22 +291,73 @@ Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vecto
         .kept_emoji = emoji_in(styles.has_value() ? *styles : std::vector<std::string>{}),
         .keep_asides = plan.style == ReplyStyle::LONG,
     };
-    // The writer, then its fallbacks while nothing usable comes back. Every
-    // repair is logged by kind (never the text) so their rates can be read.
+    // Every repair is logged by kind (never the text) so their rates can be read.
+    const auto log_repairs = [&](const Repaired &repaired, std::string_view who, std::string_view model) {
+        if (repaired.repairs.empty()) return;
+        std::string kinds;
+        for (const auto kind : repaired.repairs) kinds += std::format("{}{}", kinds.empty() ? "" : ", ", kind);
+        log::warn("{} {} output repaired ({}): {}", describe(chat), who, model, kinds);
+    };
     Repaired repaired;
-    for (usize attempt = 0; attempt <= r->writer_fallbacks.size() && repaired.text.empty(); ++attempt) {
-        auto &provider = attempt == 0 ? r->writer : r->writer_fallbacks[attempt - 1].provider;
-        const auto &model = attempt == 0 ? r->config.model.model : r->writer_fallbacks[attempt - 1].model;
-        if (attempt > 0) log::warn("writer fallback for {}: {}", describe(chat), model);
-        const auto written = co_await call_model(r, provider, model, "writer", chat, history, {});
-        if (!written) continue;
-        const auto raw = final_text(*written);
-        log::debug("writer raw: {}", raw);
-        repaired = repair_reply(raw, log_lines, info, settings.aliases, limits);
-        if (!repaired.repairs.empty()) {
-            std::string kinds;
-            for (const auto kind : repaired.repairs) kinds += std::format("{}{}", kinds.empty() ? "" : ", ", kind);
-            log::warn("{} writer output repaired ({}): {}", describe(chat), model, kinds);
+    if (!plan.text.empty()) {
+        // The planner wrote it (model.planner_writes): the same repairs, and
+        // when nothing is left it writes again.
+        repaired = repair_reply(plan.text, log_lines, info, settings.aliases, limits);
+        log_repairs(repaired, "planner", r->config.model.planner_model);
+        if (repaired.text.empty())
+            co_return Delivered{.refused = "这句话修完什么都不剩了（只剩名字、引号、括号或者表情），没有发；换个说法再写。"};
+    } else {
+        std::vector<std::string> habits;
+        if (plan.style != ReplyStyle::LONG) {
+            if (found.habits && found.habits_for == plan.target) {
+                habits = *std::move(found.habits);
+            } else {
+                habits = co_await select_habits(r, chat, log_lines, target, plan.intent);
+            }
+        }
+        const auto previous = std::ranges::find(state.replied, plan.target, &std::pair<i64, std::string>::first);
+        const auto people = co_await known_people(r, chat, target, log_lines, found.people);
+        // The planner's description of the picture always goes; the picture too
+        // when the writer can see.
+        std::vector<provider::ImagePart> pictures;
+        if (r->config.model.writer_vision) {
+            auto shown = pictures_of(r->store, r->config.data_dir, {target}, r->picture_cache);
+            if (const auto found_pictures = shown.find(target.row_id); found_pictures != shown.end())
+                pictures = std::move(found_pictures->second);
+        }
+        const auto history = build_writer_history({
+            .persona = r->persona,
+            .rules = situated(r->writer_rules, chat, {{"voice", voice_rules()}}, embedded(xmake::writer_group_md),
+                              embedded(xmake::writer_private_md)),
+            .info = info,
+            .recent = log_lines,
+            .target = target,
+            .plan = plan,
+            .now = started,
+            .utc_offset_minutes = settings.utc_offset_minutes,
+            .log_bytes = std::numeric_limits<usize>::max(), // log_window() bounds it
+            .reference = std::move(found.online),
+            .jargon = found.jargon,
+            .habits = habits,
+            .remembered = std::move(found.remembered),
+            .earlier = std::move(found.earlier),
+            .known = people,
+            .self_notes = std::move(found.self_notes),
+            .presence = std::move(found.presence),
+            .previous_reply = previous == state.replied.end() ? std::string() : previous->second,
+            .pictures = std::move(pictures),
+        });
+        // The writer, then its fallbacks while nothing usable comes back.
+        for (usize attempt = 0; attempt <= r->writer_fallbacks.size() && repaired.text.empty(); ++attempt) {
+            auto &provider = attempt == 0 ? r->writer : r->writer_fallbacks[attempt - 1].provider;
+            const auto &model = attempt == 0 ? r->config.model.model : r->writer_fallbacks[attempt - 1].model;
+            if (attempt > 0) log::warn("writer fallback for {}: {}", describe(chat), model);
+            const auto written = co_await call_model(r, provider, model, "writer", chat, history, {});
+            if (!written) continue;
+            const auto raw = final_text(*written);
+            log::debug("writer raw: {}", raw);
+            repaired = repair_reply(raw, log_lines, info, settings.aliases, limits);
+            log_repairs(repaired, "writer", model);
         }
     }
     const auto &reply = repaired.text;

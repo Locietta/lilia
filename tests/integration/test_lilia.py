@@ -776,6 +776,8 @@ def test_reply_and_reconnect(tmp_path):
         "wait",
         "poke",
         "search_web",
+        "set_reminder",
+        "cancel_reminder",
         "stay_silent",
     ]
     # The round, its result, then her own lines: one persistent history.

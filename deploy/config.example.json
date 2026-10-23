@@ -15,6 +15,8 @@
     // Decides whether and how she speaks (one tool call per turn).
     "planner_model": "deepseek-flash",
     "planner_max_tokens": 400,
+    // true: the planner writes her replies itself, no writer call (one model with tools).
+    "planner_writes": false,
     // A backup writer on OpenCode Go (its API root, "provider": "opencode");
     // the planner_fallbacks take the same entries.
     // "writer_fallbacks": [{"model": "deepseek-v4.1-flash", "base_url": "https://opencode.ai/inference/go",

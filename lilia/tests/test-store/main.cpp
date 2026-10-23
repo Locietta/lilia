@@ -80,6 +80,24 @@ void test_llm_calls() {
     require(*db->expression_styles() == std::vector<std::string>{"用\"笑死\""}, "styles alone");
 }
 
+void test_reminders() {
+    auto db = store::Store::open_memory();
+    require(db.has_value(), "open");
+    const store::ChatKey group{.type = "group", .id = 1};
+    const store::ChatKey other{.type = "group", .id = 2};
+    const auto later = *db->add_reminder({.chat = group, .created = 100, .due = 900, .note = "晚点"});
+    const auto soon = *db->add_reminder({.chat = group, .created = 100, .due = 700, .note = "喊大家"});
+    std::ignore = *db->add_reminder({.chat = other, .created = 100, .due = 800, .note = "别的群"});
+    const auto pending = *db->pending_reminders(group);
+    require(pending.size() == 2 && pending[0].id == soon && pending[0].note == "喊大家" && pending[0].due == 700 && pending[1].id == later,
+            "a chat's pending reminders, soonest first");
+    const auto due = *db->due_reminders(800);
+    require(due.size() == 2 && due[0].id == soon && due[1].chat == other, "every chat's that are due");
+    require(*db->end_reminder(group, soon, "fired") && !*db->end_reminder(group, soon, "cancelled"), "a reminder ends once");
+    require(!*db->end_reminder(other, later, "cancelled"), "only in its own chat");
+    require(db->due_reminders(800)->size() == 1 && db->pending_reminders(group)->size() == 1, "an ended one is no longer pending");
+}
+
 void test_file_store() {
     const auto dir = std::filesystem::temp_directory_path() /
                      ("lilia-test-store-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -171,6 +189,9 @@ void test_config() {
                 search->model.helper_fallbacks.size() == 1,
             "engines, hosted search and helper fallbacks parse");
     require(parse_config(R"({"search": {"engines": [{"kind": "bing"}]}})").has_error(), "an unknown engine is refused");
+    auto writes = parse_config(R"({"model": {"planner_writes": true, "planner_max_tokens": 400, "max_tokens": 2048}})");
+    require(writes.has_value() && writes->model.planner_tokens() == 2048 && parsed->model.planner_tokens() == 400,
+            "a planner that writes gets the writer's room");
     require(parse_config(R"({"model": {"writer_fallbacks": [{"model": "m", "provider": "x"}]}})").has_error(), "a fallback's too");
 
     set_env("LILIA_TEST_KEY", "sk-test");
@@ -211,6 +232,7 @@ int main() {
     try {
         test_messages();
         test_llm_calls();
+        test_reminders();
         test_file_store();
         test_migration();
         test_config();

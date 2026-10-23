@@ -3,6 +3,7 @@
 #include <deque>
 #include <expected>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -46,6 +47,11 @@ struct PlannerTail {
     std::string self_notes;         ///< what she said about herself before
     std::string jargon;             ///< slang in the recent lines
     std::string recall;             ///< an older window summary the chat brings back
+    std::string reminders;          ///< her pending reminders here (render_reminders)
+    /// When the planner writes her replies: learned expressions that fit the
+    /// recent lines ("当X时，可以Y"), and what she knows about whoever called her.
+    std::vector<std::string> habits;
+    std::string known;
     i64 now = 0;
     i32 utc_offset_minutes = 480;
 };
@@ -91,7 +97,15 @@ struct PlannerToolSet {
     bool web = false;      ///< search_web
     bool stickers = false; ///< find_sticker and send_sticker
     bool poke = false;     ///< poke (groups only)
+    /// reply carries the text she says instead of an intent for the writer.
+    bool writes = false;
 };
+
+/// "r3 10-24 21:40「喊大家打游戏」" lines for the tail; empty when none.
+std::string render_reminders(const std::vector<store::Reminder> &reminders, i32 utc_offset_minutes);
+
+/// "r3" or "3" -> 3; nullopt when it is not a reminder number.
+std::optional<i64> parse_reminder(std::string_view text);
 
 /// The planner's tools; the same every round, so they never break the cache.
 std::vector<provider::ToolDefinition> planner_tools(const PlannerToolSet &set);

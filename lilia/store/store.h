@@ -174,13 +174,22 @@ struct PlannerTurn {
     i64 first_new_row = 0;
     i64 shown_row = 0;
     std::string tool;
-    std::string argument; ///< feeling, query or sticker
+    std::string argument; ///< feeling, query, sticker, her text, a reminder's note or number
     i64 target_message_id = 0;
     std::string to_her;
     std::string sent_message_ids;
     std::string analysis;
     std::string reason;
     std::string hint;
+};
+
+/// Something she set herself to come back to (the planner's set_reminder).
+struct Reminder {
+    i64 id = 0;
+    ChatKey chat;
+    i64 created = 0; ///< unix seconds
+    i64 due = 0;     ///< unix seconds
+    std::string note;
 };
 
 /// Whether a line was said to her, judged in hindsight (or by a person), with
@@ -347,6 +356,16 @@ struct Store {
     Result<std::vector<PlannerTurn>> planner_turns(const ChatKey &chat, i64 since);
     /// Forgets rounds older than `before`; returns how many went.
     Result<i64> prune_planner_turns(i64 before);
+
+    /// Reminders: pending until they fire or are cancelled.
+    Result<i64> add_reminder(const Reminder &reminder);
+    /// A chat's pending reminders, soonest first.
+    Result<std::vector<Reminder>> pending_reminders(const ChatKey &chat);
+    /// Every chat's pending reminders due by `now`, soonest first.
+    Result<std::vector<Reminder>> due_reminders(i64 now);
+    /// Ends a pending reminder ("fired" or "cancelled"); false when it was
+    /// not pending in `chat`.
+    Result<bool> end_reminder(const ChatKey &chat, i64 id, std::string_view state);
 
     /// Hindsight feedback: how far a chat has been judged, labels (one per
     /// message, the first kept), effects of her messages, fitted models.

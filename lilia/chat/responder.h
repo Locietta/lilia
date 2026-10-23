@@ -74,6 +74,11 @@ struct Responder {
     /// The message is stored as recalled and is never answered.
     void recall(const store::ChatKey &chat, i64 message_id);
 
+    /// Her reminders that are due become "（提醒）…" lines that call her, like
+    /// an @; returns the chats that now wait for a turn (the caller wakes
+    /// them). Nothing fires before there is a session or an outbox.
+    std::vector<store::ChatKey> fire_reminders();
+
     /// Her name in `chat`: the group card when she has one, else the QQ nickname.
     std::string self_name(const store::ChatKey &chat) const;
 
@@ -214,6 +219,8 @@ struct Responder {
     /// Message ids for stored notice lines: negative, so they never collide
     /// with QQ's; counts down from the start time in milliseconds.
     i64 next_notice_id = 0;
+    /// The loop that fires due reminders runs (started on the first connection).
+    bool reminders_watched = false;
 };
 
 /// Built-in persona used until the data directory has a persona.md.

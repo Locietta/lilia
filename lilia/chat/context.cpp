@@ -29,6 +29,10 @@ std::string display_name(const store::StoredMessage &message) {
     return message.sender_name.empty() ? std::to_string(message.sender_id) : message.sender_name;
 }
 
+std::string notice_label(const store::StoredMessage &message) {
+    return std::format("（{}）", message.sender_name.empty() ? k_notice_sender : std::string_view(message.sender_name));
+}
+
 namespace {
 
 /// Newest-first walk that keeps whole lines within `budget` bytes, returned
@@ -170,7 +174,7 @@ std::string quote_prefix(const store::StoredMessage *quoted, std::string_view se
 
 std::string render_line(const store::StoredMessage &message, i32 utc_offset_minutes) {
     std::string line = std::format("[{:%H:%M}] ", local_seconds(message.time, utc_offset_minutes));
-    if (is_notice(message)) return line + "（群通知）" + message.text;
+    if (is_notice(message)) return line + notice_label(message) + message.text;
     line += display_name(message);
     line += message.from_self ? std::string("(她自己)") : "(" + std::to_string(message.sender_id) + ")";
     line += ": ";
@@ -238,7 +242,7 @@ provider::History build_writer_history(const WriterInput &input) {
     provider::append_system(history, input.rules);
 
     const auto turn_text = [](const store::StoredMessage &message) {
-        if (is_notice(message)) return "（群通知）" + message.text;
+        if (is_notice(message)) return notice_label(message) + message.text;
         return message.from_self ? message.text : display_name(message) + ": " + message.text;
     };
     const auto kept = fit_lines(input.recent, input.log_bytes, turn_text);

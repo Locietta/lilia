@@ -155,7 +155,7 @@ provider::Provider make_client(const ModelConfig &model, const std::string &kind
 provider::Provider make_planner(const ModelConfig &model) {
     const bool own = !model.planner_base_url.empty();
     return make_client(model, own ? model.planner_provider : model.provider, own ? model.planner_base_url : model.base_url,
-                       own ? model.planner_api_key : model.api_key, model.planner_model, model.planner_max_tokens, model.planner_force_tool,
+                       own ? model.planner_api_key : model.api_key, model.planner_model, model.planner_tokens(), model.planner_force_tool,
                        own && model.planner_bearer, own ? model.planner_thinking_off : std::string(), true, model.planner_reasoning_effort);
 }
 
@@ -183,7 +183,7 @@ std::vector<chat::Responder::NamedProvider> make_planner_fallbacks(const ModelCo
         fallbacks.push_back({
             .model = fallback.model,
             .provider = make_client(model, own ? fallback.provider : model.provider, own ? fallback.base_url : model.base_url,
-                                    fallback.api_key.empty() ? model.api_key : fallback.api_key, fallback.model, model.planner_max_tokens,
+                                    fallback.api_key.empty() ? model.api_key : fallback.api_key, fallback.model, model.planner_tokens(),
                                     model.planner_force_tool, !fallback.api_key.empty() && fallback.bearer, fallback.thinking_off, true,
                                     fallback.reasoning_effort),
         });
@@ -645,6 +645,10 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
         co_return 0;
     }
     while (next_line < lines.size()) {
+        // Her reminders come due in the replay's time too, before the next
+        // line (at its time: there is no clock between lines).
+        sim = std::max(sim, lines[next_line].t);
+        for (const auto &due : responder.fire_reminders()) co_await responder.run_turn(due);
         if (const auto chat = feed(lines[next_line++])) {
             // As turn_worker: look again while messages left from the turn wait.
             co_await responder.run_turn(*chat);
