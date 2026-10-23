@@ -501,8 +501,9 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
         } else if (!plan.reply) {
             print(std::format("        · {}：{}", plan.follow_up ? "到此为止" : "不说话", plan.reason));
         } else {
-            print(
-                std::format("        · 回复 {}（{}{}）：{}", plan.target, style_name(plan.style), plan.quote ? "，引用" : "", plan.intent));
+            // Notices (a poke, a reminder) have negative ids.
+            print(std::format("        · 回复 {}（{}{}）：{}", plan.target < 0 ? std::string("通知") : std::to_string(plan.target),
+                              style_name(plan.style), plan.quote ? "，引用" : "", plan.text.empty() ? plan.intent : plan.text));
         }
     };
 
@@ -648,7 +649,12 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
         // Her reminders come due in the replay's time too, before the next
         // line (at its time: there is no clock between lines).
         sim = std::max(sim, lines[next_line].t);
-        for (const auto &due : responder.fire_reminders()) co_await responder.run_turn(due);
+        for (const auto &due : responder.fire_reminders()) {
+            print(std::format("[{}] （提醒）{}", clock(sim), responder.chats[due].flow.unseen.back().text));
+            co_await responder.run_turn(due);
+        }
+        // Its waits may have fed the rest of the log.
+        if (next_line >= lines.size()) break;
         if (const auto chat = feed(lines[next_line++])) {
             // As turn_worker: look again while messages left from the turn wait.
             co_await responder.run_turn(*chat);
