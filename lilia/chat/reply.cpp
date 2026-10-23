@@ -380,7 +380,6 @@ Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vecto
     }
     if (sent == 0) co_return Delivered{};
     if (r->memory && r->config.memory.facts) r->spawn(learn_self_facts(r, chat, own, log_lines));
-    note_spoke(state.flow);
     if (r->memory && r->config.memory.facts && !target.from_self && !is_notice(target)) r->spawn(learn_facts(r, chat, target, log_lines));
 
     std::string said;

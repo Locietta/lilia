@@ -645,14 +645,11 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
         co_return 0;
     }
     while (next_line < lines.size()) {
-        // No timers here: lines held back by the idle backoff wait for the next line.
-        if (const auto chat = feed(lines[next_line++]);
-            chat && chat::should_plan(responder.chats[*chat].flow, responder.flow_settings(), responder.now())) {
-            // As turn_worker: look again while messages left from the turn call for it.
+        if (const auto chat = feed(lines[next_line++])) {
+            // As turn_worker: look again while messages left from the turn wait.
             co_await responder.run_turn(*chat);
             auto &state = responder.chats[*chat];
-            for (int extra = 0; extra < 3 && chat::should_plan(state.flow, responder.flow_settings(), responder.now()); ++extra)
-                co_await responder.run_turn(*chat);
+            for (int extra = 0; extra < 3 && !state.flow.unseen.empty(); ++extra) co_await responder.run_turn(*chat);
         }
     }
     co_await tasks.join();

@@ -135,23 +135,6 @@ struct TypoConfig {
     bool correction_quote = true;
 };
 
-/// Her day (live only; replay and tests ignore it): asleep at night and a few
-/// busy stretches.
-struct ScheduleConfig {
-    bool enabled = false;
-    /// Local "HH:MM". Asleep she does nothing; whoever called her is answered
-    /// once she is up.
-    std::string sleep_start = "01:30";
-    std::string sleep_end = "07:00";
-    /// Busy stretches per day, at random times between 09:00 and 22:00 (the
-    /// same all day). Busy, she does not chime in; a call is answered late.
-    u32 busy_blocks = 2;
-    u32 busy_min_minutes = 20;
-    u32 busy_max_minutes = 60;
-    u32 busy_reply_min_seconds = 60;
-    u32 busy_reply_max_seconds = 300;
-};
-
 struct ChatConfig {
     /// Only these groups are logged and answered.
     std::vector<i64> groups;
@@ -167,10 +150,6 @@ struct ChatConfig {
     usize context_messages = 40;
     /// Byte budget for the rendered chat log; older lines are dropped first.
     usize context_bytes = 12'000;
-    /// 0..1, how often the planner looks: every ceil(1/talk_value) new
-    /// messages (1, MaiBot's default: every batch); 0 only when called. It
-    /// always sees everything that came in; it decides whether she speaks.
-    double talk_value = 1;
     /// Wait for a burst of messages to end before deciding; not when she is
     /// called (an @, a quote of hers, her name, a private message).
     u32 debounce_seconds = 3;
@@ -179,7 +158,6 @@ struct ChatConfig {
     /// typing; 0 sends immediately.
     double typing_speed = 1.0;
     TypoConfig typos;
-    ScheduleConfig schedule;
     /// How long a turn waits for the pictures of new messages to be fetched.
     u32 image_wait_seconds = 8;
     /// Input plus output tokens per local calendar day across all chats

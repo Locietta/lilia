@@ -382,7 +382,6 @@ Task<> Responder::run_turn(store::ChatKey chat) {
     const auto spoke = [&](std::string receipt) {
         ++replies;
         waits = 0;
-        note_spoke(state.flow);
         if (replies >= k_max_replies) return Step{.receipt = std::move(receipt), .next = Next::END, .ended = "replied enough"};
         return Step{.receipt = std::move(receipt)};
     };
@@ -515,7 +514,6 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                     co_return Step{.receipt = "没戳成。"};
                 }
                 state.poked[user] = now();
-                note_spoke(state.flow);
                 if (observer) observer(chat, plan, {"[戳一戳]"});
                 log::info("{} pokes {}", describe(chat), user);
                 co_return Step{.receipt = std::format("她戳了戳 {}。", person(this, chat, user))};
@@ -708,7 +706,6 @@ Task<> Responder::run_turn(store::ChatKey chat) {
     }
     if (replies == 0) {
         log::info("{} stays silent: {}", describe(chat), ended);
-        note_silent(state.flow, now());
         if (observer) observer(chat, {.reason = ended, .analysis = analysis}, {});
     } else {
         log::info("{} ends the turn after {} repl{}: {}", describe(chat), replies, replies == 1 ? "y" : "ies", ended);

@@ -1,7 +1,5 @@
 #include "flow.h"
 
-#include <algorithm>
-#include <cmath>
 #include <set>
 
 #include <lilia/chat/delivery.h>
@@ -11,10 +9,6 @@ namespace lilia::chat {
 namespace {
 
 constexpr usize k_repeat_max_code_points = 20;
-/// Silence credit: the interval never counts as less than this, and a gap
-/// longer than this cap enters the average as the cap.
-constexpr double k_min_interval = 30;
-constexpr i64 k_max_interval_sample = 600;
 
 } // namespace
 
@@ -34,58 +28,6 @@ std::optional<RepeatChain> repeat_chain(const std::vector<store::StoredMessage> 
         people.insert(it->sender_id);
     }
     return RepeatChain{.text = text, .people = people.size()};
-}
-
-void note_arrival(Flow &flow, i64 now) {
-    if (flow.last_arrival > 0) {
-        const i64 gap = std::max<i64>(now - flow.last_arrival, 0);
-        if (flow.unseen.empty()) flow.quiet_before = gap;
-        // A night's silence says nothing about how fast people talk.
-        const double sample = static_cast<double>(std::min(gap, k_max_interval_sample));
-        flow.interval = flow.interval == 0 ? sample : 0.8 * flow.interval + 0.2 * sample;
-    } else if (flow.unseen.empty()) {
-        flow.quiet_before = 0;
-    }
-    flow.last_arrival = now;
-}
-
-namespace {
-
-bool backing_off(const Flow &flow, const FlowSettings &settings, i64 now) {
-    return now < flow.backoff_until && flow.unseen.size() < settings.burst_bypass;
-}
-
-} // namespace
-
-bool should_plan(const Flow &flow, const FlowSettings &settings, i64 now) {
-    if (flow.unseen.empty()) return false;
-    if (flow.addressed || flow.named) return true;
-    if (backing_off(flow, settings, now) || settings.talk_value <= 0) return false;
-    const auto threshold = static_cast<usize>(std::ceil(1.0 / std::min(settings.talk_value, 1.0)));
-    const double pace = std::max(flow.interval, k_min_interval);
-    const auto credit = std::min(static_cast<usize>(static_cast<double>(flow.quiet_before) / pace), threshold - 1);
-    return flow.unseen.size() + credit >= threshold;
-}
-
-std::optional<i64> next_check(const Flow &flow, const FlowSettings &settings, i64 now) {
-    // Held back by the backoff only: look again when it ends, not when the
-    // next message happens to arrive.
-    if (flow.unseen.empty() || settings.talk_value <= 0 || !backing_off(flow, settings, now)) return std::nullopt;
-    Flow later = flow;
-    later.backoff_until = 0;
-    return should_plan(later, settings, flow.backoff_until) ? std::optional(flow.backoff_until) : std::nullopt;
-}
-
-void note_silent(Flow &flow, i64 now) {
-    flow.silent_streak += 1;
-    if (flow.silent_streak < 2) return;
-    const u32 doublings = std::min<u32>(flow.silent_streak - 2, 5);
-    flow.backoff_until = now + std::min<i64>(i64{15} << doublings, 300);
-}
-
-void note_spoke(Flow &flow) {
-    flow.silent_streak = 0;
-    flow.backoff_until = 0;
 }
 
 } // namespace lilia::chat

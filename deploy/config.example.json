@@ -42,9 +42,8 @@
     "admins": [],
     "name": "莉莉娅",
     "aliases": ["lilia", "莉莉娅"],
-    // How often the planner looks: every ceil(1/talk_value) new messages (1 =
-    // every batch, MaiBot's default; 0 = only when called). It decides whether she speaks.
-    "talk_value": 1,
+    // Every batch of new messages gets a planner turn, once the burst has been
+    // quiet this long (at once when she is called); the planner decides whether she speaks.
     "debounce_seconds": 3,
     "typing_speed": 1.0,
     // A turn waits this long for new images to be described.

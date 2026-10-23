@@ -8,7 +8,6 @@
 #include <lilia/chat/context.h>
 #include <lilia/chat/delivery.h>
 #include <lilia/chat/flow.h>
-#include <lilia/chat/schedule.h>
 #include <lilia/chat/session.h>
 #include <lilia/chat/trigger.h>
 #include <lilia/chat/typos.h>
@@ -465,68 +464,6 @@ void test_writer() {
             "short reply reference discourages numbers and dates");
 }
 
-void test_flow() {
-    chat::FlowSettings settings{.talk_value = 0.25};
-    chat::Flow flow;
-    require(!chat::should_plan(flow, settings, 1000), "nothing to plan");
-    for (i64 i = 1; i <= 3; ++i) flow.unseen.push_back(stored(i, 1000, "a", "x"));
-    require(!chat::should_plan(flow, settings, 1000), "below ceil(1/talk_value) messages");
-    flow.unseen.push_back(stored(4, 1000, "a", "x"));
-    require(chat::should_plan(flow, settings, 1000), "four messages at talk_value 0.25");
-    flow.unseen.resize(1);
-    require(chat::should_plan(flow, {.talk_value = 1}, 1000), "every batch at talk_value 1 (MaiBot's default)");
-    flow.addressed = 1;
-    require(chat::should_plan(flow, settings, 1000), "someone calling her always plans");
-    flow.addressed.reset();
-    flow.named = 1;
-    require(chat::should_plan(flow, settings, 1000), "so does her name");
-    flow.named.reset();
-
-    // Silent cycles back off, but what waits is looked at when it ends.
-    const chat::FlowSettings every{.talk_value = 1};
-    chat::note_silent(flow, 2000);
-    require(flow.backoff_until == 0, "one silent cycle does not back off");
-    chat::note_silent(flow, 2000);
-    require(flow.backoff_until == 2015, "two in a row back off 15s");
-    chat::note_silent(flow, 2000);
-    require(flow.backoff_until == 2030, "the backoff doubles");
-    flow.unseen.assign(1, stored(9, 2000, "a", "x"));
-    require(!chat::should_plan(flow, every, 2010) && chat::next_check(flow, every, 2010) == 2030,
-            "held back, and looked at again when the backoff ends");
-    require(chat::should_plan(flow, every, 2030) && !chat::next_check(flow, every, 2030), "due once it has ended");
-    flow.addressed = 9;
-    require(chat::should_plan(flow, every, 2010), "someone calling her is not held back");
-    flow.addressed.reset();
-    flow.unseen.assign(6, stored(9, 2000, "a", "x"));
-    require(chat::should_plan(flow, every, 2010), "a burst bypasses the backoff");
-    chat::note_spoke(flow);
-    require(flow.silent_streak == 0 && flow.backoff_until == 0, "speaking resets the backoff");
-    flow.unseen.clear();
-    require(!chat::next_check(flow, every, 2010), "nothing waits");
-
-    // Silence counts: after a quiet spell one message can be enough.
-    chat::Flow lively;
-    for (i64 t = 1000; t <= 1100; t += 10) {
-        chat::note_arrival(lively, t);
-        lively.unseen.clear(); // the planner looked each time
-    }
-    require(lively.interval > 9 && lively.interval < 11, "the interval follows the pace");
-    chat::note_arrival(lively, 1130);
-    lively.unseen.push_back(stored(1, 1130, "a", "x"));
-    require(lively.quiet_before == 30 && !chat::should_plan(lively, settings, 1130), "half a minute of quiet earns one message");
-    lively.unseen.clear();
-    chat::note_arrival(lively, 1250);
-    lively.unseen.push_back(stored(2, 1250, "a", "x"));
-    require(lively.quiet_before == 120 && chat::should_plan(lively, settings, 1250), "two minutes earn the rest");
-    chat::note_arrival(lively, 1255);
-    require(lively.quiet_before == 120, "the quiet is measured before the first unseen message");
-
-    chat::FlowSettings shy{.talk_value = 0};
-    chat::Flow quiet;
-    quiet.unseen.assign(20, stored(1, 1000, "a", "x"));
-    require(!chat::should_plan(quiet, shy, 1000) && !chat::next_check(quiet, shy, 1000), "talk_value 0 only reacts when called");
-}
-
 std::vector<std::string> texts(const std::vector<chat::Segment> &segments) {
     std::vector<std::string> out;
     for (const auto &segment : segments) out.push_back(segment.text);
@@ -612,32 +549,6 @@ void test_bubbles() {
     require(chat::typing_delay("好耶ok", 1.0) == std::chrono::milliseconds(900), "0.3s per Han character, 0.15s per other");
     require(chat::typing_delay("好耶ok", 2.0) == std::chrono::milliseconds(450), "faster typing");
     require(chat::typing_delay("在", 0.0) == std::chrono::milliseconds(0), "speed 0 sends immediately");
-}
-
-void test_schedule() {
-    using namespace std::chrono;
-    // 2026-10-10 00:00 in UTC+8.
-    const i64 midnight = duration_cast<seconds>((sys_days{2026y / 10 / 9} + 16h).time_since_epoch()).count();
-    lilia::ScheduleConfig schedule{.enabled = true};
-    const auto at = [&](i64 minutes) { return chat::presence_at(schedule, midnight + minutes * 60, 480); };
-    require(at(3 * 60).presence == chat::Presence::ASLEEP && at(3 * 60).until == midnight + 7 * 3600, "asleep at 03:00 until 07:00");
-    require(at(90).presence == chat::Presence::ASLEEP && at(7 * 60).presence != chat::Presence::ASLEEP &&
-                at(23 * 60).presence == chat::Presence::AWAKE,
-            "awake from 07:00; nobody is busy at 23:00");
-    const auto stretches = chat::busy_stretches(schedule, midnight + 12 * 3600, 480);
-    require(stretches.size() == 2 && stretches == chat::busy_stretches(schedule, midnight + 20 * 3600, 480), "the same stretches all day");
-    for (const auto &[start, end] : stretches) {
-        require(start >= midnight + 9 * 3600 && end <= midnight + 23 * 3600 && end - start >= 20 * 60 && end - start <= 60 * 60,
-                "busy between 09:00 and 22:00, 20-60 minutes");
-        const auto busy = chat::presence_at(schedule, (start + end) / 2, 480);
-        require(busy.presence == chat::Presence::BUSY && busy.until == end, "busy inside a stretch");
-    }
-    schedule.sleep_start = "23:30";
-    require(at(23 * 60 + 45).presence == chat::Presence::ASLEEP && at(23 * 60 + 45).until == midnight + 86'400 + 7 * 3600,
-            "a night across midnight ends tomorrow morning");
-    schedule.enabled = false;
-    require(at(3 * 60).presence == chat::Presence::AWAKE, "off: always awake");
-    require(chat::parse_clock("07:05") == 425 && !chat::parse_clock("7") && !chat::parse_clock("25:00"), "clock parsing");
 }
 
 /// Expected candidates come from MaiBot's ChineseTypoGenerator.
@@ -736,10 +647,8 @@ int main() {
         test_planner();
         test_addressee();
         test_writer();
-        test_flow();
         test_bubbles();
         test_typos();
-        test_schedule();
         test_clean_reply();
         return 0;
     } catch (const std::exception &e) {

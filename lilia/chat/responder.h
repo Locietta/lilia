@@ -35,8 +35,8 @@ namespace lilia::chat {
 /// Turns OneBot events into stored messages and replies. Lives for the whole
 /// process; sessions come and go as NapCat reconnects.
 ///
-/// A turn: the flow gate decides that the planner should look; after the
-/// burst settles, the planner works in rounds, as MaiBot's does. Each round it
+/// A turn: every batch of new messages gets one; after the burst settles
+/// (at once when she is called), the planner works in rounds, as MaiBot's does. Each round it
 /// sees its whole history in this chat (the recent lines with its own earlier
 /// analyses, tool calls and results among them), writes a short analysis and
 /// replies, waits, looks something up or ends the turn. A reply's text comes
@@ -78,8 +78,9 @@ struct Responder {
     std::string self_name(const store::ChatKey &chat) const;
 
     /// Stores an allowed message and updates its chat's flow. Returns the
-    /// chat when the planner should look at it now. Spawns admin commands
-    /// and media archiving.
+    /// chat when the planner should look at it (not for her own messages,
+    /// admin commands or while she is muted). Spawns admin commands and
+    /// media archiving.
     std::optional<store::ChatKey> ingest(const onebot::MessageEvent &message);
 
     /// One turn of planner rounds and the replies they ask for. Consumes the
@@ -87,8 +88,6 @@ struct Responder {
     lighter::Task<> run_turn(store::ChatKey chat);
 
     Result<void> reload_persona();
-
-    FlowSettings flow_settings() const;
 
     /// Unix seconds; replaceable for tests and replay.
     Clock now;
@@ -117,7 +116,7 @@ struct Responder {
         u64 cycles = 0;
         /// What she said to recent targets (message id, her text), newest last.
         std::deque<std::pair<i64, std::string>> replied;
-        /// Why she is only now looking (just woke up, was busy), for the
+        /// Why she is only now looking (just came back online), for the
         /// next turn; consumed by it.
         std::string presence_note;
         /// When she last poked each person (unix seconds).

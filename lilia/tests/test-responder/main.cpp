@@ -768,7 +768,6 @@ Task<> test_history_survives_many_turns() {
     // A fresh database: row ids start at 1, so the window's anchor is 0.
     for (i64 id = 1; id <= 9; ++id) {
         std::ignore = h.say(id, 20001, "小明", {onebot::text_segment("第" + std::to_string(id) + "句")});
-        h.responder->chats[k_chat].flow.backoff_until = 0; // look every time
         co_await h.responder->run_turn(k_chat);
     }
     const auto &requests = h.planner->requests;

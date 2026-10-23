@@ -23,13 +23,19 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
   - Segments keep their data as `glz::generic_i64`, so ids stay exact and
     unknown segment types survive.
 - **`chat/`**: one turn per decision, modelled on MaiBot's planner/replyer split.
-  - `flow` decides only when the planner looks, never what it sees (MaiBot's
-    trigger, 2026-10-11). An @, a reply to her, a private message or her name
-    (ASCII aliases as whole words, never inside a link) makes it look at once.
-    Otherwise it looks every `ceil(1/talk_value)` messages (default 1: every
-    batch), the silence before them counting as MaiBot's credit. After two
-    silent cycles it backs off (15 s doubling to 5 min) unless someone calls
-    her or 6 messages pile up; what waits is looked at when the backoff ends.
+  - Every batch of new messages gets a turn; whether she speaks is the
+    planner's call, and how often she chimes in is a matter for its prompt.
+    An @, a reply to her, a private message or her name (ASCII aliases as
+    whole words, never inside a link) makes it look at once. Until
+    2026-10-23 a gate stood in front, after MaiBot's: a `talk_value`
+    threshold of messages with silence as credit, and a backoff after two
+    silent turns (15 s doubling to 5 min). The threshold was 1 live, so it
+    did nothing; the backoff held her back where she might have chimed in,
+    by a rule the planner could not see, and the calls it saved are cheap.
+    So did her day: asleep 01:30–07:00 and two busy stretches drawn at
+    random, answering calls 1–5 minutes late. Her character is the persona
+    and the prompts, not a timetable; people are up at night too, and a
+    random delay looks like lag.
   - On every connection she reads each allowed group's newest 100 messages
     and stores what she missed (not for a chat she has never seen). Whoever
     called her in the last half hour is answered late; the next turn is told
@@ -173,8 +179,8 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     - Messages wait for typing: 0.3 s per Han character. The first was being
       typed since the planner decided, so it goes out once the selector and
       writer are done or once it could have been typed, whichever is later
-      (2026-10-14). MaiBot sends it at once. With the schedule on there is
-      no other delay while she is awake. The random read moment before the
+      (2026-10-14). MaiBot sends it at once. There is no other delay. The
+      random read moment before the
       planner (3–20 s, 1–8 s when called) was dropped: it did not depend on
       what she said, so "草" waited as long as a sentence. In the friend
       group her first message came a median 14 s after the line before it
@@ -481,9 +487,9 @@ asks every configured engine and prints what each found.
    - Wait for more data. Whether to speak is prose rate control (fit
      P(reply) under a budget, as MaiBot's dynamic mode, or a bandit on the
      hindsight reward); on 2026-10-13 there were 85 judged replies in 14
-     days. Of the stacked delays, debounce and the image wait are mechanics,
-     typing follows the length of what she says, and the busy late reply is
-     drawn from a hand-set range and could come from real gaps. But the
+     days. Of the stacked delays, debounce and the image wait are mechanics
+     and typing follows the length of what she says (the busy late reply,
+     drawn from a hand-set range, went on 2026-10-23). But the
      friend group had 82 turn-taking gaps under 10 minutes (median 29 s,
      middle half 13–74 s) and 6 quote replies, and on 2026-10-14 49 answers
      within a live exchange showed no trend with length.

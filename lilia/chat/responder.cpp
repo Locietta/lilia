@@ -15,7 +15,6 @@
 #include <xmake/version/lilia.hpp>
 
 #include <lilia/chat/detail/responder.h>
-#include <lilia/chat/schedule.h>
 #include <lilia/chat/trigger.h>
 #include <lilia/log.h>
 
@@ -69,60 +68,7 @@ Task<> debounce(Responder *r, const store::ChatKey &chat) {
     }
 }
 
-i64 random_seconds(Responder *r, u32 low, u32 high) {
-    return std::uniform_int_distribution<i64>(std::min(low, high), std::max(low, high))(r->rng);
-}
-
 bool muted(Responder *r, const store::ChatKey &chat) { return r->chats[chat].muted_until > r->now(); }
-
-/// Waits until `until` (unix seconds), looking every half minute; returns
-/// early once someone calls her, if `called_ends_it`.
-Task<> wait_until(Responder *r, const store::ChatKey &chat, i64 until, bool called_ends_it) {
-    for (;;) {
-        const i64 left = until - r->now();
-        if (left <= 0 || (called_ends_it && r->chats[chat].flow.addressed)) co_return;
-        co_await lighter::sleep(std::chrono::seconds(std::min<i64>(left, 30)));
-    }
-}
-
-/// Her day, before a turn: asleep she waits until morning (whoever called
-/// her is answered then); busy she waits until she is back, or answers a
-/// call a few minutes late. Awake she looks at once: how long a reply takes
-/// is its typing (`deliver`). Sets the note the next turn's planner and
-/// writer see.
-Task<> live_presence(Responder *r, const store::ChatKey &chat) {
-    const auto &schedule = r->config.chat.schedule;
-    const auto offset = r->config.chat.utc_offset_minutes;
-    for (;;) {
-        auto &state = r->chats[chat];
-        const auto presence = presence_at(schedule, r->now(), offset);
-        if (presence.presence == Presence::ASLEEP) {
-            log::info("{} is asleep until {}", describe(chat), clock_of(presence.until, offset));
-            co_await wait_until(r, chat, presence.until, false);
-            state.presence_note = std::format(
-                "她刚睡醒：下面的新消息大多是她睡着时（{}–{}）发的。有人叫她的话现在回，可以说刚醒、刚看到；已经没意义的就不用回。",
-                schedule.sleep_start, schedule.sleep_end);
-            continue;
-        }
-        if (presence.presence == Presence::BUSY) {
-            if (!state.flow.addressed) {
-                log::info("{}: busy until {}", describe(chat), clock_of(presence.until, offset));
-                co_await wait_until(r, chat, presence.until, true);
-                if (!state.flow.addressed) {
-                    state.presence_note = "她刚才在忙，现在才回来看群。";
-                    continue;
-                }
-            }
-            // Called while busy: she sees it a few minutes later.
-            const i64 late =
-                std::min(presence.until - r->now(), random_seconds(r, schedule.busy_reply_min_seconds, schedule.busy_reply_max_seconds));
-            log::info("{}: busy, answers in {}s", describe(chat), late);
-            co_await lighter::sleep(std::chrono::seconds(std::max<i64>(late, 0)));
-            state.presence_note = "她刚才在忙，现在才看到有人叫她。";
-        }
-        break;
-    }
-}
 
 /// What get_group_member_info says about her in one group.
 struct MemberInfo {
@@ -160,20 +106,11 @@ Task<> turn_worker(Responder *r, store::ChatKey chat) {
             state.flow.addressed.reset();
             state.flow.named.reset();
         }
-        if (!should_plan(state.flow, r->flow_settings(), r->now())) {
-            // Held back by the idle backoff: look again when it ends, with
-            // whatever came in meanwhile, instead of leaving them unseen.
-            if (const auto due = next_check(state.flow, r->flow_settings(), r->now()); due && r->realtime) {
-                co_await lighter::sleep(std::chrono::seconds(std::max<i64>(*due - r->now(), 1)));
-                continue;
-            }
+        if (state.flow.unseen.empty()) {
             state.busy = false;
             co_return;
         }
-        if (r->realtime) {
-            co_await live_presence(r, chat);
-            co_await debounce(r, chat);
-        }
+        if (r->realtime) co_await debounce(r, chat);
         co_await r->run_turn(chat);
     }
 }
@@ -395,8 +332,6 @@ std::string Responder::self_name(const store::ChatKey &chat) const {
 
 void Responder::detach() noexcept { session.reset(); }
 
-FlowSettings Responder::flow_settings() const { return {.talk_value = config.chat.talk_value}; }
-
 Result<void> Responder::reload_persona() {
     std::ifstream file(persona_path, std::ios::binary);
     if (!file) {
@@ -449,11 +384,9 @@ std::optional<store::ChatKey> Responder::ingest(const onebot::MessageEvent &mess
         (reason == TriggerReason::ALIAS ? state.flow.named : state.flow.addressed) = stored.message_id;
     }
     const auto chat = stored.chat;
-    note_arrival(state.flow, now());
+    state.flow.last_arrival = now();
     state.flow.unseen.push_back(std::move(stored));
     state.arrival->set();
-    // Due now, or once the idle backoff ends (the worker waits for it).
-    if (!should_plan(state.flow, flow_settings(), now()) && !next_check(state.flow, flow_settings(), now())) return std::nullopt;
     return chat;
 }
 
