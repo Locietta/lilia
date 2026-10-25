@@ -25,6 +25,12 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     call with `DISCONNECTED`.
   - Segments keep their data as `glz::generic_i64`, so ids stay exact and
     unknown segment types survive.
+  - `onebot/catalog.*` (2026-10-26) keeps a curated allow-list of 20 read-only
+    OneBot 11 and NapCat actions (message, forward, history and essence queries,
+    group/member/honor/notice/file info, stranger/friend/group lists, connection
+    status), resolves unicode emoji or QQ face names to `emoji_id` for
+    `set_msg_emoji_like`, and summarises raw action payloads into bounded text
+    for the planner.
 - **`chat/`**: one turn per decision, modelled on MaiBot's planner/replyer split.
   - Every batch of new messages gets a turn; whether she speaks is the
     planner's call, and how often she chimes in is a matter for its prompt.
@@ -63,14 +69,22 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       name is named when stored. LLMs find the addressee of a group-chat line
       far better with this structure than from text (Tan et al. 2023; Penzo et
       al. 2024): in a four-person group, friends say 你 to each other.
-    - Each round it writes a short analysis, then calls tools:
-      `reply(target, to_her, quote, style, intent)`, `find_sticker(feeling)`,
-      `send_sticker(sticker)`, `repeat` (text or a sticker),
-      `wait(seconds)`, `poke(target)`, `search_history(query)`,
-      `look_up_person(target)` (the facts she noted about whoever wrote it),
-      `search_web(query)`, `inspect_self()`, `set_reminder(minutes, note)` and
-      `cancel_reminder(reminder)`, or `stay_silent(reason)`; no call means
-      silence.
+    - Each round it writes a short analysis, then calls tools
+      (`chat/tools/registry.*`, extracted 2026-10-26):
+      `reply(target, to_her, quote, at, style, text)` (or `intent` when
+      `model.planner_writes` is off), `find_expressions(situation)` (up to 8
+      MMR-ranked learned expressions on demand when `planner_writes` is on),
+      `find_sticker(feeling)`, `send_sticker(sticker)`, `repeat` (text or a
+      sticker), `react(target, emoji)` (`set_msg_emoji_like` on a group line),
+      `recall_own_message(target)` (`delete_msg` on her own line, marking the
+      stored row recalled), `wait(seconds)`, `poke(target)`,
+      `search_history(query)`, `look_up_person(target)` (the facts she noted
+      about whoever wrote it), `search_web(query)`, `inspect_self()`,
+      `search_onebot_actions(query)` and `query_onebot_action(action, params)`
+      (two-stage read-only OneBot gateway with automatic `group_id`/`user_id`
+      defaults and `#<row_id>` translation to `message_id` or forward `id`),
+      `set_reminder(minutes, note)` and `cancel_reminder(reminder)`, or
+      `stay_silent(reason)`; no call means silence.
     - Reminders (2026-10-24) are her own timer, for what she said she would
       come back to ("十分钟后喊大家"). They are stored (`reminders`), so a
       restart keeps them; the pending ones are listed in the tail. Every 15 s
@@ -168,9 +182,11 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       12 lines); showing the newest is lilia's choice.
     - Limits: 16 rounds per turn, 3 waits in a row (MaiBot's), 3 replies per
       turn (lilia's), waits of 1–60 s. Per turn, 2 web searches, 3 look-ups,
-      3 sticker searches and `memory.max_searches` history searches. Replay
-      passes waits in simulated time.
-    - Each tool is one entry of a table in `run_turn` (2026-10-13): whether
+      2 expression searches, 3 sticker searches, 2 reactions, 1 self-recall,
+      3 OneBot read-only queries and `memory.max_searches` history searches.
+      Replay passes waits in simulated time.
+    - Each tool is one entry of a table in `chat/tools/registry.*` (2026-10-13;
+      extracted from `turn.cpp` and `session.cpp` on 2026-10-26): whether
       the chat offers it this turn, its calls per turn, what a call does.
       A mistake gets a receipt and the round goes on, so the planner sees it:
       a tool that is off here ("现在用不了 X。") or does not exist, a limit
@@ -178,22 +194,25 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       wait without seconds, a target not shown. Nothing is silently repaired.
       Replay's `must_speak` is one guard on the tools that stop a turn plus
       the end of the turn.
-  - One model or two (2026-10-24, `model.planner_writes`, off by default
-    while it is ranked by hand). When the planner model writes too, the
+  - One model or two (2026-10-24, `model.planner_writes`, on by default since
+    2026-10-26). When the planner model writes too, the
     prompt's first line has it speak as her, `reply` takes the `text` she
     says (`prompts/reply_text.md`) instead of an intent
     (`prompts/reply_intent.md`), and the writer's voice rules
     (`prompts/voice.md`, which `writer.md` also includes) join its prompt.
     Its tail adds what the writer would get: 5 learned expressions
     retrieved against the last lines (no selector call), and what she knows
-    of whoever called her. The text passes the same `repair_reply`; when
+    of whoever called her; if the turn shifts or needs a specific tone, the
+    planner can also call `find_expressions(situation)` in the tool loop. The
+    text passes the same `repair_reply`; when
     nothing is left, or `text` is missing, the receipt has the planner
     write again. That saves the selector and writer calls after the
     decision: in the live log of 2026-10-24 her first message went out
     3.7–7.8 s after it, most of that those calls (1.4–5.7 s each), not
     typing. AstrBot is one model with a tool loop. MaiBot splits planner and
     replyer, and lilia did so too while the two were different models; since
-    2026-10-20 both are the same flash model.
+    2026-10-20 both are the same flash model. The two-model selector + writer
+    path remains available when `model.planner_writes` is set to `false`.
   - The writer (`prompts/persona.md` + `prompts/writer.md`) sees the log as
     turns (her lines are assistant turns) plus the planner's style and
     intent ("#n" becomes the line it names), never its analysis: that is
@@ -232,12 +251,13 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       concrete facts/dates from `search_web`, preserves CJK parenthetical
       explanations (`keep_asides`), and skips casual expression habits
       (`select_habits`).
-    - The first message quotes only when the planner asks.
+    - The first message quotes or @-mentions its target only when the planner
+      asks (`quote`, `at`).
   - What the models see (2026-10-11). A quote is stored as part of the text
     ("[回复 小明: 前二十字…] 内容"). QQ faces render by name, cards by their
     prompt and title, forwards as a preview of their first nodes (inline, or
     fetched with `get_forward_msg` like an image description). Notices of
-    allowed groups become lines from "群通知" (sender 0, negative ids) that
+    non-ignored groups become lines from "群通知" (sender 0, negative ids) that
     never start a turn: pokes, reactions, essence, joins and leaves, mutes. A
     recalled message is stored as "[已撤回]" (its segments stay) and is never
     answered. Muted, she stores messages but makes no model calls. Her group
@@ -304,8 +324,15 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     (`picture`); the writer always gets that, and the picture itself too with
     `model.writer_vision` (on: every current writer reads images, though a
     weaker one may read them less well).
-- **`store/`**: SQLite in WAL mode. Only allow-listed chats are stored; the bot
-  account is also a member of unrelated groups.
+- **`store/`**: SQLite in WAL mode, split by domain (2026-10-26:
+  `store/types.h`, `message_store.*`, `memory_store.*`, `learn_store.*`,
+  `sticker_store.*`, `telemetry_store.*`, with schema creation and migrations in
+  `store.cpp`). All non-ignored chats (`chat_stored`, i.e. every chat not in
+  `chat.ignore_groups`) are stored in `messages` (`#<row_id>` timeline source of
+  truth) and feed `learn/` and `sticker/`. Media archiving (`archive/`), vector
+  indexing (`memory_chunks`), reconnect history backfill (`catch_up`) and turn
+  waking remain restricted to allow-listed chats (`chat_allowed`: in
+  `chat.groups` or `chat.private_users` and not in `chat.ignore_groups`).
 - **`main`**:
   - A `TaskGroup` owns the supervisor and every reply worker, so SIGTERM
     cancels everything structurally.
@@ -414,14 +441,17 @@ asks every configured engine and prints what each found.
      (真菜), not inside common words like 区别 or 菜单 (2026-10-13).
    - MaiBot-style learning (2026-10-09). Patterns are kept per source chat
      (`expression_groups` decides which chats share them), reviewed before
-     storing with every verdict logged, embedded, and picked after the
-     planner by a selector call: up to 3 of 30 MMR-ranked candidates
-     (`learning.max_selected`). The selector is the planner model with its
-     tool call forced (2026-10-14: 47 output tokens instead of ~190 of
-     narration, ~0.6 s). When she is called it runs beside the planner's
-     first round for the calling line, without the planner's intent, and a
-     reply to that line uses its picks (about 2 s sooner). Jargon is mined
-     from the same batches: each sighting keeps an anonymised ±3-line
+     storing with every verdict logged, and embedded. In single-model mode
+     (`model.planner_writes = true`, default since 2026-10-26), 5 MMR-ranked
+     expressions are retrieved against the last lines into the planner's tail
+     and `find_expressions(situation)` retrieves up to 8 more on demand; in
+     two-model mode (`planner_writes = false`), a selector call picks up to 3
+     of 30 MMR-ranked candidates (`learning.max_selected`). The selector is
+     the planner model with its tool call forced (2026-10-14: 47 output tokens
+     instead of ~190 of narration, ~0.6 s). When she is called it runs beside
+     the planner's first round for the calling line, without the planner's
+     intent, and a reply to that line uses its picks (about 2 s sooner). Jargon
+     is mined from the same batches: each sighting keeps an anonymised ±3-line
      snippet (at most 10 per term), filtering out common `jieba` dictionary
      words (`dictionary_frequency >= 500`) and pure numbers
      (`ordinary_jargon_word`), and the meaning is inferred at 4, 8, 25
@@ -433,10 +463,9 @@ asks every configured engine and prints what each found.
    - High-frequency terms (2026-10-09). `learn/segment.*` ports jieba's
      default `cut` (dictionary DAG plus HMM, jieba's own data embedded);
      `learn/frequency.*` ports MaiBot's word-frequency service. Batches of
-     the chats she talks in keep a ranked table of their frequent words and
-     phrases (top 1000); slang that is also a frequent term leads the
-     jargon notes. Other groups get no table: MaiBot only reads the current
-     chat's.
+     every non-excluded group keep a ranked table of their frequent words and
+     phrases (top 1000; all non-ignored groups since 2026-10-26); slang that is
+     also a frequent term leads the jargon notes.
    - Next: persona revisions proposed by reflection and approved by an admin,
      with every version kept.
 4. **Stickers.**
@@ -469,7 +498,9 @@ asks every configured engine and prints what each found.
      @mentions, numbers of 5+ digits and links are scrubbed; lines are cut at
      80 code points; only the newest 12 per sticker stay, and a rejected
      sticker loses them. `lilia stickers --forget-group <id>` purges a group.
-     No other text from other groups is stored.
+     Since 2026-10-26 non-ignored groups (`chat_stored`, outside
+     `chat.ignore_groups`) also store their text lines in `messages`, while
+     media archiving and vector indexing remain restricted to `chat_allowed`.
    - Tagging (2026-10-12): the prompt asks for the action (for a GIF, the
      motion) and the situations it is sent in, with no example tags (the old
      list primed 无语 onto 44% of the pool; now 16%). A person's
@@ -519,8 +550,11 @@ asks every configured engine and prints what each found.
      facts with `replace = true` on `learn_facts` writeback, and private-chat
      facts are kept out of groups). MaiBot (with A_Memorix) shows sectioned
      profiles of up to 3 people per round.
-   - Smaller: she cannot @ anyone; quoting is opt-in, where MaiBot quotes
-     by default (its hint says for older targets).
+   - Smaller: both `@` mentions (`at`) and quoting (`quote`) on `reply` are
+     opt-in (2026-10-26; previously she could not `@` anyone), where MaiBot
+     quotes by default (its hint says for older targets). She can also react
+     to a group line with `react` and recall her own message with
+     `recall_own_message`.
    - Wait for more data. Whether to speak is prose rate control (fit
      P(reply) under a budget, as MaiBot's dynamic mode, or a bandit on the
      hindsight reward); on 2026-10-13 there were 85 judged replies in 14
