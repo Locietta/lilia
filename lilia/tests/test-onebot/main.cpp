@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdio>
 #include <memory>
 #include <optional>
@@ -14,6 +15,7 @@
 #include <lighter/async/io/stream.h>
 #include <lighter/async/runtime/task.h>
 
+#include <lilia/onebot/catalog.h>
 #include <lilia/onebot/message.h>
 #include <lilia/onebot/session.h>
 #include <lilia/tests/support/fake_ws_peer.h>
@@ -258,6 +260,130 @@ void test_session() {
             "run() must end with the peer's close");
 }
 
+void test_action_catalog() {
+    // 1. readonly_actions
+    const auto actions = readonly_actions();
+    require(actions.size() >= 20, "catalog has at least 20 actions");
+    for (const auto &action : actions) {
+        require(!action.name.empty(), "action name must not be empty");
+        require(!action.category.empty(), "action category must not be empty");
+        require(!action.summary.empty(), "action summary must not be empty");
+        require(!action.params_hint.empty(), "action params_hint must not be empty");
+    }
+
+    // 2. find_readonly_action
+    const auto *get_msg = find_readonly_action("get_msg");
+    require(get_msg != nullptr && get_msg->category == "message" && get_msg->message_scoped, "find get_msg");
+    const auto *get_msg_upper = find_readonly_action("GET_MSG");
+    require(get_msg_upper == get_msg, "case-insensitive find_readonly_action");
+    const auto *get_msg_spaces = find_readonly_action("  get_msg  ");
+    require(get_msg_spaces == get_msg, "whitespace trimmed find_readonly_action");
+    const auto *group_info = find_readonly_action("get_group_info");
+    require(group_info != nullptr && group_info->group_scoped, "find get_group_info");
+
+    // Aliases
+    const auto *notice1 = find_readonly_action("_get_group_notice");
+    const auto *notice2 = find_readonly_action("get_group_notice");
+    require(notice1 != nullptr && notice1 == notice2, "notice alias");
+
+    const auto *fs1 = find_readonly_action("get_GroupFileSystemInfo");
+    const auto *fs2 = find_readonly_action("get_group_file_system_info");
+    require(fs1 != nullptr && fs1 == fs2, "filesystem info alias");
+
+    require(find_readonly_action("nonexistent_action") == nullptr, "unknown action returns nullptr");
+
+    // 3. search_readonly_actions
+    require(search_readonly_actions("").size() == actions.size(), "empty query returns all");
+    require(search_readonly_actions("   ").size() == actions.size(), "whitespace query returns all");
+
+    const auto msg_search = search_readonly_actions("get_msg");
+    require(std::ranges::any_of(msg_search, [](const ActionEntry *e) { return e->name == "get_msg"; }), "search get_msg");
+
+    const auto fs_search = search_readonly_actions("get_group_file_system_info");
+    require(!fs_search.empty() && fs_search[0]->name == "get_GroupFileSystemInfo", "search snake_case get_group_file_system_info");
+
+    const auto essence_search = search_readonly_actions("精华");
+    require(!essence_search.empty() && essence_search[0]->name == "get_essence_msg_list", "search 精华");
+
+    const auto title_search = search_readonly_actions("头衔");
+    require(!title_search.empty() && title_search[0]->name == "get_group_member_info", "search 头衔");
+
+    const auto honor_search = search_readonly_actions("荣誉 龙王");
+    require(!honor_search.empty() && honor_search[0]->name == "get_group_honor_info", "search 荣誉 龙王");
+
+    require(search_readonly_actions("完全不存在的动作关键词xyz").empty(), "empty on no match");
+
+    // 4. render_action_catalog
+    const auto rendered_essence = render_action_catalog(essence_search);
+    require(rendered_essence.contains("get_essence_msg_list") && rendered_essence.contains("精华") && rendered_essence.contains("参数:"),
+            "render_action_catalog with entries: " + rendered_essence);
+    std::vector<const ActionEntry *> empty_entries;
+    const auto rendered_empty = render_action_catalog(empty_entries);
+    require(rendered_empty.contains("未找到"), "render_action_catalog empty: " + rendered_empty);
+
+    // 5. resolve_emoji_id
+    // numeric
+    require(resolve_emoji_id("76") == "76", "numeric 76");
+    require(resolve_emoji_id("128077") == "128077", "numeric 128077");
+    require(resolve_emoji_id("[76]") == "76", "bracketed numeric [76]");
+
+    // Chinese face names
+    require(resolve_emoji_id("赞") == "76", "赞");
+    require(resolve_emoji_id("[赞]") == "76", "[赞]");
+    require(resolve_emoji_id("点赞") == "201", "点赞 -> 201 via face_name");
+    require(resolve_emoji_id("狗头") == "179", "狗头");
+    require(resolve_emoji_id("[狗头]") == "179", "[狗头]");
+    require(resolve_emoji_id("笑哭") == "182", "笑哭");
+    require(resolve_emoji_id("捂脸") == "264", "捂脸");
+    require(resolve_emoji_id("爱心") == "66", "爱心");
+    require(resolve_emoji_id("握手") == "78", "握手");
+    require(resolve_emoji_id("OK") == "124", "OK");
+    require(resolve_emoji_id("ok") == "124", "ok");
+    require(resolve_emoji_id("加油") == "30", "加油");
+    require(resolve_emoji_id("汗") == "27", "汗");
+    require(resolve_emoji_id("流泪") == "5", "流泪");
+    require(resolve_emoji_id("擦汗") == "97", "擦汗");
+    require(resolve_emoji_id("鼓掌") == "99", "鼓掌");
+    require(resolve_emoji_id("呲牙") == "13", "呲牙");
+    require(resolve_emoji_id("偷笑") == "20", "偷笑");
+    require(resolve_emoji_id("微笑") == "14", "微笑");
+    require(resolve_emoji_id("难过") == "15", "难过");
+    require(resolve_emoji_id("惊讶") == "0", "惊讶");
+    require(resolve_emoji_id("疑问") == "32", "疑问");
+    require(resolve_emoji_id("酷") == "16", "酷");
+
+    // Unicode emojis
+    require(resolve_emoji_id("👍") == "76", "👍 -> 76");
+    require(resolve_emoji_id("❤️") == "66", "❤️ -> 66");
+    require(resolve_emoji_id("😂") == "182", "😂 -> 182");
+    require(resolve_emoji_id("😭") == "5", "😭 -> 5");
+    require(resolve_emoji_id("👌") == "124", "👌 -> 124");
+    require(resolve_emoji_id("👏") == "99", "👏 -> 99");
+    require(resolve_emoji_id("🍉") == "89", "🍉 -> 89");
+    require(!resolve_emoji_id("🔥").has_value(), "🔥 is not a QQ face and has no false mapping");
+    require(resolve_emoji_id("🎉") == "144", "🎉 -> 144");
+
+    require(!resolve_emoji_id("").has_value(), "empty emoji");
+    require(!resolve_emoji_id("完全未知的表情xyz").has_value(), "unknown emoji");
+
+    // 6. summarize_action_result
+    // get_forward_msg with messages
+    glz::generic_i64 forward_data;
+    require(!glz::read_json(forward_data, R"({"messages":[{"nickname":"小明","content":"今晚打游戏吗"}]})"), "forward_data parse");
+    const auto fwd_summary = summarize_action_result("get_forward_msg", forward_data);
+    require(fwd_summary == "小明: 今晚打游戏吗（共1条）", "summarize get_forward_msg: " + fwd_summary);
+
+    // generic action json dump
+    glz::generic_i64 group_data;
+    require(!glz::read_json(group_data, R"({"group_id":123,"group_name":"测试群"})"), "group_data parse");
+    const auto grp_summary = summarize_action_result("get_group_info", group_data);
+    require(grp_summary.contains("group_id") && grp_summary.contains("测试群"), "summarize get_group_info: " + grp_summary);
+
+    // max_bytes truncation with ellipsis
+    const auto truncated = summarize_action_result("get_group_info", group_data, 15);
+    require(truncated.size() <= 15 && truncated.ends_with("…"), "truncated summary: " + truncated);
+}
+
 } // namespace
 
 int main() {
@@ -265,6 +391,7 @@ int main() {
         test_decode_and_render();
         test_rich_segments();
         test_session();
+        test_action_catalog();
         return 0;
     } catch (const std::exception &e) {
         std::fputs(e.what(), stderr);
