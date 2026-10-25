@@ -1,5 +1,6 @@
 #pragma once
 
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -20,6 +21,9 @@ std::string_view to_string(TriggerReason reason) noexcept;
 
 /// Whether lilia may log and answer this chat at all.
 bool chat_allowed(const onebot::MessageEvent &event, const ChatConfig &config);
+
+/// Whether messages from this chat are stored in `messages`.
+bool chat_stored(const onebot::MessageEvent &event, const ChatConfig &config);
 
 /// ASCII letters compare case-insensitively; other bytes must match exactly.
 /// An ASCII alias counts only as a whole word outside links and paths.

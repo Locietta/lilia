@@ -678,11 +678,17 @@ def test_reply_and_reconnect(tmp_path):
                             "provider": "opencode",
                         }
                     ],
+                    "planner_writes": False,
                     "helper_model": "fake-model",
                     "writer_timeout_seconds": WRITER_TIMEOUT,
                     "api_key": "$LILIA_TEST_KEY",
                 },
-                "chat": {"groups": [GROUP], "debounce_seconds": 0, "typing_speed": 0},
+                "chat": {
+                    "groups": [GROUP],
+                    "ignore_groups": [IGNORED_GROUP],
+                    "debounce_seconds": 0,
+                    "typing_speed": 0,
+                },
                 # The answered group's own lines would make a second batch.
                 "learning": {"batch_messages": 2, "exclude_groups": [GROUP]},
                 "archive": {
@@ -772,6 +778,11 @@ def test_reply_and_reconnect(tmp_path):
     )
     assert [tool["name"] for tool in planner["tools"]] == [
         "reply",
+        "find_expressions",
+        "react",
+        "recall_own_message",
+        "search_onebot_actions",
+        "query_onebot_action",
         "repeat",
         "wait",
         "poke",
@@ -939,6 +950,7 @@ def test_probe_db(tmp_path):
                     "base_url": f"http://127.0.0.1:{model.server_port}",
                     "model": "fake-model",
                     "planner_model": "fake-model",
+                    "planner_writes": False,
                     "helper_model": "fake-model",
                     "api_key": "$LILIA_TEST_KEY",
                 },
@@ -1087,6 +1099,7 @@ def test_replay_segments(tmp_path):
                     "base_url": f"http://127.0.0.1:{model.server_port}",
                     "model": "fake-model",
                     "planner_model": "fake-model",
+                    "planner_writes": False,
                     "helper_model": "fake-model",
                     "api_key": "$LILIA_TEST_KEY",
                 },

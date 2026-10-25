@@ -61,7 +61,7 @@ struct ModelConfig {
     /// with tools: no writer or expression selector call, and its token limit
     /// is at least `max_tokens`. The writer then only answers replay's forced
     /// reply. Off: the planner gives an intent and the writer writes.
-    bool planner_writes = false;
+    bool planner_writes = true;
     /// Learning, memory summaries and search, on `base_url`; empty means
     /// `planner_model`. Set it when the planner has its own endpoint.
     std::string helper_model;
@@ -146,6 +146,8 @@ struct TypoConfig {
 struct ChatConfig {
     /// Only these groups are logged and answered.
     std::vector<i64> groups;
+    /// Groups whose messages are never stored in `messages`.
+    std::vector<i64> ignore_groups;
     /// Private chats are answered only for these QQ numbers.
     std::vector<i64> private_users;
     /// May use /lilia admin commands.

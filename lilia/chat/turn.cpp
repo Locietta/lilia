@@ -1,12 +1,8 @@
 #include <lilia/chat/detail/responder.h>
 
 #include <algorithm>
-#include <array>
 #include <chrono>
-#include <expected>
 #include <format>
-#include <functional>
-#include <limits>
 #include <optional>
 #include <utility>
 #include <variant>
@@ -24,9 +20,10 @@
 #include <xmake/bin2obj/reply_text_md.hpp>
 
 #include <lilia/chat/delivery.h>
+#include <lilia/chat/tools/registry.h>
+#include <lilia/json.h>
 #include <lilia/learn/frequency.h>
 #include <lilia/log.h>
-#include <lilia/json.h>
 
 // A turn: the planner's rounds and what each tool call does.
 
@@ -42,22 +39,8 @@ namespace {
 constexpr usize k_self_facts = 6;
 constexpr usize k_self_context = 4;
 
-/// She pokes the same person at most once in this many seconds.
-constexpr i64 k_poke_gap_seconds = 60;
-
-/// MaiBot's planner loop: rounds per turn (its 16 since 074a8f41) and waits
-/// in a row (its limits); replies per turn is lilia's own brake.
+/// MaiBot's planner loop: rounds per turn (its 16 since 074a8f41).
 constexpr usize k_max_rounds = 16;
-constexpr usize k_max_waits = 3;
-constexpr usize k_max_replies = 3;
-
-/// Web searches, people looked up and sticker searches per turn.
-constexpr usize k_max_web_searches = 2;
-constexpr usize k_max_look_ups = 3;
-constexpr usize k_max_sticker_finds = 3;
-/// Reminders set per turn, and pending per chat.
-constexpr usize k_max_reminders_set = 2;
-constexpr usize k_max_pending_reminders = 5;
 /// When the planner writes her replies: learned expressions in its tail.
 constexpr usize k_spoken_habits = 5;
 
@@ -79,13 +62,6 @@ std::string first_bytes(std::string_view text, usize limit) {
     usize end = limit;
     while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) --end;
     return std::string(text.substr(0, end));
-}
-
-/// A message that is a single sticker, ready to send again (复读).
-std::optional<onebot::Segment> sticker_again(const store::StoredMessage &message) {
-    onebot::Message segments;
-    if (glz::read<onebot::k_read_opts>(segments, message.segments_json)) return std::nullopt;
-    return sticker::resend_segment(segments);
 }
 
 std::string_view style_name(ReplyStyle style) {
@@ -133,49 +109,6 @@ std::string jargon_notes(Responder *r, const store::ChatKey &chat, const std::ve
                                    r->config.learning.jargon_matches);
 }
 
-/// The planner's search_web tool: what the search engines found, summed up
-/// in a few sentences by the helper model; when they found nothing (or the
-/// summing up failed), a model searching with its host's own web_search
-/// tool. Empty when nothing was found.
-Task<std::string> search_web(Responder *r, store::ChatKey chat, ChatInfo info, std::string query) {
-    const auto &config = r->config;
-    std::string found;
-    if (r->web && !r->web->engines.empty()) {
-        const auto web = co_await r->web->search(query);
-        // Paid per call: each one goes in llm_calls, with no tokens.
-        for (const auto &attempt : web.attempts) {
-            if (attempt.error.empty()) {
-                log::info("{} search for {}: {} result(s) in {} ms", attempt.kind, describe(chat), attempt.hits, attempt.milliseconds);
-            } else {
-                log::warn("{} search for {} failed after {} ms: {}", attempt.kind, describe(chat), attempt.milliseconds, attempt.error);
-            }
-            if (auto recorded = r->store.add_llm_call({.time = r->now(),
-                                                       .chat = chat,
-                                                       .model = "search:" + attempt.kind,
-                                                       .stop = std::format("{} results", attempt.hits),
-                                                       .error = attempt.error});
-                recorded.has_error())
-                log::error("cannot record a search call: {}", recorded.error().message());
-        }
-        if (!web.hits.empty()) {
-            const auto digest = build_digest_history(query, web.hits, r->now(), config.chat.utc_offset_minutes);
-            auto &digester = r->digester ? *r->digester : r->searcher;
-            if (const auto items = co_await call_model(r, digester, config.model.helper(), "search", chat, digest, {}))
-                found = clean_reply(final_text(*items), info, {}, 2'000);
-        }
-    }
-    if (found.empty() && config.search.hosted_fallback) {
-        const auto search_history = build_search_history(query, r->now(), config.chat.utc_offset_minutes);
-        const std::vector<provider::ToolDefinition> search_tools{{.kind = provider::ToolKind::WEB_SEARCH, .name = "web_search"}};
-        const auto &model = config.search.hosted.model.empty() ? config.model.helper() : config.search.hosted.model;
-        if (const auto items = co_await call_model(r, r->searcher, model, "search", chat, search_history, search_tools))
-            found = clean_reply(final_text(*items), info, {}, 2'000);
-    }
-    log::info("{} searched the web for \"{}\": {} bytes", describe(chat), query, found.size());
-    log::debug("search result: {}", found);
-    co_return found;
-}
-
 /// The planner's analysis: the text it wrote before its tool calls.
 std::string analysis_of(const std::vector<provider::OutputItem> &items) {
     std::string text;
@@ -188,33 +121,6 @@ std::string analysis_of(const std::vector<provider::OutputItem> &items) {
     if (first == std::string::npos) return {};
     return text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
 }
-
-/// What comes after a tool call: the round's next call, the next round (its
-/// later calls are not run), or the end of the turn.
-enum struct Next {
-    GO_ON,
-    PAUSE,
-    END,
-};
-
-/// What one tool call came to.
-struct Step {
-    std::string receipt; ///< its result, for the planner
-    Next next = Next::GO_ON;
-    std::string ended; ///< why the turn ended (Next::END)
-};
-
-/// One planner tool: whether the chat offers it this turn, how often a turn
-/// may call it, and what a call does.
-struct ToolHandler {
-    std::string_view name;
-    bool available = true;
-    usize limit = std::numeric_limits<usize>::max(); ///< calls per turn
-    bool stops = false;                              ///< the turn may stop here (wait, stay_silent)
-    /// A call, its arguments as read and its planner_turns row.
-    std::move_only_function<Task<Step>(const provider::ToolCall &, Plan, i64)> run;
-    usize used = 0; ///< calls run this turn
-};
 
 } // namespace
 
@@ -279,6 +185,9 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                                  .web = config.model.web_search,
                                  .stickers = has_stickers,
                                  .poke = chat.type == "group",
+                                 .expressions = config.learning.enabled,
+                                 .react = chat.type == "group",
+                                 .onebot = true,
                                  .writes = writes};
     const auto tools = planner_tools(offered);
     const u64 cycle = ++state.cycles;
@@ -427,265 +336,19 @@ Task<> Responder::run_turn(store::ChatKey chat) {
     // this turn, so neither a tool that stops nor a round without calls ends
     // it before she has.
     const auto must_still_speak = [&] { return must_speak && replies == 0; };
-    // Each of her messages counts against the turn's replies.
-    const auto spoke = [&](std::string receipt) {
-        ++replies;
-        waits = 0;
-        if (replies >= k_max_replies) return Step{.receipt = std::move(receipt), .next = Next::END, .ended = "replied enough"};
-        return Step{.receipt = std::move(receipt)};
-    };
-    // Whoever wrote the line, or whoever a notice says did it (poked her); 0
-    // for her own lines and lines not shown.
-    const auto author_of = [&](i64 message_id) -> i64 {
-        const auto target = std::ranges::find(rows, message_id, &store::StoredMessage::message_id);
-        if (target == rows.end() || target->from_self) return 0;
-        return is_notice(*target) ? notice_actor(*target) : target->sender_id;
-    };
 
-    // The planner's tools, in the order planner_tools() offers them.
-    std::array handlers{
-        ToolHandler{
-            .name = "reply",
-            .run = [&](const provider::ToolCall &, Plan plan, i64 turn_id) -> Task<Step> {
-                // When it writes, the planner says what she says; a call without
-                // it is not sent to the writer behind its back.
-                if (writes && plan.text.empty()) co_return Step{.receipt = "没有发：text 是空的，把她要说的话写进 text。"};
-                if (!writes) plan.text.clear();
-                const auto delivered = co_await reply_to(plan);
-                if (!delivered.refused.empty()) co_return Step{.receipt = delivered.refused};
-                if (!delivered.sent) co_return Step{.receipt = "没发出去。", .next = Next::END, .ended = "the reply failed"};
-                if (turn_id > 0) {
-                    std::string ids;
-                    for (const auto id : delivered.message_ids) ids += (ids.empty() ? "" : ",") + std::to_string(id);
-                    std::ignore = store.set_planner_turn_sent(turn_id, ids);
-                }
-                co_return spoke(std::format("她回复了 #{}，说的话在上面的聊天记录里。", row_of(plan.target)));
-            },
-        },
-        ToolHandler{
-            // Stickers she could send: the planner picks one (or none) next round.
-            .name = "find_sticker",
-            .available = offered.stickers,
-            .limit = k_max_sticker_finds,
-            .run = [&](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
-                const auto feeling = string_field(call.input, "feeling");
-                const auto candidates = co_await find_stickers(this, feeling);
-                log::info("{} looks for stickers for \"{}\": {} found", describe(chat), feeling, candidates.size());
-                co_return Step{.receipt = candidates.empty() ? std::string("没找到能发的表情包。") :
-                                                               std::format("找到这些：\n{}要发就用 send_sticker 填编号；都不贴切就别发。",
-                                                                           sticker::render_candidates(candidates, now()))};
-            },
-        },
-        ToolHandler{
-            // Any registered sticker by its number, usually one find_sticker showed.
-            .name = "send_sticker",
-            .available = offered.stickers,
-            .run = [&](const provider::ToolCall &, Plan plan, i64) -> Task<Step> {
-                if (now() - state.last_sticker < config.stickers.cooldown_seconds)
-                    co_return Step{.receipt = "她刚发过表情包，隔一会儿再发；可以用文字回应，或者不说话。"};
-                std::optional<store::Sticker> chosen;
-                if (const auto id = sticker::parse_handle(plan.sticker)) {
-                    if (auto pool = store.stickers("registered"); pool.has_value()) {
-                        if (const auto it = std::ranges::find(*pool, *id, &store::Sticker::id); it != pool->end()) chosen = *it;
-                    }
-                }
-                if (!chosen) co_return Step{.receipt = "没有这个编号的表情包；编号要用 find_sticker 找到的，比如 s12。"};
-                if (!co_await send_sticker(this, chat, *chosen)) co_return Step{.receipt = "没发出去。"};
-                if (observer) observer(chat, plan, {"[表情]"});
-                co_return spoke(std::format("她发了表情包 {}。", sticker::handle(*chosen)));
-            },
-        },
-        ToolHandler{
-            // 复读: the message again, as it is (a sticker too).
-            .name = "repeat",
-            .run = [&](const provider::ToolCall &, Plan plan, i64) -> Task<Step> {
-                const auto target = std::ranges::find(rows, plan.target, &store::StoredMessage::message_id);
-                const auto again = target != rows.end() && !target->from_self ? sticker_again(*target) : std::nullopt;
-                if (target == rows.end() || target->from_self || is_notice(*target) || (!again && !repeatable(target->text))) {
-                    co_return Step{.receipt = "这条不适合复读（只复读别人的短消息或表情包），没有发。"};
-                }
-                onebot::Message message;
-                std::string stored_text;
-                if (again) {
-                    message.push_back(*again);
-                    stored_text = target->text;
-                } else {
-                    message.push_back(onebot::text_segment(target->text));
-                }
-                if (!co_await send_and_record(this, chat, std::move(message), std::move(stored_text))) {
-                    co_return Step{.receipt = "没发出去。"};
-                }
-                if (observer) observer(chat, plan, {target->text});
-                log::info("{} repeats {}: {}", describe(chat), plan.target, target->text);
-                co_return spoke(std::format("她复读了 #{}。", target->row_id));
-            },
-        },
-        ToolHandler{
-            .name = "wait",
-            .stops = true,
-            .run = [&](const provider::ToolCall &, Plan plan, i64) -> Task<Step> {
-                // MaiBot allows three waits in a row, then the turn rests.
-                if (++waits > k_max_waits)
-                    co_return Step{.receipt = "不能再等了，这一轮到此为止。", .next = Next::END, .ended = "waited enough"};
-                log::info("{} waits {}s: {}", describe(chat), plan.wait, plan.reason);
-                if (observer) observer(chat, plan, {});
-                const i64 before = now();
-                if (pause) {
-                    co_await pause(chat, plan.wait);
-                } else if (realtime && chat.type == "private") {
-                    // MaiBot's: in a private chat, the other one writing ends the wait.
-                    auto arrival = state.arrival;
-                    arrival->reset();
-                    if (state.flow.unseen.empty())
-                        std::ignore = co_await lighter::with_timeout(arrival->wait(), std::chrono::seconds(plan.wait));
-                } else if (realtime) {
-                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(plan.wait);
-                    auto arrival = state.arrival;
-                    while (!state.flow.addressed) {
-                        arrival->reset();
-                        if (state.flow.addressed) break;
-                        const auto remaining =
-                            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
-                        if (remaining <= std::chrono::milliseconds::zero()) break;
-                        auto arrived = co_await lighter::with_timeout(arrival->wait(), remaining);
-                        if (!arrived.has_value()) break;
-                    }
-                }
-                std::string receipt;
-                if (chat.type == "private" && !state.flow.unseen.empty()) {
-                    receipt = std::format("等了 {} 秒，对方发来了新消息。", now() - before);
-                } else if (chat.type == "group" && state.flow.addressed) {
-                    receipt = std::format("等了 {} 秒，有人叫了她。", now() - before);
-                } else {
-                    receipt = std::format("等了 {} 秒。", now() - before);
-                }
-                co_return Step{.receipt = std::move(receipt), .next = Next::PAUSE};
-            },
-        },
-        ToolHandler{
-            .name = "poke",
-            .available = offered.poke,
-            .run = [&](const provider::ToolCall &, Plan plan, i64) -> Task<Step> {
-                const i64 user = author_of(plan.target);
-                if (user == 0 || user == self.user_id) co_return Step{.receipt = "这条找不到可以戳的人。"};
-                if (now() - state.poked[user] < k_poke_gap_seconds) co_return Step{.receipt = "刚戳过这个人，过一会儿再戳。"};
-                if (!co_await call_action(this, "send_poke", std::format(R"({{"group_id":{},"user_id":{}}})", chat.id, user))) {
-                    co_return Step{.receipt = "没戳成。"};
-                }
-                state.poked[user] = now();
-                if (observer) observer(chat, plan, {"[戳一戳]"});
-                log::info("{} pokes {}", describe(chat), user);
-                co_return Step{.receipt = std::format("她戳了戳 {}。", person(this, chat, user))};
-            },
-        },
-        ToolHandler{
-            // A look into the history: its result goes back to the planner,
-            // and to the writer if she replies.
-            .name = "search_history",
-            .available = offered.memory,
-            .limit = config.memory.max_searches,
-            .run = [&](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
-                const auto hits = co_await memory->search(chat, string_field(call.input, "query"));
-                const auto rendered = memory::render_hits(hits);
-                if (!hits.empty()) found.remembered += rendered;
-                co_return Step{.receipt = rendered};
-            },
-        },
-        ToolHandler{
-            // MaiBot's person profiles, on request: whoever wrote the line.
-            .name = "look_up_person",
-            .available = offered.people,
-            .limit = k_max_look_ups,
-            .run = [&](const provider::ToolCall &, Plan plan, i64) -> Task<Step> {
-                const i64 user = author_of(plan.target);
-                if (user == 0) co_return Step{.receipt = "这条找不到是谁发的。"};
-                if (!memory) co_return Step{.receipt = "现在用不了 look_up_person。"};
-                const auto name = person(this, chat, user);
-                std::string context;
-                for (auto it = rows.end() - static_cast<std::ptrdiff_t>(std::min<usize>(rows.size(), k_self_context)); it != rows.end();
-                     ++it)
-                    context += it->text + "\n";
-                const auto rendered = co_await memory->person_notes(user, chat, std::move(context), config.memory.facts_per_person);
-                if (rendered.empty()) co_return Step{.receipt = std::format("她对{}还没记下什么。", name)};
-                if (!std::ranges::contains(found.people, user, &std::pair<i64, KnownPerson>::first))
-                    found.people.push_back({user, {.name = name, .facts = rendered}});
-                co_return Step{.receipt = std::format("她记得的关于{}的事：{}", name, rendered)};
-            },
-        },
-        ToolHandler{
-            // A look online: the same as search_history.
-            .name = "search_web",
-            .available = offered.web,
-            .limit = k_max_web_searches,
-            .run = [&](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
-                const auto online = co_await search_web(this, chat, info, string_field(call.input, "query"));
-                if (!online.empty()) found.online += (found.online.empty() ? "" : "\n") + online;
-                co_return Step{.receipt = online.empty() ? std::string("没查到。") : "查到的：" + online};
-            },
-        },
-        ToolHandler{
-            .name = "inspect_self",
-            .limit = 1,
-            .run = [&](const provider::ToolCall &, Plan, i64) -> Task<Step> {
-                auto state_text = detail::self_state(this, chat, found.presence);
-                found.self_state = state_text;
-                co_return Step{.receipt = std::move(state_text)};
-            },
-        },
-        ToolHandler{
-            // Her own timer, kept in the store: it fires as a line of this chat.
-            .name = "set_reminder",
-            .limit = k_max_reminders_set,
-            .run = [&](const provider::ToolCall &, Plan plan, i64) -> Task<Step> {
-                auto pending = store.pending_reminders(chat);
-                if (pending.has_value() && pending->size() >= k_max_pending_reminders)
-                    co_return Step{.receipt = std::format("这里已经有 {} 个提醒在等了，先取消不需要的再定。", pending->size())};
-                const i64 due = now() + plan.minutes * 60;
-                auto added = store.add_reminder({.chat = chat, .created = now(), .due = due, .note = plan.note});
-                if (added.has_error()) {
-                    log::error("cannot store a reminder: {}", added.error().message());
-                    co_return Step{.receipt = "没定上。"};
-                }
-                log::info("{} sets reminder r{} in {} min: {}", describe(chat), *added, plan.minutes, plan.note);
-                co_return Step{.receipt = std::format("定好了：r{}，{} 提醒她「{}」。", *added,
-                                                      format_local_time(due, settings.utc_offset_minutes).substr(11), plan.note)};
-            },
-        },
-        ToolHandler{
-            .name = "cancel_reminder",
-            .run = [&](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
-                const auto id = parse_reminder(string_field(call.input, "reminder"));
-                auto ended = id ? store.end_reminder(chat, *id, "cancelled") : Result<bool>(false);
-                if (!ended.has_value() || !*ended) co_return Step{.receipt = "没有这个编号的提醒（或者它已经到时间了）。"};
-                log::info("{} cancels reminder r{}", describe(chat), *id);
-                co_return Step{.receipt = std::format("r{} 取消了。", *id)};
-            },
-        },
-        ToolHandler{
-            .name = "stay_silent",
-            .stops = true,
-            .run = [&](const provider::ToolCall &, Plan plan, i64) -> Task<Step> {
-                co_return Step{.receipt = "好。", .next = Next::END, .ended = plan.reason};
-            },
-        },
+    ToolContext ctx{
+        .responder = this,
+        .chat = chat,
+        .info = info,
+        .rows = rows,
+        .found = found,
+        .waits = waits,
+        .replies = replies,
+        .writes = writes,
+        .reply_to = reply_to,
     };
-    // One tool call of a round, with its arguments as read and its
-    // planner_turns row. A mistake gets a receipt and the round goes on, so the
-    // planner sees it; the tools never change, which would void the cached
-    // prompt.
-    const auto act = [&](const provider::ToolCall &call, std::expected<Plan, std::string> parsed, i64 turn_id) -> Task<Step> {
-        const auto handler = std::ranges::find(handlers, std::string_view(call.name), &ToolHandler::name);
-        if (handler == handlers.end()) co_return Step{.receipt = std::format("没有 {} 这个工具。", call.name)};
-        if (!handler->available || handler->limit == 0) co_return Step{.receipt = std::format("现在用不了 {}。", call.name)};
-        if (handler->used >= handler->limit)
-            co_return Step{.receipt = std::format("这次已经用过 {} 次 {} 了，根据现有的信息决定。", handler->used, call.name)};
-        if (handler->stops && must_still_speak()) co_return Step{.receipt = "这次需要她说点什么，用 reply。"};
-        if (!parsed) co_return Step{.receipt = std::move(parsed).error()};
-        ++handler->used;
-        parsed->follow_up = replies > 0;
-        parsed->analysis = analysis;
-        co_return co_await handler->run(call, *std::move(parsed), turn_id);
-    };
+    auto handlers = build_tool_handlers(ctx, offered);
 
     // MaiBot's planner loop: each round an analysis and tool calls, run in
     // order; the round, its results and the lines that came in meanwhile stay
@@ -787,8 +450,12 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             if (what.empty()) what = string_field(call->input, "text");
             if (what.empty()) what = string_field(call->input, "note");
             if (what.empty()) what = string_field(call->input, "reminder");
+            if (what.empty()) what = string_field(call->input, "situation");
+            if (what.empty()) what = string_field(call->input, "emoji");
+            if (what.empty()) what = string_field(call->input, "action");
             const i64 turn_id = log_turn(call->name, std::move(what), parsed ? *parsed : Plan{.reason = parsed.error()});
-            const auto step = co_await act(*call, std::move(parsed), turn_id);
+            const auto step =
+                co_await execute_tool_call(handlers, *call, std::move(parsed), turn_id, analysis, must_still_speak(), replies > 0);
             record.outcomes.push_back({.call_id = call->id, .receipt = step.receipt});
             if (step.next == Next::PAUSE) skipped = "没有执行：等完先看看情况，再决定要不要做。";
             if (step.next == Next::END) {

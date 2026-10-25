@@ -69,6 +69,16 @@ void test_triggers() {
     dm.user_id = 40004;
     require(chat::classify(dm, k_self, false, config) == TriggerReason::NONE, "unlisted private chat");
 
+    config.ignore_groups = {12345};
+    require(chat::chat_stored(group_message({text_segment("hi")}), config), "allowed group is stored");
+    auto unallowed_msg = group_message({text_segment("hi")});
+    unallowed_msg.group_id = 999;
+    require(chat::chat_stored(unallowed_msg, config), "unallowed non-ignored group is stored");
+    auto ignored_msg = group_message({text_segment("hi")});
+    ignored_msg.group_id = 12345;
+    require(!chat::chat_stored(ignored_msg, config), "ignored group is not stored");
+    require(chat::chat_stored(dm, config), "private message is always stored");
+
     std::string_view arguments;
     require(chat::parse_admin_command("  /lilia status ", arguments) && arguments == "status", "admin command");
     require(chat::parse_admin_command("/lilia", arguments) && arguments.empty(), "bare admin command");

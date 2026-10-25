@@ -190,7 +190,9 @@ void test_config() {
             "engines, hosted search and helper fallbacks parse");
     require(parse_config(R"({"search": {"engines": [{"kind": "bing"}]}})").has_error(), "an unknown engine is refused");
     auto writes = parse_config(R"({"model": {"planner_writes": true, "planner_max_tokens": 400, "max_tokens": 2048}})");
-    require(writes.has_value() && writes->model.planner_tokens() == 2048 && parsed->model.planner_tokens() == 400,
+    auto separate = parse_config(R"({"model": {"planner_writes": false, "planner_max_tokens": 400, "max_tokens": 2048}})");
+    require(writes.has_value() && writes->model.planner_tokens() == 2048 && separate->model.planner_tokens() == 400 &&
+                parsed->model.planner_writes,
             "a planner that writes gets the writer's room");
     require(parse_config(R"({"model": {"writer_fallbacks": [{"model": "m", "provider": "x"}]}})").has_error(), "a fallback's too");
 

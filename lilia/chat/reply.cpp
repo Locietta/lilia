@@ -176,6 +176,22 @@ Task<std::vector<std::string>> spoken_habits(Responder *r, store::ChatKey chat, 
     co_return out;
 }
 
+Task<std::vector<std::string>> find_expressions_for(Responder *r, store::ChatKey chat, std::string situation, usize count) {
+    const auto candidates = co_await expression_candidates(r, chat, std::move(situation), count);
+    std::vector<std::string> out;
+    std::vector<i64> ids;
+    out.reserve(candidates.size());
+    ids.reserve(candidates.size());
+    for (const auto &row : candidates) {
+        out.push_back(std::format("当{}时，可以{}", row.situation, row.style));
+        ids.push_back(row.id);
+    }
+    if (!ids.empty()) {
+        std::ignore = r->store.touch_expressions(ids, r->now());
+    }
+    co_return out;
+}
+
 std::string_view voice_rules() {
     auto voice = embedded(xmake::voice_md);
     while (voice.ends_with('\n') || voice.ends_with('\r')) voice.remove_suffix(1);
@@ -410,7 +426,12 @@ Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vecto
         } else if (segments[i].quote_previous && sent_id) {
             message.push_back(onebot::reply_segment(*sent_id));
         }
-        message.push_back(onebot::text_segment(segments[i].text));
+        std::string text = segments[i].text;
+        if (i == 0 && plan.at && chat.type == "group" && target.sender_id > 0 && !target.from_self) {
+            message.push_back(onebot::at_segment(target.sender_id));
+            if (!text.starts_with(' ')) text = " " + text;
+        }
+        message.push_back(onebot::text_segment(std::move(text)));
         sent_id = co_await send_and_record(r, chat, std::move(message));
         if (!sent_id) break;
         if (i == 0) {

@@ -135,6 +135,10 @@ lighter::Task<std::vector<std::string>> select_habits(Responder *r, store::ChatK
 lighter::Task<std::vector<std::string>> spoken_habits(Responder *r, store::ChatKey chat, std::vector<store::StoredMessage> log,
                                                       usize count);
 
+/// Finds learned expressions fitting `situation` and marks them touched;
+/// empty when none found or learning is off.
+lighter::Task<std::vector<std::string>> find_expressions_for(Responder *r, store::ChatKey chat, std::string situation, usize count = 8);
+
 /// How she talks (prompts/voice.md): the writer's rules, and the planner's
 /// when it writes her replies.
 std::string_view voice_rules();

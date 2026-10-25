@@ -16,6 +16,7 @@
 #include <lilia/chat/context.h>
 #include <lilia/chat/detail/responder.h>
 #include <lilia/chat/responder.h>
+#include <lilia/chat/trigger.h>
 #include <lilia/onebot/message.h>
 #include <lilia/sticker/sticker.h>
 #include <lilia/tests/support/fake_provider.h>
@@ -111,6 +112,7 @@ struct Harness {
         config.chat.typos.enabled = false;
         config.learning.enabled = false;
         config.model.web_search = false;
+        config.model.planner_writes = false;
         restart(tasks);
     }
 
@@ -1444,6 +1446,185 @@ Task<> test_inspect_self_limit() {
     co_return;
 }
 
+Task<> test_unallowed_and_ignored_group_persistence() {
+    lighter::TaskGroup tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    h.config.chat.groups = {k_group};
+    h.config.chat.ignore_groups = {99999};
+
+    constexpr i64 unallowed_group = 88888;
+    constexpr i64 ignored_group = 99999;
+    const store::ChatKey unallowed_chat{.type = "group", .id = unallowed_group};
+    const store::ChatKey ignored_chat{.type = "group", .id = ignored_group};
+
+    // 1. Message from unallowed group:
+    onebot::MessageEvent msg_unallowed{
+        .time = h.clock + 5,
+        .self_id = k_self,
+        .message_type = "group",
+        .message_id = 501,
+        .user_id = 20001,
+        .group_id = unallowed_group,
+        .group_name = "未允许群",
+        .sender = {.user_id = 20001, .nickname = "群友"},
+        .message = {onebot::text_segment("未允许群消息")},
+    };
+    auto ret1 = h.responder->ingest(msg_unallowed);
+    require(!ret1.has_value(), "unallowed group does not wake turn");
+    auto stored1 = h.store.message(unallowed_chat, 501);
+    require(stored1.has_value() && *stored1, "unallowed group message IS stored in messages");
+    require((*stored1)->text == "未允许群消息", "stored message text matches");
+
+    // 2. Message from ignored group:
+    onebot::MessageEvent msg_ignored{
+        .time = h.clock + 10,
+        .self_id = k_self,
+        .message_type = "group",
+        .message_id = 502,
+        .user_id = 20001,
+        .group_id = ignored_group,
+        .group_name = "忽略群",
+        .sender = {.user_id = 20001, .nickname = "群友"},
+        .message = {onebot::text_segment("忽略群消息")},
+    };
+    auto ret2 = h.responder->ingest(msg_ignored);
+    require(!ret2.has_value(), "ignored group does not wake turn");
+    require(!chat::chat_allowed(msg_ignored, h.config.chat), "ignored group is not allowed");
+    auto stored2 = h.store.message(ignored_chat, 502);
+    require(stored2.has_value() && !*stored2, "ignored group message is NOT stored in messages");
+    co_return;
+}
+
+Task<> test_extended_tools() {
+    lighter::TaskGroup tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    h.config.learning.enabled = true;
+    h.config.model.planner_writes = true;
+    h.restart(tasks);
+
+    // Seed 5 expressions into store so expression_candidates has >= k_min_candidates (5)
+    std::ignore = h.store.learn_expression(k_chat, "觉得离谱", "用\"笑死\"", 10);
+    std::ignore = h.store.learn_expression(k_chat, "打游戏被坑", "说\"这把我的\"", 20);
+    std::ignore = h.store.learn_expression(k_chat, "朋友夸奖", "说\"基操勿6\"", 30);
+    std::ignore = h.store.learn_expression(k_chat, "晚安", "说\"做个好梦\"", 40);
+    std::ignore = h.store.learn_expression(k_chat, "问吃了没", "说\"吃了吃了\"", 50);
+
+    // 1. Test find_expressions tool
+    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"找到了表达"})")};
+        return std::vector{test::tool_call("find_expressions", R"({"situation":"打游戏被坑"})")};
+    };
+    std::ignore = h.say(101, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 刚才那把太坑了")});
+    co_await h.responder->run_turn(k_chat);
+    auto requests = std::exchange(h.planner->requests, {});
+    require(requests.size() == 2, "find_expressions ran and planner was recalled");
+    auto receipt_text = text_of(requests[1].back());
+    require(receipt_text.contains("可以借鉴这些说话方式") && receipt_text.contains("这把我的"),
+            "find_expressions returned habit candidates: " + receipt_text);
+
+    // 2. Test reply with at = true
+    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"说完了"})")};
+        const auto target = line_number(history, "谁在吗");
+        return std::vector{test::tool_call(
+            "reply", std::format(R"({{"target":"{}","style":"short","to_her":"called","at":true,"text":"我在的"}})", target))};
+    };
+    std::ignore = h.say(102, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 谁在吗")});
+    co_await h.responder->run_turn(k_chat);
+    requests = std::exchange(h.planner->requests, {});
+    require(!h.outgoing.empty(), "reply sent");
+    require(h.outgoing.back().size() >= 2 && h.outgoing.back()[0].type == "at", "at_segment prepended");
+    auto at_id = onebot::data_integer(h.outgoing.back()[0], "qq");
+    require(at_id.has_value() && *at_id == 20001, "at targets the sender of target message");
+
+    // 3. Test react tool
+    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"回应过了"})")};
+        const auto target = line_number(history, "点个赞");
+        return std::vector{test::tool_call("react", std::format(R"({{"target":"{}","emoji":"👍"}})", target))};
+    };
+    std::ignore = h.say(103, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 点个赞")});
+    co_await h.responder->run_turn(k_chat);
+    requests = std::exchange(h.planner->requests, {});
+    require(requests.size() == 2, "react call made");
+    require(text_of(requests[1].back()).contains("回应失败"), "react tried to call action without live session");
+
+    // Test react with unknown emoji
+    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"算了"})")};
+        const auto target = line_number(history, "测未知表情");
+        return std::vector{test::tool_call("react", std::format(R"({{"target":"{}","emoji":"非表情未知字符串xyz"}})", target))};
+    };
+    std::ignore = h.say(104, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 测未知表情")});
+    co_await h.responder->run_turn(k_chat);
+    requests = std::exchange(h.planner->requests, {});
+    require(requests.size() == 2 && text_of(requests[1].back()).contains("不认识这个表情"), "react with unknown emoji rejected");
+
+    // 4. Test recall_own_message
+    // Target is someone else's message
+    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"撤不回别人的"})")};
+        const auto target = line_number(history, "别人的消息");
+        return std::vector{test::tool_call("recall_own_message", std::format(R"({{"target":"{}"}})", target))};
+    };
+    std::ignore = h.say(105, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 别人的消息")});
+    co_await h.responder->run_turn(k_chat);
+    requests = std::exchange(h.planner->requests, {});
+    require(requests.size() == 2 && text_of(requests[1].back()).contains("只能撤回她自己发的消息"), "cannot recall someone else's message");
+
+    // Target is her own message (from step 2)
+    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"撤回完了"})")};
+        const auto target = line_number(history, "我在的");
+        return std::vector{test::tool_call("recall_own_message", std::format(R"({{"target":"{}"}})", target))};
+    };
+    std::ignore = h.say(1051, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 测撤回自己")});
+    co_await h.responder->run_turn(k_chat);
+    requests = std::exchange(h.planner->requests, {});
+    require(requests.size() == 2 && text_of(requests[1].back()).contains("撤回失败"),
+            "tries to recall own message: " + text_of(requests[1].back()));
+
+    // 5. Test search_onebot_actions
+    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"查完了"})")};
+        return std::vector{test::tool_call("search_onebot_actions", R"({"query":"群成员"})")};
+    };
+    std::ignore = h.say(106, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 查查群成员接口")});
+    co_await h.responder->run_turn(k_chat);
+    requests = std::exchange(h.planner->requests, {});
+    require(requests.size() == 2, "search_onebot_actions executed");
+    auto catalog_receipt = text_of(requests[1].back());
+    require(catalog_receipt.contains("get_group_member_info") && catalog_receipt.contains("get_group_member_list"),
+            "search_onebot_actions returned matching actions");
+
+    // 6. Test query_onebot_action with invalid action
+    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"动作不对"})")};
+        return std::vector{test::tool_call("query_onebot_action", R"({"action":"delete_msg","params":"{}"})")};
+    };
+    std::ignore = h.say(107, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 调用危险动作")});
+    co_await h.responder->run_turn(k_chat);
+    requests = std::exchange(h.planner->requests, {});
+    require(requests.size() == 2, "query_onebot_action executed");
+    auto query_receipt = text_of(requests[1].back());
+    require(query_receipt.contains("不支持动作") || query_receipt.contains("不是只读查询动作"),
+            "non-readonly action is rejected: " + query_receipt);
+
+    // Test query_onebot_action without live session
+    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"没连上"})")};
+        return std::vector{test::tool_call("query_onebot_action", R"({"action":"get_group_info","params":"{}"})")};
+    };
+    std::ignore = h.say(108, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 查询群信息")});
+    co_await h.responder->run_turn(k_chat);
+    requests = std::exchange(h.planner->requests, {});
+    require(requests.size() == 2, "query_onebot_action executed");
+    auto session_receipt = text_of(requests[1].back());
+    require(session_receipt.contains("客户端未连接"), "query_onebot_action without session reports disconnected: " + session_receipt);
+
+    co_return;
+}
+
 } // namespace
 
 int main() {
@@ -1477,7 +1658,9 @@ int main() {
                            &test_self_state_unknowns_and_limits,
                            &test_self_state_is_per_chat,
                            &test_inspect_self_reaches_the_writer,
-                           &test_inspect_self_limit}) {
+                           &test_inspect_self_limit,
+                           &test_unallowed_and_ignored_group_persistence,
+                           &test_extended_tools}) {
             lighter::EventLoop loop;
             auto task = test();
             loop.schedule(task);

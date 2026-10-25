@@ -1,0 +1,92 @@
+#pragma once
+
+#include <expected>
+#include <functional>
+#include <limits>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <lighter/async/runtime/task.h>
+#include <lighter/types.hpp>
+
+#include <lilia/chat/context.h>
+#include <lilia/chat/detail/responder.h>
+#include <lilia/chat/session.h>
+#include <lilia/provider/common.h>
+#include <lilia/store/store.h>
+
+namespace lilia::chat {
+
+using namespace lighter::types;
+
+struct Responder;
+
+/// What comes after a tool call: the round's next call, the next round (its
+/// later calls are not run), or the end of the turn.
+enum struct Next {
+    GO_ON,
+    PAUSE,
+    END,
+};
+
+/// What one tool call came to.
+struct Step {
+    std::string receipt; ///< its result, for the planner
+    Next next = Next::GO_ON;
+    std::string ended; ///< why the turn ended (Next::END)
+};
+
+/// Per-turn state needed by tool handlers in run_turn.
+struct ToolContext {
+    Responder *responder = nullptr;
+    const store::ChatKey &chat;
+    const ChatInfo &info;
+    const std::vector<store::StoredMessage> &rows;
+    detail::Findings &found;
+    usize &waits;
+    usize &replies;
+    bool writes = false;
+    std::move_only_function<lighter::Task<detail::Delivered>(Plan)> reply_to;
+};
+
+/// One planner tool: whether the chat offers it this turn, how often a turn
+/// may call it, and what a call does.
+struct ToolHandler {
+    std::string_view name;
+    bool available = true;
+    usize limit = std::numeric_limits<usize>::max(); ///< calls per turn
+    bool stops = false;                              ///< the turn may stop here (wait, stay_silent)
+    /// A call, its arguments as read and its planner_turns row.
+    std::move_only_function<lighter::Task<Step>(const provider::ToolCall &, Plan, i64)> run;
+    usize used = 0; ///< calls run this turn
+};
+
+/// The planner's tools; the same every round, so they never break the cache.
+std::vector<provider::ToolDefinition> planner_tools(const PlannerToolSet &set);
+
+/// Reads the arguments of one planner tool call. Targets are "#<row id>"
+/// among `rows`; waits are clamped to 1..60 seconds. A call it cannot read (a
+/// target not shown, a wait without seconds) gives the receipt telling the
+/// planner why. A tool with no arguments for a Plan (search_web, or a name that
+/// is no tool) reads as an empty Plan.
+std::expected<Plan, std::string> parse_call(const provider::ToolCall &call, const std::vector<store::StoredMessage> &rows);
+
+/// parse_call() of the first tool call in `items` (a call it cannot read has
+/// its receipt as the reason); no call means silence.
+Plan parse_plan(const std::vector<provider::OutputItem> &items, const std::vector<store::StoredMessage> &rows);
+
+/// "r3" or "3" -> 3; nullopt when it is not a reminder number.
+std::optional<i64> parse_reminder(std::string_view text);
+
+/// Builds the handlers for the tools offered this turn.
+std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const PlannerToolSet &offered);
+
+/// Executes one tool call with its handler, argument validation, and limits.
+lighter::Task<Step> execute_tool_call(std::span<ToolHandler> handlers, const provider::ToolCall &call,
+                                      std::expected<Plan, std::string> parsed, i64 turn_id, std::string_view analysis,
+                                      bool must_still_speak, bool follow_up);
+
+} // namespace lilia::chat

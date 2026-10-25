@@ -33,6 +33,8 @@ struct Plan {
     /// or "no" (to someone else, or to no one; she chips in); empty: not given.
     std::string to_her;
     bool quote = false;
+    /// Whether to @ the sender of target when replying (reply tool).
+    bool at = false;
     ReplyStyle style = ReplyStyle::SHORT;
     std::string intent;
     /// What she says, when the planner writes it (`model.planner_writes`);
@@ -51,6 +53,8 @@ struct Plan {
     bool repeat = false;
     /// The poke tool: poke whoever wrote `target` (or poked her, for a poke notice).
     bool poke = false;
+    /// The react tool: emoji to react with.
+    std::string emoji;
     /// The set_reminder tool: in how many minutes, and what for.
     i64 minutes = 0;
     std::string note;

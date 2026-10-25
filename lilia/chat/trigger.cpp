@@ -25,8 +25,17 @@ std::string_view to_string(TriggerReason reason) noexcept {
 }
 
 bool chat_allowed(const onebot::MessageEvent &event, const ChatConfig &config) {
-    if (event.is_group()) return std::ranges::contains(config.groups, *event.group_id);
+    if (event.is_group()) {
+        if (std::ranges::contains(config.ignore_groups, *event.group_id)) return false;
+        return std::ranges::contains(config.groups, *event.group_id);
+    }
     if (event.message_type == "private") return std::ranges::contains(config.private_users, event.user_id);
+    return false;
+}
+
+bool chat_stored(const onebot::MessageEvent &event, const ChatConfig &config) {
+    if (event.is_group()) return !std::ranges::contains(config.ignore_groups, *event.group_id);
+    if (event.message_type == "private") return true;
     return false;
 }
 

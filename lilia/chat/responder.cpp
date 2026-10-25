@@ -144,13 +144,14 @@ store::StoredMessage record_event(Responder *r, const onebot::MessageEvent &mess
         quote = quote_prefix(found, r->self_name(stored.chat));
         stored.text = quote + stored.text;
     }
+    const bool allowed = chat_allowed(message, r->config.chat);
     if (auto added = r->store.add_message(stored); added.has_error()) {
         log::error("cannot store message: {}", added.error().message());
-    } else if (r->memory) {
+    } else if (allowed && r->memory) {
         r->spawn(r->memory->index(stored.chat));
     }
     // Without a session (replay) pictures with a local path still archive.
-    if (r->archiver && archive::needs_enrichment(message.message, r->archiver->config.enabled)) {
+    if (allowed && r->archiver && archive::needs_enrichment(message.message, r->archiver->config.enabled)) {
         r->archiver->track(stored.chat, stored.message_id);
         r->spawn(r->archiver->archive(r->session, stored, message.message, quote));
     }
@@ -168,7 +169,9 @@ Task<> catch_up(Responder *r, i64 group, i64 since) {
     usize added = 0;
     i64 first = 0;
     for (const auto &message : history) {
-        if (message.time < since || message.user_id == r->self.user_id || !chat_allowed(message, r->config.chat)) continue;
+        if (message.time < since || message.user_id == r->self.user_id || !chat_stored(message, r->config.chat) ||
+            !chat_allowed(message, r->config.chat))
+            continue;
         if (auto known = r->store.message(chat, message.message_id); !known.has_value() || *known) continue;
         bool replies_to_self = false;
         auto stored = record_event(r, message, replies_to_self);
@@ -195,6 +198,7 @@ Task<> catch_up(Responder *r, i64 group, i64 since) {
 
 /// On every connection: her card and mute state in the group, then what she missed.
 Task<> rejoin(Responder *r, i64 group) {
+    if (std::ranges::contains(r->config.chat.ignore_groups, group)) co_return;
     // Read before anything new is stored. A chat she has never seen starts
     // from now, not from its history.
     auto newest = r->store.recent_messages({.type = "group", .id = group}, 1);
@@ -365,10 +369,11 @@ Result<void> Responder::reload_persona() {
 }
 
 std::optional<store::ChatKey> Responder::ingest(const onebot::MessageEvent &message) {
-    if (message.user_id == self.user_id || !chat_allowed(message, config.chat)) return std::nullopt;
+    if (message.user_id == self.user_id || !chat_stored(message, config.chat)) return std::nullopt;
 
     bool replies_to_self = false;
     auto stored = record_event(this, message, replies_to_self);
+    if (!chat_allowed(message, config.chat)) return std::nullopt;
     // Earlier windows may be due for judging now that the chat moved on.
     if (feedback) feedback->observe(stored.chat, self.user_id);
     auto &state = chats[stored.chat];
