@@ -292,7 +292,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         std::string context;
         for (auto it = rows.end() - static_cast<std::ptrdiff_t>(std::min<usize>(rows.size(), k_self_context)); it != rows.end(); ++it)
             context += it->text + "\n";
-        auto self_notes = config.memory.facts ? memory->self_notes(self.user_id, std::move(context), k_self_facts) : no_text();
+        auto self_notes = config.memory.facts ? memory->self_notes(self.user_id, chat, std::move(context), k_self_facts) : no_text();
         auto [recalled, own] = co_await lighter::when_all(memory->recall(chat, rows), std::move(self_notes));
         notes.recall = std::move(recalled);
         notes.self_notes = std::move(own);
@@ -504,9 +504,15 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                 if (target == rows.end() || target->from_self || is_notice(*target) || (!again && !repeatable(target->text))) {
                     co_return Step{.receipt = "这条不适合复读（只复读别人的短消息或表情包），没有发。"};
                 }
-                if (!co_await send_and_record(this, chat,
-                                              again ? onebot::Message{*again} : onebot::Message{onebot::text_segment(target->text)},
-                                              again ? target->text : std::string())) {
+                onebot::Message message;
+                std::string stored_text;
+                if (again) {
+                    message.push_back(*again);
+                    stored_text = target->text;
+                } else {
+                    message.push_back(onebot::text_segment(target->text));
+                }
+                if (!co_await send_and_record(this, chat, std::move(message), std::move(stored_text))) {
                     co_return Step{.receipt = "没发出去。"};
                 }
                 if (observer) observer(chat, plan, {target->text});
@@ -615,6 +621,15 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                 const auto online = co_await search_web(this, chat, info, string_field(call.input, "query"));
                 if (!online.empty()) found.online += (found.online.empty() ? "" : "\n") + online;
                 co_return Step{.receipt = online.empty() ? std::string("没查到。") : "查到的：" + online};
+            },
+        },
+        ToolHandler{
+            .name = "inspect_self",
+            .limit = 1,
+            .run = [&](const provider::ToolCall &, Plan, i64) -> Task<Step> {
+                auto state_text = detail::self_state(this, chat, found.presence);
+                found.self_state = state_text;
+                co_return Step{.receipt = std::move(state_text)};
             },
         },
         ToolHandler{

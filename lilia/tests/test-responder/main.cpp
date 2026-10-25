@@ -73,6 +73,26 @@ std::string line_number(const provider::History &history, std::string_view needl
     return "#0";
 }
 
+bool contains_any(std::string_view text, std::initializer_list<std::string_view> needles) {
+    return std::ranges::any_of(needles, [&](std::string_view needle) { return text.contains(needle); });
+}
+
+/// A unix time as the snapshot may show it: local "HH:MM", or the raw value.
+bool shows_time(std::string_view text, i64 when) {
+    return text.contains(chat::format_local_time(when, 480).substr(11)) || text.contains(std::to_string(when));
+}
+
+/// One completed planner round: the call, its receipt in `outcomes` (the
+/// fields inspect_self reads).
+chat::PlannerRecord recorded(std::string tool, std::string input, std::string call_id, std::string receipt, std::string analysis = {},
+                             ToolOutcomeKind kind = ToolOutcomeKind::SUCCEEDED) {
+    chat::PlannerRecord record{.after_row = 1, .cycle = 1};
+    if (!analysis.empty()) record.output.push_back(test::text_answer(std::move(analysis)));
+    record.output.push_back(test::tool_call(tool, input, call_id));
+    record.outcomes.push_back({.call_id = call_id, .kind = kind, .receipt = std::move(receipt)});
+    return record;
+}
+
 /// A Responder on fake models and a fake clock, sending into `sent`.
 struct Harness {
     Config config;
@@ -589,6 +609,61 @@ Task<> test_stickers() {
     std::filesystem::remove_all(dir, ec);
 }
 
+/// A text 复读: the planner repeats one line of a two-person chain, it goes out
+/// once as it is and is stored as hers, and the next round sees the receipt.
+/// Both planner modes, and a text long enough to live on the heap (the
+/// repeatable limit is 20 code points).
+Task<> test_text_repeat() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    std::string needle;
+    std::string target;
+    h.planner->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"复读完了"})")};
+        target = line_number(history, needle);
+        return std::vector{test::tool_call("repeat", R"({"target":")" + target + R"("})")};
+    };
+    const auto require_one_repeat = [&](std::string_view text, usize calls_before) {
+        require(h.sent == std::vector<std::string>{std::string(text)},
+                "the repeat is sent once, exactly " + std::string(text) + "; sent " + std::to_string(h.sent.size()) + " message(s)");
+        const auto stored = h.store.message(k_chat, h.next_sent);
+        require(stored.has_value() && *stored && (*stored)->from_self && (*stored)->text == text,
+                "the repeat is stored as her own line: " + h.stored_text(h.next_sent));
+        require(h.planner->requests.size() == calls_before + 2 &&
+                    text_of(h.planner->requests.back().back()).contains("她复读了 " + target + "。"),
+                "the planner sees the repeat went out: " + text_of(h.planner->requests.back().back()));
+        h.sent.clear();
+    };
+
+    // The default: the writer writes her replies, repeat is the planner's own.
+    needle = "小明(";
+    std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("+1")});
+    std::ignore = h.say(2, 20002, "小红", {onebot::text_segment("+1")});
+    auto before = h.planner->requests.size();
+    co_await h.responder->run_turn(k_chat);
+    require_one_repeat("+1", before);
+
+    // A longer line: its bytes are on the heap, not in std::string's buffer.
+    const std::string long_text = "这是一条用来覆盖堆字符串的复读文本";
+    needle = long_text;
+    std::ignore = h.say(3, 20001, "小明", {onebot::text_segment(long_text)});
+    std::ignore = h.say(4, 20002, "小红", {onebot::text_segment(long_text)});
+    before = h.planner->requests.size();
+    co_await h.responder->run_turn(k_chat);
+    require_one_repeat(long_text, before);
+
+    // The planner writes her replies: the repeat path is the same.
+    h.config.model.planner_writes = true;
+    h.restart(tasks);
+    needle = "阿明(";
+    std::ignore = h.say(5, 20003, "阿明", {onebot::text_segment("+1")});
+    std::ignore = h.say(6, 20004, "阿红", {onebot::text_segment("+1")});
+    before = h.planner->requests.size();
+    co_await h.responder->run_turn(k_chat);
+    require_one_repeat("+1", before);
+    co_await tasks.join();
+}
+
 Task<> test_several_calls_a_round() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
@@ -1091,6 +1166,284 @@ Task<> test_reminders() {
     co_await tasks.join();
 }
 
+/// The snapshot itself: readable status, real receipts, no message text, and
+/// every changing part reflected.
+Task<> test_self_state_snapshot() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    auto &state = h.responder->chats[k_chat];
+    const i64 incoming_time = h.clock - 600;
+    const i64 sent_time = h.clock - 60;
+    std::ignore = h.store.add_message({.chat = k_chat,
+                                       .message_id = 501,
+                                       .sender_id = 20001,
+                                       .sender_name = "小明",
+                                       .time = incoming_time,
+                                       .segments_json = "[]",
+                                       .text = "INCOMING_BODY_MUST_NOT_LEAK"});
+    std::ignore = h.store.add_message({.chat = k_chat,
+                                       .message_id = 502,
+                                       .sender_id = k_self,
+                                       .sender_name = "lilia",
+                                       .time = sent_time,
+                                       .segments_json = "[]",
+                                       .text = "SENT_BODY_MUST_NOT_LEAK",
+                                       .from_self = true});
+
+    // Four completed behaviors. The outcomes are the receipts the tools gave;
+    // kinds stay at the default SUCCEEDED even where sending failed, so a
+    // snapshot that trusted `kind` would get the last one wrong.
+    state.records.push_back(recorded("stay_silent", R"({"reason":"不想插话"})", "call_silent", "好。", "先看看"));
+    state.records.push_back(recorded("wait", R"({"seconds":3,"reason":"等他说完"})", "call_wait", "等了 3 秒。"));
+    state.records.push_back(recorded("reply", R"({"target":"#1","style":"short","intent":"回一句"})", "call_failed", "没发出去。"));
+    state.records.push_back(
+        recorded("reply", R"({"target":"#2","style":"short","intent":"回一句"})", "call_sent", "她回复了 #2，说的话在上面的聊天记录里。"));
+    const store::StoredMessage unseen{.chat = k_chat, .message_id = 503, .sender_id = 20002, .text = "UNSEEN_BODY"};
+    state.flow.unseen = {unseen, unseen};
+    // The records are this turn's past; the snapshot may exclude the cycle
+    // still in flight.
+    state.cycles = 2;
+
+    const i64 due = h.clock + 5400;
+    const auto reminder = h.store.add_reminder({.chat = k_chat, .created = h.clock, .due = due, .note = "REMINDER_NOTE_A"});
+    require(reminder.has_value(), "the test reminder is stored");
+
+    const auto snapshot = chat::detail::self_state(h.responder.get(), k_chat, "刚睡醒");
+    require(snapshot.size() <= 4096, "the snapshot is bounded: " + std::to_string(snapshot.size()) + " bytes");
+    require(snapshot.contains("刚睡醒"), "presence is part of it: " + snapshot);
+    require(snapshot.contains("stay_silent") && snapshot.contains("不想插话") && snapshot.contains("好。"),
+            "a silent turn keeps its reason and receipt: " + snapshot);
+    require(snapshot.contains("等了 3 秒。"), "a wait receipt is shown as it was: " + snapshot);
+    require(snapshot.contains("没发出去。") && snapshot.contains("她回复了 #2"),
+            "a failed send and a sent reply stay distinguishable: " + snapshot);
+    require(contains_any(snapshot, {"simulated", "模拟", "outbox"}), "the fake outbox reads as simulated: " + snapshot);
+    require(!snapshot.contains("INCOMING_BODY_MUST_NOT_LEAK") && !snapshot.contains("SENT_BODY_MUST_NOT_LEAK") &&
+                !snapshot.contains("UNSEEN_BODY"),
+            "no message text in the snapshot: " + snapshot);
+    require(shows_time(snapshot, incoming_time) && shows_time(snapshot, sent_time),
+            "latest received and latest sent carry their times: " + snapshot);
+    require(shows_time(snapshot, due), "the next reminder due time is shown: " + snapshot);
+
+    state.flow.unseen.clear();
+    const auto without_unseen = chat::detail::self_state(h.responder.get(), k_chat, "刚睡醒");
+    require(without_unseen != snapshot, "unseen messages change the snapshot");
+
+    require(h.store.end_reminder(k_chat, *reminder, "cancelled").has_value(), "the test reminder ends");
+    const auto without_reminder = chat::detail::self_state(h.responder.get(), k_chat, "刚睡醒");
+    require(without_reminder != without_unseen, "pending reminders change the snapshot");
+
+    // Without an outbox and session there is no transport to claim.
+    auto outbox = std::move(h.responder->outbox);
+    h.responder->outbox = {};
+    const auto no_transport = chat::detail::self_state(h.responder.get(), k_chat, "刚睡醒");
+    require(no_transport != without_reminder, "transport is reflected");
+    require(contains_any(no_transport, {"unknown", "未知"}), "no outbox, no session: transport is unknown: " + no_transport);
+    h.responder->outbox = std::move(outbox);
+    co_return;
+}
+
+/// Missing data is unknown; a restored analysis is not a success receipt; the
+/// behavior list and the whole text stay bounded.
+Task<> test_self_state_unknowns_and_limits() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    const store::ChatKey fresh{.type = "group", .id = 8801};
+    auto &fresh_state = h.responder->chats[fresh];
+    const auto empty = chat::detail::self_state(h.responder.get(), fresh, "");
+    require(contains_any(empty, {"unknown", "未知"}), "no messages or records: unknown: " + empty);
+
+    // After a restart only the logged analysis and call summary survive; no
+    // receipt. The snapshot must not turn that into "she replied".
+    chat::PlannerRecord restored_record{.after_row = 3, .cycle = 1};
+    restored_record.output.push_back(test::text_answer("当时：reply #12（看起来成功了）"));
+    fresh_state.records.push_back(std::move(restored_record));
+    fresh_state.cycles = 2;
+    const auto restored = chat::detail::self_state(h.responder.get(), fresh, "");
+    require(!restored.contains("她回复了"), "a restored analysis is not a success receipt: " + restored);
+    require(contains_any(restored, {"unknown", "未知", "没有回执", "无回执"}), "a missing receipt is unknown: " + restored);
+
+    // A default SUCCEEDED outcome with a failure receipt is still a failure.
+    const store::ChatKey failed{.type = "group", .id = 8802};
+    h.responder->chats[failed].records.push_back(
+        recorded("reply", R"({"target":"#1","style":"short","intent":"回"})", "call_failed", "没发出去。"));
+    h.responder->chats[failed].cycles = 2;
+    const auto failure = chat::detail::self_state(h.responder.get(), failed, "");
+    require(failure.contains("没发出去。"), "the real failure receipt is kept: " + failure);
+    require(!failure.contains("她回复了") && !failure.contains("SUCCEEDED"), "the default outcome kind is not read as success: " + failure);
+
+    // At most the six newest completed behaviors.
+    const store::ChatKey many{.type = "group", .id = 8803};
+    auto &many_state = h.responder->chats[many];
+    for (int i = 1; i <= 7; ++i)
+        many_state.records.push_back(
+            recorded("stay_silent", std::format(R"({{"reason":"OLD_REASON_{}"}})", i), std::format("call_{}", i), "好。"));
+    many_state.cycles = 2;
+    const auto capped = chat::detail::self_state(h.responder.get(), many, "");
+    require(capped.contains("OLD_REASON_7") && capped.contains("OLD_REASON_2") && !capped.contains("OLD_REASON_1"),
+            "the six newest behaviors, not the oldest: " + capped);
+
+    // Long reasons and receipts are cut; the whole snapshot is bounded.
+    const store::ChatKey long_chat{.type = "group", .id = 8804};
+    const std::string long_reason = std::string(400, 'r') + "REASON_TAIL";
+    const std::string long_receipt = std::string(4000, 'c') + "RECEIPT_TAIL";
+    h.responder->chats[long_chat].records.push_back(
+        recorded("stay_silent", std::format(R"({{"reason":"{}"}})", long_reason), "call_long", long_receipt));
+    h.responder->chats[long_chat].cycles = 2;
+    const auto bounded = chat::detail::self_state(h.responder.get(), long_chat, "");
+    require(bounded.size() <= 4096, "a huge receipt stays bounded: " + std::to_string(bounded.size()) + " bytes");
+    require(!bounded.contains(std::string(300, 'r')) && !bounded.contains(std::string(300, 'c')) && !bounded.contains("RECEIPT_TAIL"),
+            "long fields are cut: " + bounded);
+    co_return;
+}
+
+/// Another chat's messages, actions and reminders never appear.
+Task<> test_self_state_is_per_chat() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    const store::ChatKey other{.type = "group", .id = 777};
+    h.responder->chats[k_chat].records.push_back(recorded("stay_silent", R"({"reason":"ONLY_A_BEHAVIOR"})", "call_a", "好。"));
+    h.responder->chats[other].records.push_back(recorded("stay_silent", R"({"reason":"ONLY_B_BEHAVIOR"})", "call_b", "好。"));
+    h.responder->chats[k_chat].cycles = 2;
+    h.responder->chats[other].cycles = 2;
+    std::ignore = h.store.add_message({.chat = other,
+                                       .message_id = 601,
+                                       .sender_id = 20002,
+                                       .sender_name = "小红",
+                                       .time = h.clock,
+                                       .segments_json = "[]",
+                                       .text = "OTHER_CHAT_BODY"});
+    const i64 due_a = h.clock + 900;
+    const i64 due_b = h.clock + 7200;
+    require(h.store.add_reminder({.chat = k_chat, .created = h.clock, .due = due_a, .note = "A_REMINDER"}).has_value(), "A's reminder");
+    require(h.store.add_reminder({.chat = other, .created = h.clock, .due = due_b, .note = "B_REMINDER"}).has_value(), "B's reminder");
+
+    const auto a = chat::detail::self_state(h.responder.get(), k_chat, "");
+    const auto b = chat::detail::self_state(h.responder.get(), other, "");
+    require(a.contains("ONLY_A_BEHAVIOR") && !a.contains("ONLY_B_BEHAVIOR") && !a.contains("OTHER_CHAT_BODY"),
+            "A only sees its own actions: " + a);
+    require(b.contains("ONLY_B_BEHAVIOR") && !b.contains("ONLY_A_BEHAVIOR"), "B only sees its own actions: " + b);
+    require(shows_time(a, due_a) && !shows_time(a, due_b), "A only sees its own reminder: " + a);
+    require(shows_time(b, due_b) && !shows_time(b, due_a), "B only sees its own reminder: " + b);
+    co_return;
+}
+
+/// The real tool: its receipt goes back to the planner, and only a queried
+/// turn passes the snapshot to the writer.
+Task<> test_inspect_self_reaches_the_writer() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    chat::detail::Findings findings;
+    findings.self_state = "probe";
+    require(findings.self_state == "probe", "Findings carries the snapshot");
+
+    const std::string marker = "PREVIOUS_STAY_SILENT_REASON";
+    h.planner->answer = [&](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        return std::vector{test::tool_call("stay_silent", std::format(R"({{"reason":"{}"}})", marker))};
+    };
+    std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("先说一句")});
+    co_await h.responder->run_turn(k_chat);
+    require(h.sent.empty(), "the first turn only chose silence");
+
+    std::string receipt;
+    bool replied = false;
+    h.planner->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) {
+            if (!replied) {
+                replied = true;
+                receipt = text_of(history.back());
+                return std::vector{test::tool_call(
+                    "reply", R"({"target":")" + line_number(history, "在吗") + R"(","style":"short","intent":"说在"})", "toolu_reply")};
+            }
+            return std::vector{test::tool_call("stay_silent", R"({"reason":"说完了"})")};
+        }
+        return std::vector{test::tool_call("inspect_self", "{}", "toolu_self")};
+    };
+    h.writer->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        return std::vector{test::text_answer("在的")};
+    };
+    std::ignore = h.say(2, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 在吗")});
+    co_await h.responder->run_turn(k_chat);
+
+    require(h.sent == std::vector<std::string>{"在的"}, "the queried turn still replies");
+    require(std::ranges::contains(h.planner->tools.front(), std::string("inspect_self"), &provider::ToolDefinition::name),
+            "inspect_self is offered to the planner");
+    require(receipt.contains(marker), "the receipt to the planner has the previous behavior: " + receipt);
+    require(contains_any(receipt, {"simulated", "模拟", "outbox"}), "the receipt says how sending happens now: " + receipt);
+    require(h.writer->requests.size() == 1, "one writer call");
+    const auto writer_note = text_of(h.writer->requests.front().back());
+    require(writer_note.contains(marker), "the writer gets the same non-empty self_state: " + writer_note);
+    require(h.outgoing.size() == 1 && h.store.pending_reminders(k_chat)->empty(), "inspect_self sent nothing and created no reminder");
+
+    // A turn that did not ask: the writer gets no snapshot.
+    h.planner->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"说完了"})")};
+        return std::vector{test::tool_call(
+            "reply", R"({"target":")" + line_number(history, "再问") + R"(","style":"short","intent":"说在"})", "toolu_reply")};
+    };
+    h.writer->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        return std::vector{test::text_answer("嗯")};
+    };
+    std::ignore = h.say(3, 20002, "小红", {onebot::text_segment("再问一句")});
+    co_await h.responder->run_turn(k_chat);
+    require(h.writer->requests.size() == 2, "the second reply goes through the writer");
+    const auto plain_note = text_of(h.writer->requests.back().back());
+    require(!plain_note.contains(marker), "without a query the writer gets no self_state: " + plain_note);
+
+    // The planner-writes pipeline: the receipt alone is enough for the reply.
+    h.config.model.planner_writes = true;
+    h.restart(tasks);
+    std::string writes_receipt;
+    h.planner->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) {
+            if (writes_receipt.empty()) {
+                writes_receipt = text_of(history.back());
+                return std::vector{test::tool_call(
+                    "reply", R"({"target":")" + line_number(history, "在吗") + R"(","style":"short","to_her":"called","text":"好"})",
+                    "toolu_reply")};
+            }
+            return std::vector{test::tool_call("stay_silent", R"({"reason":"说完了"})")};
+        }
+        return std::vector{test::tool_call("inspect_self", "{}", "toolu_self")};
+    };
+    const auto writer_calls = h.writer->requests.size();
+    const auto sent_before = h.sent.size();
+    std::ignore = h.say(4, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 在吗")});
+    co_await h.responder->run_turn(k_chat);
+    require(h.sent.size() == sent_before + 1 && h.sent.back() == "好", "the planner wrote her reply");
+    require(contains_any(writes_receipt, {"simulated", "模拟", "outbox"}), "the planner-writes receipt is the snapshot: " + writes_receipt);
+    require(h.writer->requests.size() == writer_calls, "planner_writes: the writer is not called");
+    co_return;
+}
+
+/// inspect_self runs once a turn; a second call is refused with the usual
+/// limit receipt and has no side effects.
+Task<> test_inspect_self_limit() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) {
+            if (text_of(history.back()).contains("这次已经用过"))
+                return std::vector{test::tool_call("stay_silent", R"({"reason":"看过了"})")};
+            return std::vector{test::tool_call("inspect_self", "{}")};
+        }
+        return std::vector{test::tool_call("inspect_self", "{}")};
+    };
+    std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("看看自己")});
+    const auto before = h.store.recent_messages(k_chat, 50)->size();
+    co_await h.responder->run_turn(k_chat);
+
+    const auto &requests = h.planner->requests;
+    require(requests.size() == 3, "inspect_self, the refused second call, then silence: " + std::to_string(requests.size()));
+    require(contains_any(text_of(requests[1].back()), {"simulated", "模拟", "outbox"}), "the first call returned a snapshot");
+    const auto refused = text_of(requests[2].back());
+    require(refused.contains("这次已经用过 1 次 inspect_self 了"), "the second call is refused: " + refused);
+    require(!contains_any(refused, {"simulated", "模拟", "outbox"}), "the refused call did not run: " + refused);
+    require(h.sent.empty() && h.outgoing.empty(), "inspect_self sends nothing");
+    require(h.store.pending_reminders(k_chat)->empty(), "inspect_self creates no reminder");
+    require(h.store.recent_messages(k_chat, 50)->size() == before, "inspect_self stores no message");
+    co_return;
+}
+
 } // namespace
 
 int main() {
@@ -1107,6 +1460,7 @@ int main() {
                            &test_search_falls_back,
                            &test_pokes_and_repeats,
                            &test_stickers,
+                           &test_text_repeat,
                            &test_several_calls_a_round,
                            &test_planner_mistakes,
                            &test_tool_limits,
@@ -1118,7 +1472,12 @@ int main() {
                            &test_reply_style_long_and_jargon,
                            &test_cross_group_frequent_terms,
                            &test_the_planner_writes,
-                           &test_reminders}) {
+                           &test_reminders,
+                           &test_self_state_snapshot,
+                           &test_self_state_unknowns_and_limits,
+                           &test_self_state_is_per_chat,
+                           &test_inspect_self_reaches_the_writer,
+                           &test_inspect_self_limit}) {
             lighter::EventLoop loop;
             auto task = test();
             loop.schedule(task);

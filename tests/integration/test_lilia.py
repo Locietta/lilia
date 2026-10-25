@@ -776,6 +776,7 @@ def test_reply_and_reconnect(tmp_path):
         "wait",
         "poke",
         "search_web",
+        "inspect_self",
         "set_reminder",
         "cancel_reminder",
         "stay_silent",

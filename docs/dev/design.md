@@ -1,5 +1,8 @@
 # lilia design
 
+Conversation-quality requirements, evaluation boundaries, and the next learning
+experiments are in [conversation-quality.md](conversation-quality.md).
+
 ## Shape (milestone 1)
 
 ```text
@@ -65,7 +68,7 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       `send_sticker(sticker)`, `repeat` (text or a sticker),
       `wait(seconds)`, `poke(target)`, `search_history(query)`,
       `look_up_person(target)` (the facts she noted about whoever wrote it),
-      `search_web(query)`, `set_reminder(minutes, note)` and
+      `search_web(query)`, `inspect_self()`, `set_reminder(minutes, note)` and
       `cancel_reminder(reminder)`, or `stay_silent(reason)`; no call means
       silence.
     - Reminders (2026-10-24) are her own timer, for what she said she would
@@ -94,6 +97,13 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       recall, the time. Whom a line @s or quotes is on the line itself and is
       not repeated. What she knows about people comes on request, through
       `look_up_person`.
+    - `inspect_self` reads a timestamped snapshot of this chat's recent
+      message records, retained action receipts, pending queue and reminders,
+      plus the current OneBot connection. It runs at most once per turn and
+      passes the requested snapshot to the writer too. Missing records stay
+      unknown; it neither wakes her nor creates a background monitor. See
+      [conversation-quality.md](conversation-quality.md) for the identity,
+      state and evaluation boundaries.
     - `to_her` is the planner's reading of the reply's target (called,
       likely, group, unsure, no); for `no` the writer is told it is
       chipping in, for `group` (said to everyone, 2026-10-13) that it

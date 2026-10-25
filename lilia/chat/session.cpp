@@ -303,6 +303,12 @@ std::vector<provider::ToolDefinition> planner_tools(const PlannerToolSet &set) {
                              .required = {"query"}},
         });
     }
+    tools.push_back({
+        .name = "inspect_self",
+        .description =
+            "查看自己当前的运行状态（最近消息收发时间与编号、上一轮行为及回执、等待与待办提醒等），需要了解近期状态时使用，平时不用",
+        .input_schema = {.properties = {}},
+    });
     // Her own timer: what she means to come back to ("十分钟后叫大家") is
     // stored and brings her back then, as a line of the chat.
     tools.push_back({

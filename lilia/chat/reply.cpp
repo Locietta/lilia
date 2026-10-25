@@ -344,6 +344,7 @@ Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vecto
             .known = people,
             .self_notes = std::move(found.self_notes),
             .presence = std::move(found.presence),
+            .self_state = std::move(found.self_state),
             .previous_reply = previous == state.replied.end() ? std::string() : previous->second,
             .pictures = std::move(pictures),
         });

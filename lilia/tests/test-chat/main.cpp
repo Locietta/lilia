@@ -93,6 +93,15 @@ std::string text_of(const provider::Item &item) {
     return out;
 }
 
+std::string cached_text(const provider::History &history) {
+    for (const auto &item : history) {
+        for (const auto &part : item.parts) {
+            if (const auto *text = std::get_if<provider::TextPart>(&part); text && text->cache) return text->text;
+        }
+    }
+    return {};
+}
+
 chat::ChatInfo group_info() {
     return {.chat = {.type = "group", .id = k_group}, .chat_name = "测试群", .name = "莉莉娅", .self_name = "闭锁"};
 }
@@ -305,18 +314,32 @@ void test_planner() {
     require(!sticker.reply && sticker.sticker == "s12", "a sticker by its number");
 
     // The tools never change between rounds; what is offered follows the chat.
+    // inspect_self is a zero-argument tool offered before set_reminder.
     const auto names = [](const std::vector<provider::ToolDefinition> &tools) {
         std::vector<std::string> out;
         for (const auto &tool : tools) out.push_back(tool.name);
         return out;
     };
-    require(names(chat::planner_tools({})) ==
+    const auto expect_self_before_reminder = [](std::vector<std::string> offered) {
+        const auto self = std::ranges::find(offered, std::string("inspect_self"));
+        const auto reminder = std::ranges::find(offered, std::string("set_reminder"));
+        require(self != offered.end() && reminder != offered.end() && self < reminder, "inspect_self comes before set_reminder");
+        std::erase(offered, std::string("inspect_self"));
+        return offered;
+    };
+    require(expect_self_before_reminder(names(chat::planner_tools({}))) ==
                 std::vector<std::string>{"reply", "repeat", "wait", "set_reminder", "cancel_reminder", "stay_silent"},
-            "reply, repeat, wait, reminders, stay_silent");
-    require(names(chat::planner_tools({.memory = true, .people = true, .web = true, .stickers = true, .poke = true})) ==
+            "reply, repeat, wait, reminders, stay_silent, plus inspect_self");
+    require(expect_self_before_reminder(
+                names(chat::planner_tools({.memory = true, .people = true, .web = true, .stickers = true, .poke = true}))) ==
                 std::vector<std::string>{"reply", "find_sticker", "send_sticker", "repeat", "wait", "poke", "search_history",
                                          "look_up_person", "search_web", "set_reminder", "cancel_reminder", "stay_silent"},
-            "with stickers, pokes, memory, people and the web");
+            "with stickers, pokes, memory, people and the web, plus inspect_self");
+    const auto zero_tools = chat::planner_tools({});
+    const auto self_it = std::ranges::find(zero_tools, std::string("inspect_self"), &provider::ToolDefinition::name);
+    require(self_it != zero_tools.end() && self_it->input_schema.required.empty() && self_it->input_schema.properties.empty() &&
+                !self_it->description.empty(),
+            "inspect_self takes no arguments");
     const auto reply_schema = [](const chat::PlannerToolSet &set) { return chat::planner_tools(set).front().input_schema.required; };
     require(std::ranges::contains(reply_schema({.writes = true}), std::string("text")) &&
                 !std::ranges::contains(reply_schema({.writes = true}), std::string("intent")) &&
@@ -490,6 +513,116 @@ void test_writer() {
     const auto short_note = text_of(short_writer.back());
     require(short_note.contains("不报数字、日期和来源") && short_note.contains("2026年10月新番共有50部"),
             "short reply reference discourages numbers and dates");
+}
+
+/// A snapshot only reaches the writer when the planner asked for one, and it
+/// goes in the per-call note, never in the cached log prefix.
+void test_self_state_writer_note() {
+    const i64 t = 1'791'032'700;
+    const std::string marker = "SELF_STATE_SNAPSHOT_MARKER";
+    const auto input = [&] {
+        return chat::WriterInput{
+            .persona = "PERSONA",
+            .rules = "RULES",
+            .info = group_info(),
+            .recent = {stored(205, t - 60, "b", "莉莉娅你追吗")},
+            .target = stored(205, t - 60, "b", "莉莉娅你追吗"),
+            .plan = {.reply = true, .target = 205, .style = chat::ReplyStyle::SHORT, .intent = "说在追"},
+            .now = t,
+        };
+    };
+    const auto without = chat::build_writer_history(input());
+    require(!text_of(without.back()).contains(marker) && !cached_text(without).contains(marker), "no query, no snapshot note");
+
+    auto asked = input();
+    asked.self_state = marker;
+    const auto with = chat::build_writer_history(asked);
+    const auto note = text_of(with.back());
+    require(note.contains(marker), "the writer gets the queried snapshot: " + note);
+    require(!cached_text(with).contains(marker), "the snapshot is per reply, not in the cached prefix");
+}
+
+/// The shared place tells both the planner and the writer who runs the
+/// persona: this account's group card/nickname. It must stay derived from
+/// ChatInfo, not from the persona text. Generic "bot" talk is not a summon.
+void test_bot_reference() {
+    using chat::TriggerReason;
+    using onebot::at_segment;
+    using onebot::text_segment;
+
+    const auto info = group_info();
+    const auto place = chat::chat_place(info);
+    require(place.contains("测试群") && place.contains("莉莉娅") && place.contains("闭锁"),
+            "the place has the group, the persona and the account name: " + place);
+    const bool names_bot = place.contains("bot") || place.contains("机器人") || place.contains("群AI");
+    const bool names_account = place.contains("QQ") || place.contains("账号") || place.contains("扮演") || place.contains("运行");
+    require(names_bot && names_account, "the place says the chat bot is this account: " + place);
+
+    auto other_info = info;
+    other_info.chat_name = "隔壁群";
+    other_info.name = "小蓝";
+    other_info.self_name = "小蓝bot";
+    const auto other_place = chat::chat_place(other_info);
+    require(other_place.contains("隔壁群") && other_place.contains("小蓝") && other_place.contains("小蓝bot") &&
+                !other_place.contains("莉莉娅") && !other_place.contains("闭锁"),
+            "the place is dynamic, not a fixed persona: " + other_place);
+
+    // The planner's cached log opens with the same place.
+    const i64 t = 1'791'032'700;
+    const auto planner = chat::render_session("PLANNER", info, {row(1, t - 60, "阿明", "莉莉娅在吗")}, {}, {.now = t});
+    require(planner.size() == 2 && text_part(planner[1].parts[0]).text.starts_with(place),
+            "the planner history opens with the shared place: " + text_part(planner[1].parts[0]).text);
+
+    // A custom persona does not replace the running identity: the writer still
+    // gets the place from ChatInfo, with the dynamic names.
+    const auto target = row(2, t - 30, "阿明", "小蓝在吗");
+    const auto writer = chat::build_writer_history({
+        .persona = "CUSTOM_PERSONA",
+        .rules = "RULES",
+        .info = other_info,
+        .recent = {target},
+        .target = target,
+        .plan = {.reply = true, .target = target.message_id, .style = chat::ReplyStyle::SHORT, .intent = "在的"},
+        .now = t,
+    });
+    const auto *writer_note = std::get_if<provider::TextPart>(&writer.back().parts.back());
+    require(text_of(writer[0]) == "CUSTOM_PERSONA" && writer_note != nullptr && writer_note->text.starts_with(other_place) &&
+                writer_note->text.contains("小蓝bot"),
+            "the writer note keeps the running identity under a custom persona: " +
+                (writer_note == nullptr ? std::string("no note") : writer_note->text));
+
+    // A generic bot/robot/AI word is not a quick summon; her actual alias still is.
+    ChatConfig config{.groups = {k_group}};
+    const auto silent = [&](std::string text) {
+        return chat::classify(group_message({text_segment(std::move(text))}), k_self, false, config) == TriggerReason::NONE;
+    };
+    require(silent("这个 bot 怎么不理人") && silent("机器人又在装死") && silent("群AI 出来说话") && silent("AI 技术讨论"),
+            "generic bot/robot/AI words are not aliases");
+    require(chat::classify(group_message({text_segment("莉莉娅在吗")}), k_self, false, config) == TriggerReason::ALIAS,
+            "her configured name still triggers");
+    require(chat::classify(group_message({at_segment(20005), text_segment(" 这个机器人怎么不回")}), k_self, false, config) ==
+                TriggerReason::NONE,
+            "an @ of someone else with bot words is not a summon");
+
+    // Bot words near someone else's @ or quote do not move the addressee to her.
+    std::vector<store::StoredMessage> rows{row(1, t, "小bot", "你猜"), row(2, t + 5, "阿明", "@小bot 这个机器人怎么不回"),
+                                           row(3, t + 10, "阿明", "[回复 小bot: 你猜] 所以你是机器人吗")};
+    const auto lookup = [&](i64 id) -> std::optional<store::StoredMessage> {
+        const auto it = std::ranges::find(rows, id, &store::StoredMessage::message_id);
+        return it == rows.end() ? std::nullopt : std::optional<store::StoredMessage>(*it);
+    };
+    const auto name_of = [](i64) { return std::string("小bot"); };
+    rows[0].sender_id = 20005;
+    rows[1].segments_json = R"([{"type":"at","data":{"qq":"20005","name":"小bot"}},{"type":"text","data":{"text":" 这个机器人怎么不回"}}])";
+    rows[2].segments_json = R"([{"type":"reply","data":{"id":"10"}},{"type":"text","data":{"text":" 所以你是机器人吗"}}])";
+    const auto at_other = chat::line_edges(rows[1], k_self, "闭锁", config.aliases, lookup, name_of);
+    const auto quote_other = chat::line_edges(rows[2], k_self, "闭锁", config.aliases, lookup, name_of);
+    require(at_other.to == std::vector<std::string>{"小bot"} && !at_other.to_her && !at_other.names_her &&
+                chat::edge_label(at_other) == "→小bot",
+            "an @ of someone else stays theirs");
+    require(quote_other.quoted_row == 1 && quote_other.to == std::vector<std::string>{"小bot"} && !quote_other.to_her &&
+                !quote_other.names_her,
+            "a quote of someone else stays theirs");
 }
 
 std::vector<std::string> texts(const std::vector<chat::Segment> &segments) {
@@ -675,6 +808,8 @@ int main() {
         test_planner();
         test_addressee();
         test_writer();
+        test_self_state_writer_note();
+        test_bot_reference();
         test_bubbles();
         test_typos();
         test_clean_reply();

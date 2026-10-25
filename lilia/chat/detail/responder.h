@@ -117,6 +117,7 @@ struct Findings {
     std::string self_notes; ///< what she said about herself before
     std::string presence;   ///< just woke up, was busy, back online
     std::string jargon;     ///< slang meanings for terms in recent lines
+    std::string self_state; ///< dynamic runtime state from inspect_self
     /// Expressions picked for the line that called her while the planner
     /// decided; a reply to that line (`habits_for`) uses them.
     i64 habits_for = 0;
@@ -149,5 +150,8 @@ lighter::Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, s
 /// `prompt` becomes the group or private variant, then `values` are filled.
 std::string situated(std::string_view prompt, const store::ChatKey &chat, std::vector<std::pair<std::string_view, std::string_view>> values,
                      std::string_view group, std::string_view private_chat);
+
+/// Read-only snapshot of this chat's dynamic runtime state (for inspect_self).
+std::string self_state(Responder *r, const store::ChatKey &chat, std::string_view presence);
 
 } // namespace lilia::chat::detail

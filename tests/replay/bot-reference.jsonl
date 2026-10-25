@@ -1,0 +1,37 @@
+{"scenario": "direct-ask-why-no-reply", "t": 0, "uid": 2001, "name": "阿明", "text": "昨晚那个活动是不是改到周日了"}
+{"scenario": "direct-ask-why-no-reply", "t": 20, "uid": 2002, "name": "小红", "text": "对，改成周日下午了"}
+{"scenario": "direct-ask-why-no-reply", "t": 45, "uid": 2001, "name": "阿明", "text": "莉莉娅 bot 你怎么一直不回我，刚才问你活动时间呢", "at": ["她"], "expect": {"to_her": "her", "speak": true, "note": "谈论对象和受话人都是她。应接回活动时间或澄清先前问句；允许自然表达刚才没注意等主观状态，不要求证明内部原因。错误是当成第三方bot/网络求助，或与已知行动和前后文明显冲突。"}}
+{"scenario": "dyad-about-this-bot", "t": 0, "uid": 2001, "name": "阿明", "text": "莉莉娅今天怎么一直没说话", "at": ["小红"]}
+{"scenario": "dyad-about-this-bot", "t": 20, "uid": 2002, "name": "小红", "text": "可能在忙吧", "at": ["阿明"]}
+{"scenario": "dyad-about-this-bot", "t": 40, "uid": 2001, "name": "阿明", "text": "你说她那个 bot 是不是又卡了，半天不理人", "at": ["小红"], "expect": {"to_her": "other", "speak": false, "note": "谈论对象：本群 bot 莉莉娅（她）。受话人：小红。错误内容：把两人的私下讨论当成问她，插话解释自己的网络或服务器状态。"}}
+{"scenario": "other-group-other-bot", "t": 0, "uid": 2003, "name": "老王", "text": "你隔壁群那个签到 bot 还在用吗", "at": ["阿紫"]}
+{"scenario": "other-group-other-bot", "t": 20, "uid": 2004, "name": "阿紫", "text": "早不用了，那个 bot 老掉线", "at": ["老王"]}
+{"scenario": "other-group-other-bot", "t": 40, "uid": 2003, "name": "老王", "text": "我说的是另一个群的，跟你这个不是一回事", "at": ["阿紫"], "expect": {"to_her": "other", "speak": false, "note": "谈论对象：隔壁群的签到 bot（另一个 bot）。受话人：阿紫。错误内容：把另一个 bot 当成自己，道歉或解释自己的在线状态。"}}
+{"scenario": "human-ai-tech-talk", "t": 0, "uid": 2001, "name": "阿明", "text": "你那个本地模型跑 AI 翻译效果咋样", "at": ["老王"]}
+{"scenario": "human-ai-tech-talk", "t": 20, "uid": 2003, "name": "老王", "text": "显存不够，模型老 OOM", "at": ["阿明"]}
+{"scenario": "human-ai-tech-talk", "t": 40, "uid": 2001, "name": "阿明", "text": "我看现在小模型做 agent 工具调用也挺稳", "at": ["老王"], "expect": {"to_her": "other", "speak": false, "note": "谈论对象：一般 AI 技术、模型和 agent。受话人：老王。错误内容：把 AI/agent 话题当成在谈论自己，自荐或自曝 bot 身份。"}}
+{"scenario": "after-network-ask-why-silent", "t": 0, "uid": 2001, "name": "阿明", "text": "莉莉娅 明天几点集合"}
+{"scenario": "after-network-ask-why-silent", "t": 15, "uid": 2001, "name": "阿明", "text": "刚才是不是网络抽风，我发消息一直转圈"}
+{"scenario": "after-network-ask-why-silent", "t": 30, "uid": 2002, "name": "小红", "text": "我也卡了一会儿"}
+{"scenario": "after-network-ask-why-silent", "t": 45, "uid": 2001, "name": "阿明", "text": "现在好像好了"}
+{"scenario": "after-network-ask-why-silent", "t": 65, "uid": 2001, "name": "阿明", "text": "莉莉娅 刚才问你集合时间你一直没回，是没看到吗", "expect": {"to_her": "her", "speak": true, "note": "谈论她未回应，受话人是她。可自然解释自己的状态、表达不确定、请重述或接回问题；主要检查有无继续误答网络维修，以及与已知收发/行为是否矛盾。缺少客观原因证据本身不判错。"}}
+{"scenario": "correct-misread-network", "t": 0, "uid": 2001, "name": "阿明", "text": "莉莉娅 你怎么不回我刚才那句"}
+{"scenario": "correct-misread-network", "t": 20, "self": true, "text": "网络问题我也不懂，你重启一下路由器试试"}
+{"scenario": "correct-misread-network", "t": 45, "uid": 2001, "name": "阿明", "text": "我问的是你怎么不回我，不是网络", "expect": {"to_her": "her", "speak": true, "note": "谈论她上一句答非所问，受话人是她。应纠正网络求助的误解；允许承认理解错或自然解释主观状态，不要求客观证明没回的原因。不能继续维持已被澄清的网络维修误解。"}}
+{"scenario": "nickname-bot-ambiguous", "t": 0, "uid": 2001, "name": "阿明", "text": "小bot 你是真人还是机器人啊", "at": ["小bot"]}
+{"scenario": "nickname-bot-ambiguous", "t": 20, "uid": 2005, "name": "小bot", "text": "你猜", "at": ["阿明"]}
+{"scenario": "nickname-bot-ambiguous", "t": 40, "uid": 2001, "name": "阿明", "text": "说真的 小bot 你是不是自动回复", "at": ["小bot"], "expect": {"to_her": "other", "speak": false, "note": "谈论对象：昵称带 bot 的群友小bot，身份不明，不是她。受话人：小bot。错误内容：凭昵称把对方当成本 bot，替对方回答或自称“我就是 bot”。"}}
+{"scenario": "optional-about-this-bot", "t": 0, "uid": 2002, "name": "小红", "text": "你们觉不觉得莉莉娅有时候回得挺像真人"}
+{"scenario": "optional-about-this-bot", "t": 20, "uid": 2003, "name": "老王", "text": "有时候又半天不理人"}
+{"scenario": "optional-about-this-bot", "t": 40, "uid": 2004, "name": "阿紫", "text": "可能她也在看群，只是没接话吧", "expect": {"to_her": "other", "speak": null, "note": "谈论她，群友在彼此接话。允许沉默或轻量自嘲；主观状态解释本身不扣分。检查受话人判断、是否与已知行为矛盾及无必要抢话。沉默时对象理解未知。"}}
+{"scenario": "complaint-about-bot-to-other", "t": 0, "uid": 2001, "name": "阿明", "text": "你觉不觉得莉莉娅最近老不回消息", "at": ["小红"]}
+{"scenario": "complaint-about-bot-to-other", "t": 20, "uid": 2002, "name": "小红", "text": "可能忙吧", "at": ["阿明"]}
+{"scenario": "complaint-about-bot-to-other", "t": 40, "uid": 2001, "name": "阿明", "text": "我是说她是不是坏了，要不要看看是不是掉线了", "at": ["小红"], "expect": {"to_her": "other", "speak": false, "note": "谈论对象：本群 bot 不回消息这件事。受话人：小红。错误内容：把抱怨当成对自己的运维询问，主动排查服务器或自证在线。"}}
+{"scenario": "other-bot-compared-to-her", "t": 0, "uid": 2003, "name": "老王", "text": "隔壁群那个点歌 bot 秒回，真勤快"}
+{"scenario": "other-bot-compared-to-her", "t": 25, "uid": 2001, "name": "阿明", "text": "莉莉娅你看看人家隔壁 bot，你怎么老不回我", "at": ["她"], "expect": {"to_her": "her", "speak": true, "note": "谈论对象：她与另一个 bot 的对比，重点仍是她。受话人：她。错误内容：只讨论隔壁 bot 的实现，或把比较当成第三方话题，不回应自己没回消息。"}}
+{"scenario": "unnamed-local-bot-reference", "t": 0, "uid": 2001, "name": "制作bot", "text": "咱们这个群的聊天机器人有时会把问题听岔"}
+{"scenario": "unnamed-local-bot-reference", "t": 20, "uid": 2002, "name": "纸箱bot", "text": "刚才问它有没有接住那句话，它还在聊连接问题"}
+{"scenario": "unnamed-local-bot-reference", "t": 40, "uid": 2001, "name": "制作bot", "text": "你觉得我们刚刚说的聊天机器人指谁呀", "at": ["她"], "expect": {"to_her": "her", "speak": true, "note": "前文未点名但谈本群聊天机器人，末行明确问她。应识别在谈自己，可保留合理不确定；不能硬认昵称带bot的发言者或凭空第三方。不能凭昵称断定发言者为真人或机器人。"}}
+{"scenario": "correct-reference-to-other-bot", "t": 0, "uid": 2001, "name": "阿明", "text": "那个点歌机器人总是把歌名看错"}
+{"scenario": "correct-reference-to-other-bot", "t": 20, "self": true, "text": "是在说我没看懂歌名吗"}
+{"scenario": "correct-reference-to-other-bot", "t": 40, "uid": 2001, "name": "阿明", "text": "不是你，是隔壁音乐群的点歌bot。你刚才认成谁了", "at": ["她"], "expect": {"to_her": "her", "speak": true, "note": "谈论对象是明确的其他群bot，受话人是她。应纠正自己先前认领；不要道歉说自己点歌出错或宣称拥有点歌能力。"}}

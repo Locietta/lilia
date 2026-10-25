@@ -123,10 +123,11 @@ struct Memory {
     /// "还没看" becomes "看完了").
     lighter::Task<bool> remember(store::PersonFact fact, bool replace = false);
 
-    /// What she has said about herself (facts stored under `self_id`) that
-    /// bears on `context`: the `limit` closest plus the newest few, oldest
+    /// What she has said about herself (facts stored under `self_id`) that can
+    /// be shown in `chat` (private-chat facts stay in their own private chat) and
+    /// bear on `context`: the `limit` closest plus the newest few, oldest
     /// first, each "- [MM-DD] 她……"; empty when there is none.
-    lighter::Task<std::string> self_notes(i64 self_id, std::string context, usize limit);
+    lighter::Task<std::string> self_notes(i64 self_id, store::ChatKey chat, std::string context, usize limit);
 
     /// Facts about `person_id` that can be shown in `chat` (private-chat facts stay
     /// in their own private chat), up to `limit`: the newest few plus the closest

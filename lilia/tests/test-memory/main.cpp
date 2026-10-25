@@ -191,6 +191,135 @@ retrieval::Retriever::Backend fake_embeddings() {
     };
 }
 
+Task<> test_fact_privacy() {
+    auto db = store::Store::open_memory();
+    require(db.has_value(), "open");
+    const MemoryConfig config{.chunk_messages = 2, .search_results = 2, .min_score = 0.5, .recall_messages = 2, .recall_score = 0.6};
+    retrieval::Retriever retriever(config, *db);
+    retriever.backend = fake_embeddings();
+    memory::Memory memory(config, "莉莉娅", 480, *db, retriever);
+    memory.now = [] { return i64{1'000'000}; };
+    const auto stored_facts = [&](i64 person_id) {
+        auto facts = db->facts(person_id, 0);
+        require(facts.has_value(), "read facts");
+        return std::move(*facts);
+    };
+    const auto fact_in = [](const std::vector<store::PersonFact> &facts, const store::ChatKey &chat) -> const store::PersonFact * {
+        for (const auto &fact : facts) {
+            if (fact.chat == chat) return &fact;
+        }
+        return nullptr;
+    };
+
+    // Writes: exact and near duplicates, and replacements, only compare facts
+    // in the same privacy scope; public group facts stay shared across groups.
+    const i64 scoped_person = 70;
+    const store::ChatKey scoped_group{.type = "group", .id = 9101};
+    const store::ChatKey private_a{.type = "private", .id = 20001};
+    const store::ChatKey private_b{.type = "private", .id = 20002};
+    const auto fact_of = [&](const store::ChatKey &chat, std::string fact, i64 time) {
+        return store::PersonFact{.person_id = scoped_person, .fact = std::move(fact), .quote = "q", .chat = chat, .time = time};
+    };
+
+    require(co_await memory.remember(fact_of(private_a, "TA对芒果过敏", 100)), "private A stores a fact");
+    require(co_await memory.remember(fact_of(private_b, "TA对芒果过敏", 110)), "private B stores the same text");
+    require(co_await memory.remember(fact_of(scoped_group, "TA对芒果过敏", 120)), "a group stores the same text too");
+    require(!(co_await memory.remember(fact_of(private_a, "TA对芒果过敏", 130))), "the same private chat is still an exact duplicate");
+    {
+        const auto known = stored_facts(scoped_person);
+        const auto *a = fact_in(known, private_a);
+        const auto *b = fact_in(known, private_b);
+        const auto *g = fact_in(known, scoped_group);
+        require(known.size() == 3 && a && b && g && a->fact == "TA对芒果过敏" && b->fact == "TA对芒果过敏" && g->fact == "TA对芒果过敏",
+                "private A, private B and the group each keep their own row");
+    }
+
+    require(!(co_await memory.remember(fact_of(private_a, "TA吃芒果会过敏", 140))),
+            "a rephrased fact is a near duplicate in the same private chat");
+    {
+        const auto known = stored_facts(scoped_person);
+        const auto *a = fact_in(known, private_a);
+        require(known.size() == 3 && a && a->fact == "TA对芒果过敏", "the near duplicate adds no row and leaves private A alone");
+    }
+
+    require(co_await memory.remember(fact_of(private_a, "TA吃芒果会过敏", 150), true),
+            "the same private chat replaces its own similar fact");
+    {
+        const auto known = stored_facts(scoped_person);
+        const auto *a = fact_in(known, private_a);
+        const auto *b = fact_in(known, private_b);
+        const auto *g = fact_in(known, scoped_group);
+        require(known.size() == 3 && a && a->fact == "TA吃芒果会过敏" && b && b->fact == "TA对芒果过敏" && g && g->fact == "TA对芒果过敏",
+                "private A changed; the group and private B kept their facts");
+    }
+
+    require(co_await memory.remember(fact_of(scoped_group, "TA芒果过敏", 160), true), "the group replaces its own similar fact");
+    {
+        const auto known = stored_facts(scoped_person);
+        const auto *a = fact_in(known, private_a);
+        const auto *b = fact_in(known, private_b);
+        const auto *g = fact_in(known, scoped_group);
+        require(known.size() == 3 && a && a->fact == "TA吃芒果会过敏" && b && b->fact == "TA对芒果过敏" && g && g->fact == "TA芒果过敏",
+                "the group changed; neither private chat did");
+    }
+
+    const i64 public_person = 71;
+    const store::ChatKey public_group_a{.type = "group", .id = 9201};
+    const store::ChatKey public_group_b{.type = "group", .id = 9202};
+    const auto public_fact = [&](const store::ChatKey &chat, std::string fact, i64 time) {
+        return store::PersonFact{.person_id = public_person, .fact = std::move(fact), .quote = "q", .chat = chat, .time = time};
+    };
+    require(co_await memory.remember(public_fact(public_group_a, "TA周末去成都", 200)), "a public group stores a fact");
+    require(!(co_await memory.remember(public_fact(public_group_b, "TA周末去成都", 210))), "public groups still share exact duplicates");
+    {
+        const auto known = stored_facts(public_person);
+        require(known.size() == 1 && known.front().chat == public_group_a, "the public duplicate adds no row");
+    }
+    require(db->add_fact(public_fact(public_group_b, "TA周末要去成都", 220)).has_value(), "a similar fact in another public group");
+    require(co_await memory.remember(public_fact(public_group_a, "TA周末去成都玩", 230), true),
+            "a public group replaces a similar fact across groups");
+    {
+        const auto known = stored_facts(public_person);
+        require(known.size() == 1 && known.front().chat == public_group_a && known.front().fact == "TA周末去成都玩",
+                "the other public group's similar fact was replaced too");
+    }
+
+    // Reads: self_notes shows a private self fact only in its own private chat.
+    // Private A is among the newest three and private B is older but matches
+    // the query, so the group covers both the newest-facts and retrieval paths.
+    const i64 self_id = 4242;
+    const store::ChatKey self_group{.type = "group", .id = 9301};
+    const store::ChatKey self_private_a{.type = "private", .id = 30001};
+    const store::ChatKey self_private_b{.type = "private", .id = 30002};
+    const std::vector<store::PersonFact> self_facts{
+        {.person_id = self_id, .fact = "TA最近在芒果园散步", .quote = "q", .chat = self_group, .time = 700},
+        {.person_id = self_id, .fact = "TA对芒果过敏", .quote = "q", .chat = self_private_a, .time = 690},
+        {.person_id = self_id, .fact = "TA在学吉他", .quote = "q", .chat = self_group, .time = 685},
+        {.person_id = self_id, .fact = "TA周末去成都", .quote = "q", .chat = self_group, .time = 680},
+        {.person_id = self_id, .fact = "TA吃芒果会过敏", .quote = "q", .chat = self_private_b, .time = 670},
+        {.person_id = self_id, .fact = "TA在芒果摊打过工", .quote = "q", .chat = self_group, .time = 500},
+        {.person_id = self_id, .fact = "TA喜欢打MC", .quote = "q", .chat = self_group, .time = 490},
+        {.person_id = self_id, .fact = "TA养了一只猫", .quote = "q", .chat = self_group, .time = 480},
+    };
+    for (const auto &fact : self_facts) require(db->add_fact(fact).has_value(), "add a self fact");
+
+    const auto notes_group = co_await memory.self_notes(self_id, self_group, "芒果", 4);
+    require(notes_group.contains("在芒果园散步"), "the group sees the newest public self fact: " + notes_group);
+    require(notes_group.contains("在芒果摊打过工"), "the group sees a relevant older public self fact: " + notes_group);
+    require(!notes_group.contains("对芒果过敏") && !notes_group.contains("吃芒果会过敏"),
+            "the group sees neither private chat's self fact: " + notes_group);
+
+    const auto notes_a = co_await memory.self_notes(self_id, self_private_a, "芒果", 4);
+    require(notes_a.contains("对芒果过敏"), "private A sees its own self fact: " + notes_a);
+    require(notes_a.contains("在芒果园散步") && notes_a.contains("在芒果摊打过工"), "private A sees public self facts: " + notes_a);
+    require(!notes_a.contains("吃芒果会过敏"), "private A does not see private B's self fact: " + notes_a);
+
+    const auto notes_b = co_await memory.self_notes(self_id, self_private_b, "芒果", 4);
+    require(notes_b.contains("吃芒果会过敏"), "private B sees its own self fact: " + notes_b);
+    require(notes_b.contains("在芒果园散步"), "private B sees public self facts: " + notes_b);
+    require(!notes_b.contains("对芒果过敏"), "private B does not see private A's self fact: " + notes_b);
+}
+
 Task<> test_memory() {
     auto db = store::Store::open_memory();
     require(db.has_value(), "open");
@@ -329,6 +458,8 @@ Task<> test_memory() {
 
     require((co_await memory.person_notes(8, group_chat, "MC", 0)).empty(), "limit 0 returns empty");
     require((co_await memory.person_notes(999, group_chat, "MC", 5)).empty(), "unknown person returns empty");
+
+    co_await test_fact_privacy();
 }
 
 } // namespace

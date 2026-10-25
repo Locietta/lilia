@@ -114,6 +114,8 @@ struct WriterInput {
     std::string self_notes;
     /// Why she is only now answering (just woke up, was busy); empty usually.
     std::string presence;
+    /// Dynamic runtime state snapshot from inspect_self, empty when not queried.
+    std::string self_state;
     /// What she already said to this same target, when she answers it again.
     std::string previous_reply;
     /// The target's pictures, for a writer that can see (model.writer_vision).

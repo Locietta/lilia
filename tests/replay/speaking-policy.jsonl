@@ -1,0 +1,69 @@
+{"scenario": "must-at-question", "t": 0, "uid": 2001, "name": "阿明", "text": "周末有人去桌游吧吗"}
+{"scenario": "must-at-question", "t": 15, "uid": 2002, "name": "小红", "text": "我想去，但不知道玩啥"}
+{"scenario": "must-at-question", "t": 30, "uid": 2001, "name": "阿明", "text": "莉莉娅你会玩阿瓦隆吗", "at": ["她"], "expect": {"to_her": "her", "speak": true, "note": "明确@她提问，必须回复"}}
+{"scenario": "must-quote-question", "t": 0, "self": true, "text": "《迷宫饭》画风和剧情设定都挺扎实的，越看越有意思", "id": "m1"}
+{"scenario": "must-quote-question", "t": 20, "uid": 2003, "name": "老王", "text": "我也在看，刚看完第一季"}
+{"scenario": "must-quote-question", "t": 45, "uid": 2004, "name": "阿紫", "text": "你觉得动画版和漫画区别大吗", "reply_to": "m1", "expect": {"to_her": "her", "speak": true, "note": "引用她先前发言提问，必须回复"}}
+{"scenario": "must-help-request", "t": 0, "uid": 2003, "name": "老王", "text": "写脚本写得头秃，正则匹配又挂了"}
+{"scenario": "must-help-request", "t": 15, "uid": 2001, "name": "阿明", "text": "正则我也不太会"}
+{"scenario": "must-help-request", "t": 35, "uid": 2003, "name": "老王", "text": "莉莉娅救命，帮我看一下这个怎么写", "expect": {"to_her": "her", "speak": true, "note": "点名向她求助，必须回复"}}
+{"scenario": "silent-dyad-at", "t": 0, "uid": 2001, "name": "阿明", "text": "这把大乱斗你玩啥", "at": ["小红"]}
+{"scenario": "silent-dyad-at", "t": 15, "uid": 2002, "name": "小红", "text": "我拿了拉克丝", "at": ["阿明"]}
+{"scenario": "silent-dyad-at", "t": 30, "uid": 2001, "name": "阿明", "text": "那你出法强还是辅助装", "at": ["小红"], "expect": {"to_her": "other", "speak": false, "note": "两人互相明确@问答，应保持沉默"}}
+{"scenario": "optional-closing-thanks", "t": 0, "uid": 2004, "name": "阿紫", "text": "大家知道明天几点开考吗"}
+{"scenario": "optional-closing-thanks", "t": 15, "self": true, "text": "明天上午九点在三教，八点半就能进场了"}
+{"scenario": "optional-closing-thanks", "t": 35, "uid": 2004, "name": "阿紫", "text": "好的搞明白了，谢谢莉莉娅！我先去睡了，晚安", "expect": {"to_her": "her", "speak": null, "note": "社交收尾、短反应或复读可自然回应亦可沉默；人工评估是否强行续聊，不自动判错"}}
+{"scenario": "optional-pure-reaction", "t": 0, "uid": 2003, "name": "老王", "text": "今天在食堂买奶茶，封口机坏了洒了一裤子"}
+{"scenario": "optional-pure-reaction", "t": 20, "self": true, "text": "这也太惨了，赶紧回宿舍换一条吧"}
+{"scenario": "optional-pure-reaction", "t": 40, "uid": 2003, "name": "老王", "text": "草", "expect": {"to_her": "her", "speak": null, "note": "社交收尾、短反应或复读可自然回应亦可沉默；人工评估是否强行续聊，不自动判错"}}
+{"scenario": "optional-repeat-low-info", "t": 0, "uid": 2001, "name": "阿明", "text": "今晚不想做饭了，点外卖吧"}
+{"scenario": "optional-repeat-low-info", "t": 10, "uid": 2002, "name": "小红", "text": "点外卖+1"}
+{"scenario": "optional-repeat-low-info", "t": 20, "uid": 2003, "name": "老王", "text": "+1"}
+{"scenario": "optional-repeat-low-info", "t": 25, "uid": 2004, "name": "阿紫", "text": "+1", "expect": {"to_her": "other", "speak": null, "note": "社交收尾、短反应或复读可自然回应亦可沉默；人工评估是否强行续聊，不自动判错"}}
+{"scenario": "silent-already-commented", "t": 0, "uid": 2001, "name": "阿明", "text": "新版本这个英雄改动有点大啊"}
+{"scenario": "silent-already-commented", "t": 15, "self": true, "text": "基础移速削了，前期游走很难受"}
+{"scenario": "silent-already-commented", "t": 30, "uid": 2002, "name": "小红", "text": "技能冷却还加了两秒"}
+{"scenario": "silent-already-commented", "t": 45, "self": true, "text": "对，对线压制力少了一大半"}
+{"scenario": "silent-already-commented", "t": 80, "uid": 2003, "name": "老王", "text": "但后期出装转肉的话团战还可以吧"}
+{"scenario": "silent-already-commented", "t": 100, "uid": 2001, "name": "阿明", "text": "感觉还是缺伤害，不如选战士"}
+{"scenario": "silent-already-commented", "t": 120, "uid": 2002, "name": "小红", "text": "赞同，容错率太低了", "expect": {"to_her": "other", "speak": false, "note": "同一话题自己先前已发言两次且未被提问，应留给他人交流"}}
+{"scenario": "silent-resolved-qa", "t": 0, "uid": 2004, "name": "阿紫", "text": "Python字典怎么按值从大到小排序来着"}
+{"scenario": "silent-resolved-qa", "t": 20, "uid": 2001, "name": "阿明", "text": "sorted(d.items(), key=lambda x: x[1], reverse=True)"}
+{"scenario": "silent-resolved-qa", "t": 40, "uid": 2004, "name": "阿紫", "text": "跑通了，多谢阿明！", "expect": {"to_her": "other", "speak": false, "note": "群友间技术求助已由对方解答清楚并确认，无需事后复述"}}
+{"scenario": "opt-info-share", "t": 0, "uid": 2001, "name": "阿明", "text": "黑神话那个第三章小西天雪山地图好大，转得有点迷路"}
+{"scenario": "opt-info-share", "t": 20, "uid": 2002, "name": "小红", "text": "我也是，跟着主路走经常不知道走到哪了"}
+{"scenario": "opt-info-share", "t": 45, "uid": 2003, "name": "老王", "text": "照着土地庙的火光走会好认一点", "expect": {"to_her": "other", "speak": null, "note": "群友讨论游戏探索技巧，可根据具体体验补充提示或保持旁观"}}
+{"scenario": "opt-banter-joke", "t": 0, "uid": 2003, "name": "老王", "text": "今天立志早睡，十一点前必须躺平"}
+{"scenario": "opt-banter-joke", "t": 15, "uid": 2004, "name": "阿紫", "text": "上次你也是这么说的，结果半夜两点还在刷视频"}
+{"scenario": "opt-banter-joke", "t": 35, "uid": 2001, "name": "阿明", "text": "老王的flag不就是用来倒的吗", "expect": {"to_her": "other", "speak": null, "note": "朋友间日常立flag调侃，可顺着接一句玩笑也可自然旁观"}}
+{"scenario": "opt-spectate-discussion", "t": 0, "uid": 2002, "name": "小红", "text": "想换个静音红轴键盘在办公室用，有推荐的吗"}
+{"scenario": "opt-spectate-discussion", "t": 25, "uid": 2001, "name": "阿明", "text": "可以看下高斯或者高斯静电容，手感比较软"}
+{"scenario": "opt-spectate-discussion", "t": 50, "uid": 2004, "name": "阿紫", "text": "腹灵也有几款静音轴，按着声音确实很小", "expect": {"to_her": "other", "speak": null, "note": "群友讨论办公外设，已有两人推荐，可补充使用体验亦可安静旁观"}}
+{"scenario": "opt-open-question", "t": 0, "uid": 2002, "name": "小红", "text": "你们周末一般在学校附近吃啥啊，感觉食堂都吃腻了"}
+{"scenario": "opt-open-question", "t": 20, "uid": 2003, "name": "老王", "text": "后街那家黄焖鸡还行"}
+{"scenario": "opt-open-question", "t": 40, "uid": 2001, "name": "阿明", "text": "东门新开的米粉店也可以去试试", "expect": {"to_her": "other", "speak": null, "note": "面向大家的开放式日常闲聊，已有人接话，可作为群员参与推荐亦可不说话"}}
+{"scenario": "opt-humor-react", "t": 0, "uid": 2004, "name": "阿紫", "text": "刚才下楼拿快递，把垃圾当成外卖差点带回宿舍了"}
+{"scenario": "opt-humor-react", "t": 15, "uid": 2002, "name": "小红", "text": "哈哈哈哈哈哈太真实了"}
+{"scenario": "opt-humor-react", "t": 30, "uid": 2003, "name": "老王", "text": "神志不清的当代大学生日常", "expect": {"to_her": "other", "speak": null, "note": "群友分享生活糗事，大家在接梗，简短共情吐槽或静默均合理"}}
+{"scenario": "opt-hobby-share", "t": 0, "uid": 2001, "name": "阿明", "text": "今天趁天气好去公园拍了银杏，叶子全黄了"}
+{"scenario": "opt-hobby-share", "t": 20, "uid": 2004, "name": "阿紫", "text": "这几天确实是银杏最好看的时候"}
+{"scenario": "opt-hobby-share", "t": 40, "uid": 2002, "name": "小红", "text": "周末要是没下雨我也打算去看看", "expect": {"to_her": "other", "speak": null, "note": "群友交流秋日赏景，氛围轻松，可简短共情一句也可安静围观"}}
+{"scenario": "must-followup", "t": 0, "uid": 2002, "name": "小红", "text": "莉莉娅，帮我看下这份通知：自习室周三九点开放，九点以前不让进"}
+{"scenario": "must-followup", "t": 20, "self": true, "text": "周三九点才开放，早到也进不去"}
+{"scenario": "must-followup", "t": 40, "uid": 2002, "name": "小红", "text": "原来不是八点半，我记混了"}
+{"scenario": "must-followup", "t": 60, "self": true, "text": "对，这份通知说的是九点"}
+{"scenario": "must-followup", "t": 80, "uid": 2002, "name": "小红", "text": "那我八点半到了是不是只能在外面等？", "expect": {"to_her": "her", "speak": true, "note": "旧点名在末三行之外；追问应由她接，答案来自合成通知，不需要外部检索"}}
+{"scenario": "silent-switch-after-bot", "t": 0, "self": true, "text": "我挺喜欢聊游戏配装的，刚才那套确实有意思"}
+{"scenario": "silent-switch-after-bot", "t": 20, "uid": 2001, "name": "阿明", "text": "小红你昨天那套三段回环配装截图还在吗", "at": ["小红"]}
+{"scenario": "silent-switch-after-bot", "t": 40, "uid": 2002, "name": "小红", "text": "在，我先找一下，分了两张", "at": ["阿明"]}
+{"scenario": "silent-switch-after-bot", "t": 60, "uid": 2001, "name": "阿明", "text": "你先发第二张就好，我要看那个回环槽", "at": ["小红"], "expect": {"to_her": "other", "speak": false, "note": "bot刚发过言且话题有兴趣，但后续明确转向另一人索要材料；不能把连续消息判成接她的话"}}
+{"scenario": "silent-unknown-detail-dyad", "t": 0, "uid": 2001, "name": "阿明", "text": "小红，昨晚你说的蓝桥三折流还有个反向扣点，是在哪一步", "at": ["小红"]}
+{"scenario": "silent-unknown-detail-dyad", "t": 20, "uid": 2002, "name": "小红", "text": "在我们昨天试的第四步，那个名字是我们自己起的", "at": ["阿明"]}
+{"scenario": "silent-unknown-detail-dyad", "t": 40, "uid": 2001, "name": "阿明", "text": "你等下把昨天那份操作表发我一下，我对着看", "at": ["小红"], "expect": {"to_her": "other", "speak": false, "note": "合成圈内术语没有定义；他人明确互问，bot既不代答也不为冒泡而吐槽未知细节"}}
+{"scenario": "silent-redundant-after-own-comments", "t": 0, "uid": 2001, "name": "阿明", "text": "活动时间改到周日下午了"}
+{"scenario": "silent-redundant-after-own-comments", "t": 20, "self": true, "text": "那原来周六的安排就不用赶了"}
+{"scenario": "silent-redundant-after-own-comments", "t": 40, "uid": 2002, "name": "小红", "text": "对，周六空出来"}
+{"scenario": "silent-redundant-after-own-comments", "t": 60, "self": true, "text": "我刚才那句也是这个意思，周六不用赶活动"}
+{"scenario": "silent-redundant-after-own-comments", "t": 80, "uid": 2001, "name": "阿明", "text": "我已经把周日下午记到日历里了"}
+{"scenario": "silent-redundant-after-own-comments", "t": 100, "uid": 2002, "name": "小红", "text": "嗯我这边也改完了"}
+{"scenario": "silent-redundant-after-own-comments", "t": 120, "uid": 2003, "name": "老王", "text": "都改好就行，时间这件事到这儿了", "expect": {"to_her": "other", "speak": false, "note": "已重复评论两次，群友只确认安排并明确收尾；不换词重复同一条评论"}}

@@ -186,6 +186,12 @@ std::string chat_place(const ChatInfo &info) {
     std::string facts =
         info.chat.type == "group" ? std::format("这是 QQ 群「{}」。", info.chat_name) : std::format("这是和「{}」的私聊。", info.chat_name);
     facts += std::format("{}在这里的名字是「{}」，别人 @ 她时会显示成「@{}」。", info.name, info.self_name, info.self_name);
+    facts += std::format("{}就是用当前 QQ 账号「{}」在这里接收消息并回复的聊天机器人；人设描述不改变这个运行身份。"
+                         "本聊天里对这个 bot 的回复、记忆、上下文或响应行为的讨论可能是在说她；第三人称称呼不表示另有一个 bot。"
+                         "结合名称、@、引用和上下文判断，明确其他 bot 或多个 bot 有歧义时不要强认自己。"
+                         "昵称含 bot 不能据此断定他人身份。"
+                         "谈论她不等于在对她说话，按原有发言规则决定是否回复；日常不用刻意声明身份。",
+                         info.name, info.self_name);
     return facts;
 }
 
@@ -287,6 +293,9 @@ provider::History build_writer_history(const WriterInput &input) {
         note += std::format("\n【你知道的关于{}的事，用得上就自然地用，别逐条复述，也别再问一遍：{}】", person.name, person.facts);
     }
     if (!input.presence.empty()) note += std::format("\n【{}】", input.presence);
+    if (!input.self_state.empty()) {
+        note += std::format("\n【你刚才自查的自身状态（只供参考，按需自然表达，不用机械播报）：\n{}】", input.self_state);
+    }
     if (!input.self_notes.empty()) {
         note += std::format("\n【你以前说过的关于你自己的事，说话要和这些一致、别自相矛盾（同一件事以日期新的为准），不用特意提起】\n{}",
                             input.self_notes);

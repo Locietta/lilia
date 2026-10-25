@@ -61,6 +61,13 @@ std::string speaker(const store::StoredMessage &message, std::string_view self_n
     return message.sender_name.empty() ? std::to_string(message.sender_id) : message.sender_name;
 }
 
+/// Two facts share deduplication and replacement scope: public facts are shared
+/// across groups; a private fact only compares within the exact same private chat.
+bool shares_scope(const store::ChatKey &a, const store::ChatKey &b) {
+    if (a.type != "private" && b.type != "private") return true;
+    return a == b;
+}
+
 } // namespace
 
 FactRequest build_fact_request(std::string_view prompt, std::string_view person, const std::vector<store::StoredMessage> &own,
@@ -122,6 +129,7 @@ Task<bool> Memory::remember(store::PersonFact fact, bool replace) {
         log::error("memory: {}", existing.error().message());
         co_return false;
     }
+    std::erase_if(*existing, [&](const store::PersonFact &known) { return !shares_scope(fact.chat, known.chat); });
     if (std::ranges::any_of(*existing, [&](const store::PersonFact &known) { return known.fact == fact.fact; })) co_return false;
     std::vector<std::string> known_texts;
     for (const auto &known : *existing) known_texts.push_back(known.fact);
@@ -142,9 +150,13 @@ Task<bool> Memory::remember(store::PersonFact fact, bool replace) {
     co_return true;
 }
 
-Task<std::string> Memory::self_notes(i64 self_id, std::string context, usize limit) {
+Task<std::string> Memory::self_notes(i64 self_id, store::ChatKey chat, std::string context, usize limit) {
     auto facts = store.facts(self_id, 0); // newest first
     if (facts.has_error() || facts->empty()) co_return std::string();
+
+    std::erase_if(*facts, [&](const store::PersonFact &fact) { return fact.chat.type == "private" && fact.chat != chat; });
+    if (facts->empty()) co_return std::string();
+
     std::vector<usize> picked;
     for (usize i = 0; i < facts->size() && i < k_newest_self_facts; ++i) picked.push_back(i);
     if (facts->size() > picked.size()) {
@@ -159,7 +171,7 @@ Task<std::string> Memory::self_notes(i64 self_id, std::string context, usize lim
     std::string notes;
     for (const auto i : picked) {
         const auto &fact = (*facts)[i];
-        notes += std::format("- [{}] {}\n", chat::format_local_time(fact.time, utc_offset_minutes).substr(5, 5), fact.fact);
+        notes += std::format("- [{}] {}\n", lilia::chat::format_local_time(fact.time, utc_offset_minutes).substr(5, 5), fact.fact);
     }
     co_return notes;
 }
