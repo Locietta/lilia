@@ -49,6 +49,9 @@ constexpr usize k_max_onebot_searches = 3;
 constexpr usize k_max_onebot_queries = 3;
 constexpr usize k_max_reminders_set = 2;
 constexpr usize k_max_pending_reminders = 5;
+constexpr usize k_max_facts_remember = 3;
+constexpr usize k_max_facts_update = 3;
+constexpr usize k_max_facts_forget = 3;
 constexpr usize k_self_context = 4;
 
 /// "#18345", "18345" or "#18345 小明: ..." -> the row shown under that number.
@@ -89,6 +92,50 @@ i64 author_of(const ToolContext &ctx, i64 message_id) {
     const auto target = std::ranges::find(ctx.rows, message_id, &store::StoredMessage::message_id);
     if (target == ctx.rows.end() || target->from_self) return 0;
     return is_notice(*target) ? detail::notice_actor(*target) : target->sender_id;
+}
+
+std::optional<i64> parse_fact_id(const glz::generic &input, std::string_view key = "fact_id") {
+    const auto *value = field(input, key);
+    if (!value && key == "fact_id") value = field(input, "id");
+    if (!value) return std::nullopt;
+    if (value->is_number()) {
+        const auto parsed = static_cast<i64>(value->get_number());
+        if (parsed > 0) return parsed;
+        return std::nullopt;
+    }
+    if (value->is_string()) {
+        std::string_view text = trim(value->get_string());
+        if (text.starts_with('f') || text.starts_with('F')) text.remove_prefix(1);
+        i64 parsed = 0;
+        const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), parsed);
+        if (ec == std::errc{} && end == text.data() + text.size() && parsed > 0) return parsed;
+    }
+    return std::nullopt;
+}
+
+i64 resolve_remember_target(const ToolContext &ctx, std::string_view target_raw) {
+    target_raw = trim(target_raw);
+    if (target_raw.empty()) return 0;
+    std::string lower_target(target_raw);
+    std::ranges::transform(lower_target, lower_target.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (lower_target == "self" || target_raw == "她自己" || lower_target == "me" || target_raw == ctx.info.name ||
+        target_raw == ctx.info.self_name || target_raw == std::to_string(ctx.responder->self.user_id)) {
+        return ctx.responder->self.user_id;
+    }
+    if (const auto *t = find_target(target_raw, ctx.rows)) {
+        return t->from_self ? ctx.responder->self.user_id : t->sender_id;
+    }
+    i64 parsed_qq = 0;
+    const auto [end, ec] = std::from_chars(target_raw.data(), target_raw.data() + target_raw.size(), parsed_qq);
+    if (ec == std::errc{} && end == target_raw.data() + target_raw.size() && parsed_qq > 0) {
+        return (parsed_qq == ctx.responder->self.user_id) ? ctx.responder->self.user_id : parsed_qq;
+    }
+    for (const auto &row : ctx.rows) {
+        if (row.sender_name == target_raw || display_name(row) == target_raw) {
+            return row.from_self ? ctx.responder->self.user_id : row.sender_id;
+        }
+    }
+    return 0;
 }
 
 Task<std::string> search_web(Responder *r, store::ChatKey chat, ChatInfo info, std::string query) {
@@ -269,6 +316,28 @@ std::vector<provider::ToolDefinition> planner_tools(const PlannerToolSet &set) {
             .description = "想想她对某个群友知道些什么（以前记下的这个人的事：住哪、在忙什么、喜欢什么）。结果会告诉你，然后你再决定下一步",
             .input_schema = {.properties = {{"target", property("string", "那人发的某条消息的编号，例如 \"#18345\"")}},
                              .required = {"target"}},
+        });
+    }
+    if (set.facts) {
+        tools.push_back({
+            .name = "remember",
+            .description = "记录关于自己或某个群友的一条重要事实（偏好、习惯、身份设定等）",
+            .input_schema = {.properties = {{"target",
+                                             property("string", "记录对象：\"self\"（关于她自己）、群友 QQ 号或消息编号（如 \"#18345\"）")},
+                                            {"fact", property("string", "简短的事实描述")}},
+                             .required = {"target", "fact"}},
+        });
+        tools.push_back({
+            .name = "update_fact",
+            .description = "更新一条已知的事实（例如群友指出旧说法错误、过时或有新变动）。fact_id 是参考中 [f12] 的数字编号",
+            .input_schema = {.properties = {{"fact_id", property("integer", "事实编号，如 12")},
+                                            {"fact", property("string", "更新后的新事实描述")}},
+                             .required = {"fact_id", "fact"}},
+        });
+        tools.push_back({
+            .name = "forget_fact",
+            .description = "删除一条已知的事实（例如旧说法不符事实、被要求忘掉或不再成立）。fact_id 是参考中 [f12] 的数字编号",
+            .input_schema = {.properties = {{"fact_id", property("integer", "事实编号，如 12")}}, .required = {"fact_id"}},
         });
     }
     if (set.web) {
@@ -573,6 +642,93 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const PlannerTool
             if (!std::ranges::contains(ctx.found.people, user, &std::pair<i64, KnownPerson>::first))
                 ctx.found.people.push_back({user, {.name = name, .facts = rendered}});
             co_return Step{.receipt = std::format("她记得的关于{}的事：{}", name, rendered)};
+        },
+    });
+
+    handlers.push_back(ToolHandler{
+        .name = "remember",
+        .available = offered.facts || offered.people,
+        .limit = k_max_facts_remember,
+        .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
+            const auto target_raw = text_field(call.input, "target");
+            const auto fact = text_field(call.input, "fact");
+            if (target_raw.empty()) co_return Step{.receipt = "target 不能为空。"};
+            if (fact.empty()) co_return Step{.receipt = "fact 不能为空。"};
+
+            const i64 person_id = resolve_remember_target(ctx, target_raw);
+            if (person_id == 0) co_return Step{.receipt = std::format("找不到目标 \"{}\"，没有记下来。", target_raw)};
+
+            const store::PersonFact record{
+                .person_id = person_id,
+                .fact = fact,
+                .quote = {},
+                .chat = ctx.chat,
+                .message_id = 0,
+                .time = ctx.responder->now(),
+            };
+
+            bool ok = false;
+            if (ctx.responder->memory) {
+                ok = co_await ctx.responder->memory->remember(record, true);
+                if (!ok) {
+                    auto existing = ctx.responder->store.facts(person_id, 0);
+                    if (existing.has_value() && std::ranges::any_of(*existing, [&](const auto &k) { return k.fact == record.fact; })) {
+                        ok = true;
+                    }
+                }
+            } else {
+                auto res = ctx.responder->store.add_fact(record);
+                ok = res.has_value();
+            }
+
+            if (!ok) co_return Step{.receipt = "未能记下该事实。"};
+
+            std::string target_desc =
+                (person_id == ctx.responder->self.user_id) ? "自己" : detail::person(ctx.responder, ctx.chat, person_id);
+            log::info("{} remembered fact about {}: {}", detail::describe(ctx.chat), target_desc, fact);
+            co_return Step{.receipt = std::format("记住了关于 {} 的事实：{}", target_desc, fact)};
+        },
+    });
+
+    handlers.push_back(ToolHandler{
+        .name = "update_fact",
+        .available = offered.facts || offered.people,
+        .limit = k_max_facts_update,
+        .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
+            auto fact_id = parse_fact_id(call.input, "fact_id");
+            if (!fact_id) co_return Step{.receipt = "没有提供有效的事实编号（fact_id 填整数，如 42）。"};
+            auto new_fact = text_field(call.input, "fact");
+            if (new_fact.empty()) co_return Step{.receipt = "fact 不能为空。"};
+
+            auto statement = ctx.responder->store.database.prepare("UPDATE person_facts SET fact = ?1, time = ?2 WHERE id = ?3");
+            if (statement.has_error()) {
+                co_return Step{.receipt = "更新事实数据库失败。"};
+            }
+            statement->bind(1, new_fact);
+            statement->bind(2, ctx.responder->now());
+            statement->bind(3, *fact_id);
+            if (auto ran = statement->run(); ran.has_error() || ctx.responder->store.database.changes() == 0) {
+                co_return Step{.receipt = std::format("没有找到编号为 f{} 的事实（或者更新失败）。", *fact_id)};
+            }
+            log::info("{} updated fact f{}: {}", detail::describe(ctx.chat), *fact_id, new_fact);
+            co_return Step{.receipt = std::format("已更新 f{}：{}", *fact_id, new_fact)};
+        },
+    });
+
+    handlers.push_back(ToolHandler{
+        .name = "forget_fact",
+        .available = offered.facts || offered.people,
+        .limit = k_max_facts_forget,
+        .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
+            auto fact_id = parse_fact_id(call.input, "fact_id");
+            if (!fact_id) co_return Step{.receipt = "没有提供有效的事实编号（fact_id 填整数，如 42）。"};
+
+            auto del = ctx.responder->store.delete_fact(*fact_id);
+            if (del.has_error() || ctx.responder->store.database.changes() == 0) {
+                co_return Step{.receipt = std::format("没有找到编号为 f{} 的事实（或者已经删除了）。", *fact_id)};
+            }
+            log::info("{} forgot fact f{}", detail::describe(ctx.chat), *fact_id);
+            co_return Step{.receipt = std::format("已忘掉 f{}。", *fact_id)};
         },
     });
 

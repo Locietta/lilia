@@ -224,68 +224,16 @@ Task<std::vector<KnownPerson>> known_people(Responder *r, const store::ChatKey &
     co_return known;
 }
 
-/// MaiBot's person-fact writeback: after she answers someone, learn stable
-/// facts from that person's own recent messages (checked against quotes).
+// Background async fact extraction is deprecated and disabled in favor of explicit planner memory tools
+// (remember, update_fact, forget_fact).
+/*
 Task<> learn_facts(Responder *r, store::ChatKey chat, store::StoredMessage target, std::vector<store::StoredMessage> log) {
-    std::vector<store::StoredMessage> own;
-    for (auto it = log.rbegin(); it != log.rend() && own.size() < k_fact_own_messages; ++it) {
-        if (it->from_self || it->sender_id != target.sender_id) continue;
-        // Facts quote the person, never the line they quoted.
-        own.push_back(*it);
-        own.back().text = std::string(without_quote(it->text));
-    }
-    std::ranges::reverse(own);
-    usize evidence = 0;
-    for (const auto &message : own) evidence += count_code_points(message.text);
-    if (evidence < k_min_fact_evidence) co_return;
-    const std::vector<store::StoredMessage> context(log.end() - static_cast<std::ptrdiff_t>(std::min(log.size(), k_fact_context)),
-                                                    log.end());
-    const auto prompt = fill_template(embedded(xmake::facts_md), {{"name", r->config.chat.name}});
-    const auto request = memory::build_fact_request(prompt, speaker(r, target), own, context, r->config.chat.name);
-    const auto items = co_await call_planner(r, "facts", chat, request.history, request.tools);
-    if (!items) co_return;
-    const auto facts = memory::parse_facts(*items, own);
-    for (const auto &fact : facts) {
-        const auto &source = own[fact.source];
-        std::ignore = co_await r->memory->remember(
-            {
-                .person_id = target.sender_id,
-                .fact = fact.fact,
-                .quote = fact.quote,
-                .chat = chat,
-                .message_id = source.message_id,
-                .time = source.time,
-            },
-            true);
-    }
+...
 }
-
-/// The same writeback for herself: what she just said about herself (quoted,
-/// newest wins on the same matter), so she stays consistent later.
 Task<> learn_self_facts(Responder *r, store::ChatKey chat, std::vector<store::StoredMessage> own, std::vector<store::StoredMessage> log) {
-    usize evidence = 0;
-    for (const auto &message : own) evidence += count_code_points(message.text);
-    if (evidence < k_min_fact_evidence) co_return;
-    const std::vector<store::StoredMessage> context(log.end() - static_cast<std::ptrdiff_t>(std::min(log.size(), k_fact_context)),
-                                                    log.end());
-    const auto prompt = fill_template(embedded(xmake::self_facts_md), {{"name", r->config.chat.name}});
-    const auto request = memory::build_fact_request(prompt, r->config.chat.name, own, context, r->config.chat.name);
-    const auto items = co_await call_planner(r, "self facts", chat, request.history, request.tools);
-    if (!items) co_return;
-    for (const auto &fact : memory::parse_facts(*items, own)) {
-        const auto &source = own[fact.source];
-        std::ignore = co_await r->memory->remember(
-            {
-                .person_id = r->self.user_id,
-                .fact = fact.fact,
-                .quote = fact.quote,
-                .chat = chat,
-                .message_id = source.message_id,
-                .time = source.time,
-            },
-            true);
-    }
+...
 }
+*/
 
 } // namespace
 
@@ -442,8 +390,8 @@ Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vecto
         ++sent;
     }
     if (sent == 0) co_return Delivered{};
-    if (r->memory && r->config.memory.facts) r->spawn(learn_self_facts(r, chat, own, log_lines));
-    if (r->memory && r->config.memory.facts && !target.from_self && !is_notice(target)) r->spawn(learn_facts(r, chat, target, log_lines));
+    // Background async fact extraction disabled in favor of explicit planner memory tools
+    // (remember, update_fact, forget_fact).
 
     std::string said;
     for (usize i = 0; i < sent; ++i) said += (said.empty() ? "" : " ") + bubbles[i];

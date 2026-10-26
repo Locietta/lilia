@@ -112,12 +112,15 @@ std::vector<ExtractedFact> parse_facts(const std::vector<provider::OutputItem> &
     return facts;
 }
 
-std::string render_facts(const std::vector<store::PersonFact> &facts) {
+std::string render_facts(const std::vector<store::PersonFact> &facts, bool with_ids) {
     std::string out;
     for (const auto &fact : facts) {
         std::string_view text = fact.fact;
         if (text.starts_with("TA")) text.remove_prefix(2);
         if (!out.empty()) out += "；";
+        if (with_ids && fact.id > 0) {
+            out += std::format("[f{}] ", fact.id);
+        }
         out += text;
     }
     return out;
@@ -171,7 +174,12 @@ Task<std::string> Memory::self_notes(i64 self_id, store::ChatKey chat, std::stri
     std::string notes;
     for (const auto i : picked) {
         const auto &fact = (*facts)[i];
-        notes += std::format("- [{}] {}\n", lilia::chat::format_local_time(fact.time, utc_offset_minutes).substr(5, 5), fact.fact);
+        if (fact.id > 0) {
+            notes += std::format("- [f{}] [{}] {}\n", fact.id, lilia::chat::format_local_time(fact.time, utc_offset_minutes).substr(5, 5),
+                                 fact.fact);
+        } else {
+            notes += std::format("- [{}] {}\n", lilia::chat::format_local_time(fact.time, utc_offset_minutes).substr(5, 5), fact.fact);
+        }
     }
     co_return notes;
 }
@@ -183,9 +191,10 @@ Task<std::string> Memory::person_notes(i64 person_id, store::ChatKey chat, std::
     std::erase_if(*facts, [&](const store::PersonFact &fact) { return fact.chat.type == "private" && fact.chat != chat; });
     if (facts->empty()) co_return std::string();
 
+    const bool with_ids = !context.empty();
     if (facts->size() <= limit || context.empty()) {
         if (facts->size() > limit) facts->resize(limit);
-        co_return render_facts(*facts);
+        co_return render_facts(*facts, with_ids);
     }
 
     const usize newest = std::min<usize>(k_newest_self_facts, limit);
@@ -208,7 +217,7 @@ Task<std::string> Memory::person_notes(i64 person_id, store::ChatKey chat, std::
     std::vector<store::PersonFact> selected;
     selected.reserve(picked.size());
     for (const auto i : picked) selected.push_back((*facts)[i]);
-    co_return render_facts(selected);
+    co_return render_facts(selected, with_ids);
 }
 
 } // namespace lilia::memory

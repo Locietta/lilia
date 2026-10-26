@@ -1,8 +1,13 @@
 #include <cstdio>
 #include <deque>
+#include <format>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <variant>
 #include <vector>
+
+#include <lighter/async/io/loop.h>
 
 #include <lilia/chat/addressee.h>
 #include <lilia/chat/context.h>
@@ -12,7 +17,9 @@
 #include <lilia/chat/trigger.h>
 #include <lilia/chat/typos.h>
 #include <lilia/learn/segment.h>
+#include <lilia/memory/memory.h>
 #include <lilia/onebot/message.h>
+#include <lilia/retrieval/retriever.h>
 #include <lilia/tests/support/fake_ws_peer.h>
 
 namespace {
@@ -810,6 +817,46 @@ void test_clean_reply() {
     require(echoed.text.empty() && echoed.repairs == Kinds{"transcript"}, "an echo leaves nothing to send");
 }
 
+/// Facts shown to the planner carry their store id, so the planner can name
+/// one when an update or a forget is needed.
+lighter::Task<> test_memory_id_labels() {
+    auto db = store::Store::open_memory();
+    require(db.has_value(), "open");
+    const MemoryConfig config{};
+    retrieval::Retriever retriever(config, *db);
+    retriever.backend = [](std::vector<std::string> texts, std::string) -> lighter::Task<Result<std::vector<retrieval::Vector>>> {
+        std::vector<retrieval::Vector> out;
+        out.reserve(texts.size());
+        for (usize i = 0; i < texts.size(); ++i) out.push_back(retrieval::Vector{1, 0, 0, 0});
+        co_return out;
+    };
+    memory::Memory memory(config, "莉莉娅", 480, *db, retriever);
+    const store::ChatKey group = group_info().chat;
+    const i64 t = 1'791'032'700;
+    require(db->add_fact({.person_id = k_self, .fact = "她喜欢写代码", .quote = "q", .chat = group, .time = t}).has_value(),
+            "her own fact");
+    require(db->add_fact({.person_id = 20001, .fact = "对芒果过敏", .quote = "q", .chat = group, .time = t}).has_value(),
+            "a person's fact");
+    const auto own = db->facts(k_self, 0);
+    const auto people = db->facts(20001, 0);
+    require(own.has_value() && own->size() == 1 && people.has_value() && people->size() == 1, "read facts back");
+    const auto self_fact = own->front().id;
+    const auto person_fact = people->front().id;
+
+    const auto notes = co_await memory.self_notes(k_self, group, "写代码", 6);
+    const auto known = co_await memory.person_notes(20001, group, "芒果", 6);
+    require(notes.contains(std::format("[f{}]", self_fact)), "self notes carry the fact id: " + notes);
+    require(known.contains(std::format("[f{}]", person_fact)), "known facts carry the fact id: " + known);
+
+    const chat::PlannerTail tail{.self_notes = notes, .known = "她记得的关于小明的事：" + known, .now = t};
+    const auto history = chat::render_session("PLANNER", group_info(), {}, {}, tail);
+    const auto rendered = text_of(history.back());
+    require(rendered.contains(std::format("[f{}]", self_fact)) && rendered.contains(std::format("[f{}]", person_fact)),
+            "the planner sees the ids it can update or forget: " + rendered);
+    require(rendered.contains("update_fact") && rendered.contains("forget_fact"),
+            "the tail says an outdated self fact can be corrected: " + rendered);
+}
+
 } // namespace
 
 int main() {
@@ -823,6 +870,13 @@ int main() {
         test_bubbles();
         test_typos();
         test_clean_reply();
+        {
+            lighter::EventLoop loop;
+            auto task = test_memory_id_labels();
+            loop.schedule(task);
+            loop.run();
+            std::ignore = task.value();
+        }
         return 0;
     } catch (const std::exception &e) {
         std::fputs(e.what(), stderr);

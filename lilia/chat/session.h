@@ -100,6 +100,7 @@ struct PlannerToolSet {
     bool expressions = false; ///< find_expressions
     bool react = false;       ///< react (groups only)
     bool onebot = false;      ///< search_onebot_actions and query_onebot_action
+    bool facts = false;       ///< remember, update_fact, forget_fact
     /// reply carries the text she says instead of an intent for the writer.
     bool writes = false;
 };

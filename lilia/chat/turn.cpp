@@ -122,6 +122,80 @@ std::string analysis_of(const std::vector<provider::OutputItem> &items) {
     return text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
 }
 
+/// Recover a standalone textual call, never a tool name embedded in prose.
+/// Accept a single argument (bare, quoted or named), or a JSON input object.
+std::optional<provider::ToolCall> textual_call(std::string_view text, const std::vector<store::StoredMessage> &rows) {
+    text = trim(text);
+    if (text.starts_with("```")) {
+        const auto newline = text.find('\n');
+        if (newline == std::string_view::npos || !text.ends_with("```")) return std::nullopt;
+        text = trim(text.substr(newline + 1, text.size() - newline - 4));
+    }
+    // Analysis may precede the call on its own line.
+    if (!text.starts_with("reply(") && !text.starts_with("stay_silent(")) {
+        const auto newline = text.rfind('\n');
+        if (newline == std::string_view::npos) return std::nullopt;
+        for (usize start = 0; start < newline;) {
+            const auto end = text.find('\n', start);
+            const auto line = trim(text.substr(start, end - start));
+            if (line.starts_with("reply(") || line.starts_with("stay_silent(")) return std::nullopt;
+            start = end + 1;
+        }
+        text = trim(text.substr(newline + 1));
+    }
+    const bool reply = text.starts_with("reply(");
+    if ((!reply && !text.starts_with("stay_silent(")) || !text.ends_with(')')) return std::nullopt;
+    const auto opening = text.find('(');
+    auto argument = trim(text.substr(opening + 1, text.size() - opening - 2));
+    const std::string key = reply ? "text" : "reason";
+    glz::generic input = glz::generic::object_t{};
+    if (argument.starts_with('{')) {
+        if (glz::read<glz::opts_validate{}>(input, argument) || !input.is_object()) return std::nullopt;
+    } else {
+        if (argument.starts_with(key)) {
+            const auto rest = trim(argument.substr(key.size()));
+            if (rest.starts_with('=')) argument = trim(rest.substr(1));
+        }
+        std::string value;
+        if (argument.starts_with('"')) {
+            if (glz::read<glz::opts_validate{}>(value, argument)) return std::nullopt;
+        } else if (argument.starts_with('\'')) {
+            if (argument.size() < 2 || !argument.ends_with('\'')) return std::nullopt;
+            const auto body = argument.substr(1, argument.size() - 2);
+            for (usize i = 0; i < body.size(); ++i) {
+                if (body[i] == '\'') return std::nullopt;
+                if (body[i] == '\\') {
+                    if (++i == body.size() || (body[i] != '\\' && body[i] != '\'')) return std::nullopt;
+                }
+                value += body[i];
+            }
+        } else {
+            // A second call, a truncated call or code after a call is ambiguous.
+            usize depth = 0;
+            for (const char c : argument) {
+                if (c == '(') ++depth;
+                if (c == ')') {
+                    if (depth == 0) return std::nullopt;
+                    --depth;
+                }
+            }
+            if (depth != 0) return std::nullopt;
+            value = argument;
+        }
+        input[key] = std::move(value);
+    }
+    if (trim(string_field(input, key)).empty()) return std::nullopt;
+    if (reply && !field(input, "target")) {
+        // The shorthand has no target: answer the newest available human line.
+        const auto target = std::find_if(rows.rbegin(), rows.rend(), [](const auto &row) {
+            return !row.from_self && !is_notice(row) && row.text != onebot::k_recalled_text;
+        });
+        if (target == rows.rend()) return std::nullopt;
+        input["target"] = std::format("#{}", target->row_id);
+    }
+    return provider::ToolCall{.name = reply ? "reply" : "stay_silent", .input = std::move(input)};
+}
+
 } // namespace
 
 Task<> Responder::run_turn(store::ChatKey chat) {
@@ -188,6 +262,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                                  .expressions = config.learning.enabled,
                                  .react = chat.type == "group",
                                  .onebot = true,
+                                 .facts = knows_people,
                                  .writes = writes};
     const auto tools = planner_tools(offered);
     const u64 cycle = ++state.cycles;
@@ -402,6 +477,14 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         named.reset();
         analysis = analysis_of(*planned);
         if (!analysis.empty()) log::info("{} planner: {}", describe(chat), analysis);
+        if (writes &&
+            std::ranges::none_of(*planned, [](const auto &item) { return std::holds_alternative<provider::ToolCallItem>(item); })) {
+            if (auto call = textual_call(analysis, rows)) {
+                call->id = std::format("textual_{}_{}", cycle, round);
+                log::info("{} recovered textual {} call", describe(chat), call->name);
+                planned->push_back(provider::ToolCallItem{.call = std::move(*call)});
+            }
+        }
         std::vector<const provider::ToolCall *> calls;
         for (const auto &item : *planned) {
             if (const auto *call = std::get_if<provider::ToolCallItem>(&item)) calls.push_back(&call->call);

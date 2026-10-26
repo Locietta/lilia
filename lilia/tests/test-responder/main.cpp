@@ -136,11 +136,11 @@ struct Harness {
         };
     }
 
-    std::optional<store::ChatKey> say(i64 id, i64 user, std::string name, onebot::Message message) {
+    std::optional<store::ChatKey> say(i64 id, i64 user, std::string name, onebot::Message message, i64 self_id = k_self) {
         clock += 5;
         return responder->ingest({
             .time = clock,
-            .self_id = k_self,
+            .self_id = self_id,
             .message_type = "group",
             .message_id = id,
             .user_id = user,
@@ -958,6 +958,112 @@ Task<> test_window_waits_for_its_summary() {
     co_await tasks.join();
 }
 
+/// The planner owns long-term memory: remember her own facts and a person's,
+/// then correct and forget them by the ids the tail shows.
+Task<> test_memory_tools() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    h.config.memory.enabled = true;
+    h.config.memory.facts = true;
+    h.config.model.planner_writes = true;
+    h.responder->self = {.user_id = 30003, .nickname = "lilia"};
+
+    retrieval::Retriever retriever(h.config.memory, h.store);
+    retriever.backend = [](std::vector<std::string> texts, std::string) -> Task<Result<std::vector<retrieval::Vector>>> {
+        std::vector<retrieval::Vector> out;
+        out.reserve(texts.size());
+        for (const auto &text : texts) {
+            // The two "写代码" facts are alike; an unrelated fact is not.
+            if (text.contains("写代码"))
+                out.push_back(retrieval::Vector{1, 0, 0, 0});
+            else if (text.contains("猫"))
+                out.push_back(retrieval::Vector{0, 1, 0, 0});
+            else if (text.contains("杭州"))
+                out.push_back(retrieval::Vector{0, 0, 1, 0});
+            else
+                out.push_back(retrieval::Vector{0, 0, 0, 1});
+        }
+        co_return out;
+    };
+    memory::Memory memory(h.config.memory, "莉莉娅", 480, h.store, retriever);
+    memory.now = [&h] { return h.clock; };
+    h.responder->memory = &memory;
+
+    const auto facts_of = [&h](i64 person) {
+        auto facts = h.store.facts(person, 0);
+        require(facts.has_value(), "read facts");
+        return std::move(*facts);
+    };
+
+    // 1. remember target=self writes a fact about her; the planner then ends
+    // the turn.
+    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"记完了"})", "call_silent_1")};
+        return analysed("记下她自己的事",
+                        test::tool_call("remember", R"({"target":"self","fact":"她喜欢深夜写代码"})", "call_remember_self"));
+    };
+    std::ignore = h.say(1, 10001, "小明", {onebot::at_segment(30003), onebot::text_segment(" 在吗")}, 30003);
+    co_await h.responder->run_turn(k_chat);
+    auto own = facts_of(30003);
+    require(own.size() == 1 && own.front().fact.contains("深夜写代码"), "remember target=self stores her fact");
+    const auto self_fact = own.front().id;
+    require(h.store.add_fact({.person_id = 30003, .fact = "她养了一只猫", .quote = "q", .chat = k_chat, .time = h.clock}).has_value(),
+            "an unrelated self fact to keep");
+
+    // 2. remember target=10001 writes a fact about that real user.
+    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"记完了"})", "call_silent_2")};
+        return analysed("再记下阿明的事",
+                        test::tool_call("remember", R"({"target":"10001","fact":"10001住在杭州"})", "call_remember_user"));
+    };
+    std::ignore = h.say(2, 10001, "小明", {onebot::at_segment(30003), onebot::text_segment(" 我住杭州")}, 30003);
+    co_await h.responder->run_turn(k_chat);
+    auto person = facts_of(10001);
+    require(person.size() == 1 && person.front().fact.contains("住在杭州"), "remember target=10001 stores a real user's fact");
+    const auto person_fact = person.front().id;
+    require(h.store.add_fact({.person_id = 10001, .fact = "喜欢爬山", .quote = "q", .chat = k_chat, .time = h.clock}).has_value(),
+            "another fact about the same person to keep");
+
+    // 3. Next turn: both facts are shown with their store ids, and the tail
+    // says how an outdated one can be corrected.
+    h.planner->answer = [](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        return std::vector{test::tool_call("stay_silent", R"({"reason":"看看记忆"})", "call_silent_3")};
+    };
+    std::ignore = h.say(3, 10001, "小明", {onebot::at_segment(30003), onebot::text_segment(" 你还记得我吗")}, 30003);
+    co_await h.responder->run_turn(k_chat);
+    const auto shown = text_of(h.planner->requests.back().back());
+    require(shown.contains(std::format("[f{}]", self_fact)), "self notes show the fact id: " + shown);
+    require(shown.contains(std::format("[f{}]", person_fact)), "known facts show the fact id: " + shown);
+    require(shown.contains("update_fact") && shown.contains("forget_fact"), "the tail says an outdated fact can be corrected: " + shown);
+
+    // 4. update_fact changes what that record says.
+    h.planner->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"改完了"})", "call_silent_4")};
+        return analysed(
+            "改掉旧说法",
+            test::tool_call("update_fact", std::format(R"({{"fact_id":{},"fact":"她喜欢早起写代码"}})", self_fact), "call_update"));
+    };
+    std::ignore = h.say(4, 10001, "小明", {onebot::at_segment(30003), onebot::text_segment(" 你是不是改作息了")}, 30003);
+    co_await h.responder->run_turn(k_chat);
+    own = facts_of(30003);
+    const auto rewritten = std::ranges::any_of(own, [](const store::PersonFact &fact) { return fact.fact.contains("早起写代码"); });
+    const auto old_gone = std::ranges::none_of(own, [](const store::PersonFact &fact) { return fact.fact.contains("深夜"); });
+    const auto cat_kept = std::ranges::any_of(own, [](const store::PersonFact &fact) { return fact.fact.contains("猫"); });
+    require(own.size() == 2 && rewritten && old_gone && cat_kept, "update_fact rewrites only the record named by fact_id");
+
+    // 5. forget_fact deletes the record named by fact_id.
+    h.planner->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"忘完了"})", "call_silent_5")};
+        return analysed("忘掉这条", test::tool_call("forget_fact", std::format(R"({{"fact_id":{}}})", person_fact), "call_forget"));
+    };
+    std::ignore = h.say(5, 10001, "小明", {onebot::at_segment(30003), onebot::text_segment(" 忘了刚才说的")}, 30003);
+    co_await h.responder->run_turn(k_chat);
+    const auto remaining = facts_of(10001);
+    require(remaining.size() == 1 && remaining.front().fact.contains("爬山") && !remaining.front().fact.contains("杭州"),
+            "forget_fact deletes only the record named by fact_id");
+    co_await tasks.join();
+}
+
 Task<> test_expressions_picked_while_planning() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
@@ -1625,11 +1731,78 @@ Task<> test_extended_tools() {
     co_return;
 }
 
+Task<> test_textual_tool_fallback() {
+    struct Case {
+        std::string text;
+        std::string tool;
+        std::string argument;
+        bool writes = true;
+        bool structured = false;
+    };
+    const std::vector<Case> cases{
+        {.text = "stay_silent(还没想好)", .tool = "stay_silent", .argument = "还没想好"},
+        {.text = "先听听大家的意见。\nstay_silent(reason=\"再等等\")", .tool = "stay_silent", .argument = "再等等"},
+        {.text = "reply(你好)", .tool = "reply", .argument = "你好"},
+        {.text = "reply(text='你好')", .tool = "reply", .argument = "你好"},
+        {.text = "reply(\"a \\\"quote\\\" (ok)\")", .tool = "reply", .argument = "a \"quote\" (ok)"},
+        {.text = "reply(\"\\u4f60\\u597d\")", .tool = "reply", .argument = "你好"},
+        {.text = "```python\nreply(你好)\n```", .tool = "reply", .argument = "你好"},
+        {.text = "reply({\"text\":\"你好\",\"target\":\"#1\",\"style\":\"short\"})", .tool = "reply", .argument = "你好"},
+        {.text = "reply(hello (again))", .tool = "reply", .argument = "hello (again)"},
+        {.text = "Explain reply(hello)"},
+        {.text = "`reply(hello)`"},
+        {.text = "reply(hello) trailing prose"},
+        {.text = "reply(hello"},
+        {.text = "reply()"},
+        {.text = "reply({broken})"},
+        {.text = "reply({\"text\":\"hello\"}, {\"text\":\"extra\"})"},
+        {.text = "reply(\"hello\", \"extra\")"},
+        {.text = "reply('hello', 'extra')"},
+        {.text = "reply(hello)\nstay_silent(done)"},
+        {.text = "Some analysis\nreply(hello)\nstay_silent(done)"},
+        {.text = "reply(hello); stay_silent(done)"},
+        {.text = "reply(你好)", .writes = false},
+        {.text = "reply(你好)", .tool = "stay_silent", .argument = "structured", .structured = true},
+    };
+    for (const auto &test_case : cases) {
+        lighter::TaskGroup tasks(lighter::EventLoop::current());
+        Harness h(tasks);
+        h.config.model.planner_writes = test_case.writes;
+        std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("在吗")});
+        h.planner->answer = [&test_case](const provider::History &history,
+                                         const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+            if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"done"})")};
+            std::vector<provider::OutputItem> items{test::text_answer(test_case.text)};
+            if (test_case.structured) items.push_back(test::tool_call("stay_silent", R"({"reason":"structured"})"));
+            return items;
+        };
+        co_await h.responder->run_turn(k_chat);
+        const auto turns = h.store.planner_turns(k_chat, 0);
+        require(turns.has_value() && !turns->empty() && turns->front().tool == test_case.tool,
+                "textual call logged correctly: " + test_case.text);
+        if (test_case.tool == "reply") {
+            require(!h.sent.empty() && turns->front().argument == test_case.argument, "textual reply delivered: " + test_case.text);
+            require(h.planner->requests.size() == 2, "textual reply has a tool result in subsequent history");
+            const auto &record = h.responder->chats[k_chat].records.front();
+            const auto &call = std::get<provider::ToolCallItem>(record.output.back()).call;
+            require(!call.id.empty() && record.outcomes.size() == 1 && record.outcomes.front().call_id == call.id,
+                    "recovered call and receipt are paired");
+        } else {
+            require(h.sent.empty(), "no unexpected textual reply: " + test_case.text);
+            require(turns->front().reason == (test_case.tool.empty() ? "no tool call" : test_case.argument),
+                    "silence reason preserved: " + test_case.text);
+        }
+        require(h.writer->requests.empty(), "textual fallback never calls the writer");
+        co_await tasks.join();
+    }
+}
+
 } // namespace
 
 int main() {
     try {
-        for (auto *test : {&test_quotes_and_recalls,
+        for (auto *test : {&test_textual_tool_fallback,
+                           &test_quotes_and_recalls,
                            &test_mutes_and_notices,
                            &test_the_planner_decides,
                            &test_cacheable_prompts,
@@ -1648,6 +1821,7 @@ int main() {
                            &test_private_chats,
                            &test_no_pokes_in_private,
                            &test_window_waits_for_its_summary,
+                           &test_memory_tools,
                            &test_rounds_survive_a_restart,
                            &test_expressions_picked_while_planning,
                            &test_reply_style_long_and_jargon,

@@ -189,8 +189,9 @@ std::string chat_place(const ChatInfo &info) {
     facts += std::format("{}就是用当前 QQ 账号「{}」在这里接收消息并回复的聊天机器人；人设描述不改变这个运行身份。"
                          "本聊天里对这个 bot 的回复、记忆、上下文或响应行为的讨论可能是在说她；第三人称称呼不表示另有一个 bot。"
                          "结合名称、@、引用和上下文判断，明确其他 bot 或多个 bot 有歧义时不要强认自己。"
-                         "昵称含 bot 不能据此断定他人身份。"
-                         "谈论她不等于在对她说话，按原有发言规则决定是否回复；日常不用刻意声明身份。",
+                         "默认群内所有发言者都是普通群友（常态下群名片带 "
+                         "bot、工具等字样多半是调侃搞怪，按普通群友对待即可；若对方澄清或确认为自动化服务，可用 remember 记录并相应对待）。"
+                         "谈论她不等于在对她说话，按原有发言规则决定是否回复；日常不用刻意声明身份，被调侃时自然接梗自嘲即可。",
                          info.name, info.self_name);
     return facts;
 }
@@ -235,7 +236,9 @@ std::string memory_rule(bool history, bool people) {
     }
     if (people) {
         rule += "- 要接某个群友自己的事（近况、工作、爱好、住哪）时，可以先用 look_up_person 看看她以前记下的关于这个人的事，"
-                "免得问人家早就说过的。\n";
+                "免得问人家早就说过的。\n"
+                "- 当得知自己或群友的新习惯、喜好或身份设定时，可用 remember 记下；群友指出旧记忆错误或过时时，可用 update_fact 或 "
+                "forget_fact 根据 [f编号] 更新或删除。\n";
     }
     return rule;
 }
@@ -297,7 +300,8 @@ provider::History build_writer_history(const WriterInput &input) {
         note += std::format("\n【你刚才自查的自身状态（只供参考，按需自然表达，不用机械播报）：\n{}】", input.self_state);
     }
     if (!input.self_notes.empty()) {
-        note += std::format("\n【你以前说过的关于你自己的事，说话要和这些一致、别自相矛盾（同一件事以日期新的为准），不用特意提起】\n{}",
+        note += std::format("\n【你以前说过的关于你自己的事（供背景参考；若与事实不符、过时或群友指出错误，可用 update_fact/forget_fact "
+                            "更新修正，不必死板维护旧说法），不用特意提起】\n{}",
                             input.self_notes);
     }
     if (!input.earlier.empty()) {

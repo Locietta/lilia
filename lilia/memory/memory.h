@@ -69,7 +69,7 @@ FactRequest build_fact_request(std::string_view prompt, std::string_view person,
 std::vector<ExtractedFact> parse_facts(const std::vector<provider::OutputItem> &items, const std::vector<store::StoredMessage> &own);
 
 /// "对芒果过敏；住在杭州": facts about TA, newest first, joined.
-std::string render_facts(const std::vector<store::PersonFact> &facts);
+std::string render_facts(const std::vector<store::PersonFact> &facts, bool with_ids = false);
 
 // Chat summaries, two kinds. Rolling summaries (MaiBot's incremental chat
 // summary): every `summary_messages` messages of a chat get one summary of
