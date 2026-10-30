@@ -154,21 +154,37 @@ Task<std::vector<Hit>> Memory::search(store::ChatKey chat, std::string query) {
         documents.push_back({.id = chunk.id, .texts = {chunk.search_text}, .lexical = chunk.search_text, .boost = recency(chunk.end_time)});
     }
     // Summaries compete with raw chunks; they cover more ground per hit.
-    if (auto summaries = store.summaries(chat, 0, store::k_rolling_summary); summaries.has_value()) {
-        for (const auto &summary : *summaries) {
-            if (summary.summary.empty()) continue;
-            auto texts = summary_texts(summary);
-            std::string lexical;
-            for (const auto &text : texts) lexical += text + "\n";
-            documents.push_back(
-                {.id = -summary.id, .texts = std::move(texts), .lexical = std::move(lexical), .boost = recency(summary.end_time)});
-            chunks->push_back(summary_chunk(summary, utc_offset_minutes));
+    std::vector<store::ChatSummary> summaries;
+    for (const auto kind : {store::k_window_summary, store::k_rolling_summary}) {
+        if (auto rows = store.summaries(chat, 0, kind); rows.has_value()) {
+            for (auto &summary : *rows) {
+                if (summary.summary.empty() || std::ranges::any_of(summaries, [&](const auto &known) {
+                        return known.summary == summary.summary ||
+                               (known.first_row == summary.first_row && known.last_row == summary.last_row);
+                    }))
+                    continue;
+                summaries.push_back(std::move(summary));
+            }
         }
+    }
+    for (const auto &summary : summaries) {
+        auto texts = summary_texts(summary);
+        std::string lexical;
+        for (const auto &text : texts) lexical += text + "\n";
+        documents.push_back(
+            {.id = -summary.id, .texts = std::move(texts), .lexical = std::move(lexical), .boost = recency(summary.end_time)});
+        chunks->push_back(summary_chunk(summary, utc_offset_minutes));
     }
     const auto matches = co_await retriever.search(config.query_instruction, query, documents,
                                                    {.top_k = config.search_results, .min_similarity = config.min_score, .lexical = true});
     std::vector<Hit> hits;
-    for (const auto &match : matches) hits.push_back({.chunk = (*chunks)[match.index], .score = match.similarity.value_or(0)});
+    for (const auto &match : matches) {
+        const auto &chunk = (*chunks)[match.index];
+        if (std::ranges::any_of(
+                hits, [&](const Hit &hit) { return hit.chunk.first_row == chunk.first_row && hit.chunk.last_row == chunk.last_row; }))
+            continue;
+        hits.push_back({.chunk = chunk, .score = match.similarity.value_or(0)});
+    }
     log::info("memory: search \"{}\" in {}:{} -> {} hit(s){}", query, chat.type, chat.id, hits.size(),
               hits.empty() ? "" : std::format(", best {:.2f}", hits.front().score));
     co_return hits;

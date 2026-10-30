@@ -377,7 +377,7 @@ asks every configured engine and prints what each found.
      preserve scope. `Memory::person_notes` retrieves older facts semantically
      when a person has more than `facts_per_person` facts.
    - Rolling summaries cover indexed batches and are searched by
-     `search_history`. Window summaries cover departing context and supply
+     `search_history`, alongside window summaries and raw chunks. Window summaries cover departing context and supply
      the cached prefix and automatic recall. Store reads require the kind
      explicitly; both kinds still run.
    - Then: ranking by recency and use.

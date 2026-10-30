@@ -382,6 +382,9 @@ Task<> test_memory() {
     auto windows = db->summaries(chat, 0, store::k_window_summary);
     require(windows->size() == 1 && windows->front().first_row == 4 && windows->front().last_row == 7,
             "the newest lines up to the anchor, at most the span");
+    hits = co_await memory.search(chat, "成都");
+    require(hits.size() == 1 && hits.front().chunk.id == -windows->front().id,
+            "search_history finds the window summary and deduplicates identical rolling text");
     co_await memory.summarize_window(chat, 7, 4);
     require(db->summaries(chat, 0, store::k_window_summary)->size() == 1, "lines are summarised once");
     require(memory.earlier(chat).contains("阿紫说周末去成都"), "the newest lead the planner's log");
