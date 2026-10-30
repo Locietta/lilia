@@ -1565,6 +1565,22 @@ Task<> test_extended_tools() {
     require(query_receipt.contains("不支持动作") || query_receipt.contains("不是只读查询动作"),
             "non-readonly action is rejected: " + query_receipt);
 
+    // Foreign group and numeric message identifiers are refused before transport.
+    i64 query_message = 109;
+    for (const auto &input :
+         {R"({"action":"get_group_info","params":{"group_id":999999}})", R"({"action":"get_msg","params":{"message_id":999999}})"}) {
+        require(h.store.add_message({.chat = {.type = "group", .id = 999999}, .message_id = 999999, .text = "foreign"}).has_value(),
+                "foreign row");
+        h.model->answer = [input](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+            if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"结束"})")};
+            return std::vector{test::tool_call("query_onebot_action", input)};
+        };
+        std::ignore = h.say(query_message++, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment("查询")});
+        co_await h.responder->run_turn(k_chat);
+        requests = std::exchange(h.model->requests, {});
+        require(requests.size() == 2 && text_of(requests[1].back()).contains("只能查询当前"), "foreign query refused");
+    }
+
     // Test query_onebot_action without live session
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"没连上"})")};

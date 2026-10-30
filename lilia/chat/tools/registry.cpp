@@ -840,48 +840,56 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
             }
             const auto &obj = params_val.get_object();
 
-            if (entry->group_scoped && ctx.chat.type == "group") {
-                if (obj.find("group_id") == obj.end()) {
-                    params_val["group_id"] = ctx.chat.id;
+            if (entry->group_scoped) {
+                if (ctx.chat.type != "group") co_return Step{.receipt = "私聊不能查询群信息。"};
+                if (const auto it = obj.find("group_id"); it != obj.end()) {
+                    const auto value = it->second.is_string() ? it->second.get_string() : glz::write_json(it->second).value_or("");
+                    if (value != std::to_string(ctx.chat.id)) co_return Step{.receipt = "只能查询当前群。"};
                 }
+                params_val["group_id"] = ctx.chat.id;
             }
 
             if (entry->message_scoped) {
-                std::string target_key;
-                const store::StoredMessage *t = nullptr;
+                std::optional<store::StoredMessage> target;
                 for (std::string_view key : {"message_id", "id"}) {
-                    auto it = obj.find(key);
-                    if (it != obj.end() && it->second.is_string()) {
-                        if (const auto *found = find_target(it->second.get_string(), ctx.rows)) {
-                            target_key = std::string(key);
-                            t = found;
-                            break;
+                    const auto it = obj.find(key);
+                    if (it == obj.end()) continue;
+                    std::optional<store::StoredMessage> resolved;
+                    if (it->second.is_string()) {
+                        if (const auto *found = find_target(it->second.get_string(), ctx.rows)) resolved = *found;
+                    }
+                    if (!resolved) {
+                        const auto value = it->second.is_string() ? it->second.get_string() : glz::write_json(it->second).value_or("");
+                        i64 id = 0;
+                        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), id);
+                        if (error == std::errc{} && end == value.data() + value.size()) {
+                            auto row = ctx.responder->store.message(ctx.chat, id);
+                            if (row.has_value()) resolved = *row;
                         }
                     }
+                    if (!resolved || (target && target->row_id != resolved->row_id))
+                        co_return Step{.receipt = "只能查询当前聊天中的消息。"};
+                    target = std::move(resolved);
                 }
-                if (t) {
-                    if (entry->name == "get_forward_msg") {
-                        std::optional<std::string> forward_id;
-                        onebot::Message segments;
-                        if (!glz::read<onebot::k_read_opts>(segments, t->segments_json)) {
-                            for (const auto &seg : segments) {
-                                if (seg.type == "forward") {
-                                    if (auto fid = onebot::data_string(seg, "id"); fid && !fid->empty()) {
-                                        forward_id = std::move(fid);
-                                        break;
-                                    }
+                if (!target) co_return Step{.receipt = "只能查询当前聊天中的消息。"};
+                params_val["message_id"] = target->message_id;
+                params_val["id"] = target->message_id;
+                if (entry->name == "get_forward_msg") {
+                    std::optional<std::string> forward_id;
+                    onebot::Message segments;
+                    if (!glz::read<onebot::k_read_opts>(segments, target->segments_json)) {
+                        for (const auto &seg : segments) {
+                            if (seg.type == "forward") {
+                                if (auto id = onebot::data_string(seg, "id"); id && !id->empty()) {
+                                    forward_id = std::move(id);
+                                    break;
                                 }
                             }
                         }
-                        if (forward_id) {
-                            params_val["message_id"] = *forward_id;
-                            params_val["id"] = *forward_id;
-                        } else {
-                            params_val[target_key] = t->message_id;
-                        }
-                    } else {
-                        params_val[target_key] = t->message_id;
                     }
+                    if (!forward_id) co_return Step{.receipt = "这条消息没有合并转发编号。"};
+                    params_val["message_id"] = *forward_id;
+                    params_val["id"] = *forward_id;
                 }
             }
 
