@@ -78,9 +78,10 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       stored row recalled), `wait(seconds)`, `poke(target)`,
       `search_history(query)`, `look_up_person(target)` (the facts she noted
       about whoever wrote it), `search_web(query)`, `inspect_self()`,
+      `remember`, `update_fact`, `forget_fact`,
       `search_onebot_actions(query)` and `query_onebot_action(action, params)`
-      (two-stage read-only OneBot gateway with automatic `group_id`/`user_id`
-      defaults and `#<row_id>` translation to `message_id` or forward `id`),
+      (two-stage read-only OneBot gateway whose group/message queries stay in
+      the current chat, with `#<row_id>` translation to message or forward IDs),
       `set_reminder(minutes, note)` and `cancel_reminder(reminder)`, or
       `stay_silent(reason)`; no call means silence.
     - Reminders (2026-10-24) are her own timer, for what she said she would
@@ -107,8 +108,8 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       the addressee prior for new lines that name no one (below), presence,
       self notes, slang (MaiBot's matcher, first sentence of each meaning),
       recall, the time. Whom a line @s or quotes is on the line itself and is
-      not repeated. What she knows about people comes on request, through
-      `look_up_person`.
+      not repeated. Caller facts are prefetched; `look_up_person` reads facts
+      about people on request.
     - `inspect_self` reads a timestamped snapshot of this chat's recent
       message records, retained action receipts, pending queue and reminders,
       plus the current OneBot connection. It runs at most once per turn and
@@ -180,7 +181,7 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       12 lines); showing the newest is lilia's choice.
     - Limits: 16 rounds per turn, 3 waits in a row (MaiBot's), 3 replies per
       turn (lilia's), waits of 1–60 s. Per turn, 2 web searches, 3 look-ups,
-      2 expression searches, 3 sticker searches, 2 reactions, 1 self-recall,
+      3 expression searches, 3 sticker searches, 3 reactions, 2 self-recalls,
       3 OneBot read-only queries and `memory.max_searches` history searches.
       Replay passes waits in simulated time.
     - Each tool is one entry of a table in `chat/tools/registry.*` (2026-10-13;
@@ -313,7 +314,7 @@ Model calls (2026-10-11):
   number. Its hosted `web_search` does nothing (see web search below).
 - A `retry-after` over 10 s (a used-up subscription window) is not waited out;
   the call fails and the fallbacks answer.
-- The roles on `base_url` (learning, judging, summaries, facts, pictures, the
+- The roles on `base_url` (learning, judging, summaries, sticker tagging, the
   search digest) have `model.helper_fallbacks` behind them (2026-10-22):
   `provider::Chain` (`provider/fallback.*`) is itself a provider that tries
   each in turn, keeping an attempt's output until it succeeds. A primary that
@@ -368,17 +369,16 @@ asks every configured engine and prints what each found.
        Each leg ranks 4x what is wanted; RRF (k 60, 0.7/0.3) fuses them.
        The gate looks at the dense similarity; recency is a small boost;
        expressions use MMR (0.85).
-   - Facts about people (done 2026-10-08), from the person she answers, each
-     with a verbatim quote checked in code; never her own lines, jokes,
-     rumours, or relationships inferred from sharing a group. Her own facts
-     from what she says about herself (2026-10-10). `Memory::person_notes`
-     (2026-10-17) isolates private-chat facts from groups, uses semantic
-     retrieval for older facts when a person has more than `facts_per_person`
-     facts, and replaces stale facts on update (`replace = true` on
-     `learn_facts` writeback).
-   - Summaries of chat that scrolls out of context, with recall cues (done
-     2026-10-12: window summaries, above). Recall's threshold was measured
-     on the rolling summaries' cues; re-measure it on window summaries.
+   - Facts about people and herself are written through `remember`,
+     `update_fact` and `forget_fact`; automatic extraction is removed.
+     Reads share public facts and restrict private facts to their source chat.
+     Explicit updates and deletions require the exact source chat; updates
+     preserve scope. `Memory::person_notes` retrieves older facts semantically
+     when a person has more than `facts_per_person` facts.
+   - Rolling summaries cover indexed batches and are searched by
+     `search_history`. Window summaries cover departing context and supply
+     the cached prefix and automatic recall. Store reads require the kind
+     explicitly; both kinds still run.
    - Then: ranking by recency and use.
 3. **lilia's own style.**
    - Expression learning (done 2026-10-07, `learn/`). Every group the
@@ -469,7 +469,7 @@ asks every configured engine and prints what each found.
      243 judge-labelled real lines: dropping the tail facts, the summary and
      most of the prose while showing the prior matched the old setup (misses
      5 of 52 against 6–9, misreads 5 against 5–6); without the prior, misses
-     rose to 13. The writer's two patches stay: probes do not see the writer.
+     rose to 13. The writer path was removed on 2026-10-30.
    - Planner dispatch (done 2026-10-13). An if-chain on tool names with
      per-tool counters became a table of tool handlers; silent repairs of
      planner mistakes (a self target became the newest line, a missing wait
@@ -480,15 +480,14 @@ asks every configured engine and prints what each found.
      place; the planner no longer offers 草/确实 as good replies. Replayed
      (about 280 replies per variant), permitting 草 primed it (8 against 0);
      naming a stock phrase as one to avoid made no clear difference either
-     way. The writer names them as habits to avoid and permits none. A/B a
+     way. That writer prompt was removed on 2026-10-30. A/B a
      rule in replay before adding it.
    - No anti-loop guard: MaiBot replaces an analysis over 90% like the
      previous one with a reflection prompt.
    - People reach the model through `look_up_person` and caller facts through
      `Memory::person_notes` (resolved 2026-10-17: semantic retrieval of older
-     facts when over `facts_per_person`, near-duplicate updates replace stale
-     facts with `replace = true` on `learn_facts` writeback, and private-chat
-     facts are kept out of groups). MaiBot (with A_Memorix) shows sectioned
+     facts when over `facts_per_person`, explicit memory tools own writes, and
+     private-chat facts are kept out of groups). MaiBot (with A_Memorix) shows sectioned
      profiles of up to 3 people per round.
    - Smaller: both `@` mentions (`at`) and quoting (`quote`) on `reply` are
      opt-in (2026-10-26; previously she could not `@` anyone), where MaiBot
@@ -505,7 +504,7 @@ asks every configured engine and prints what each found.
      middle half 13–74 s) and 6 quote replies, and on 2026-10-14 49 answers
      within a live exchange showed no trend with length.
    - Keep: delivery and typos, the planner history and caching, edges and
-     quotes, fact grounding, the jargon and sticker usage cycles, the
+     quotes, explicit facts, the jargon and sticker usage cycles, the
      retriever core, the prior fitting, privacy scrubbing.
 
 Not planned now: server-management tools, art feeds.
