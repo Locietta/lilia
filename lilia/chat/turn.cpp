@@ -257,7 +257,17 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                               .react = chat.type == "group",
                               .onebot = true,
                               .facts = knows_people};
-    const auto tools = turn_tools(offered);
+    auto tools = turn_tools(offered);
+    auto mcp_tools = mcp ? mcp->snapshot(chat.id) : std::vector<mcp::Tool>{};
+    std::erase_if(mcp_tools, [&](const auto &tool) {
+        if (std::ranges::any_of(tools, [&](const auto &existing) { return existing.name == tool.definition.name; })) {
+            log::warn("MCP tool collision: {}", tool.definition.name);
+            return true;
+        }
+        tools.push_back(tool.definition);
+        return false;
+    });
+    mcp::Budget mcp_budget;
     const u64 cycle = ++state.cycles;
 
     // Notes for this turn: in the tail of every round, never in the history.
@@ -505,7 +515,13 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             if (what.empty()) what = string_field(call->input, "situation");
             if (what.empty()) what = string_field(call->input, "emoji");
             if (what.empty()) what = string_field(call->input, "action");
+            if (call->name.starts_with("mcp__")) what = bounded_utf8(glz::write_json(call->input).value_or("{}"), 8000);
             const i64 turn_id = log_turn(call->name, std::move(what), parsed ? *parsed : Plan{.reason = parsed.error()});
+            auto external = std::ranges::find_if(mcp_tools, [&](const auto &tool) { return tool.definition.name == call->name; });
+            if (external != mcp_tools.end()) {
+                record.outcomes.push_back(co_await mcp->call(*external, *call, mcp_budget));
+                continue;
+            }
             const auto step =
                 co_await execute_tool_call(handlers, *call, std::move(parsed), turn_id, analysis, must_still_speak(), replies > 0);
             record.outcomes.push_back({.call_id = call->id, .receipt = step.receipt});

@@ -21,6 +21,7 @@
 #include <lilia/chat/pictures.h>
 #include <lilia/chat/session.h>
 #include <lilia/config.h>
+#include <lilia/mcp/manager.h>
 #include <lilia/feedback/feedback.h>
 #include <lilia/learn/learner.h>
 #include <lilia/memory/memory.h>
@@ -94,6 +95,8 @@ struct Responder {
 
     Result<void> reload_persona();
 
+    /// Tools from configured MCP servers; unset, a turn offers none.
+    std::shared_ptr<mcp::Manager> mcp;
     /// Unix seconds; replaceable for tests and replay.
     Clock now;
     /// Replaces the live session for sending (replay).

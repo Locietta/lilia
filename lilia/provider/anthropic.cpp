@@ -101,7 +101,7 @@ struct Tool {
     std::optional<std::string> type;
     std::string name;
     std::optional<std::string> description;
-    std::optional<provider::InputSchema> input_schema;
+    std::optional<glz::raw_json> input_schema;
     std::optional<CacheControl> cache_control;
 };
 
@@ -951,7 +951,8 @@ Result<std::string> encode_complete_request(const provider::History &history, co
                     encoded_tools.push_back({
                         .name = tool.name,
                         .description = tool.description,
-                        .input_schema = tool.input_schema,
+                        .input_schema = glz::raw_json{tool.raw_schema ? glz::write_json(*tool.raw_schema).value() :
+                                                                        glz::write_json(tool.input_schema).value()},
                     });
                     break;
                 case provider::ToolKind::WEB_SEARCH: encoded_tools.push_back({.type = "web_search_20250305", .name = "web_search"}); break;

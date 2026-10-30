@@ -44,6 +44,7 @@ struct ToolDefinition {
     std::string name;
     std::string description;
     InputSchema input_schema;
+    std::optional<glz::generic> raw_schema;
 };
 
 } // namespace lilia::provider

@@ -701,6 +701,8 @@ Task<int> run_app(const Config &config) {
     lighter::TaskGroup tasks(lighter::EventLoop::current());
     chat::Responder responder(config, *store, make_chat(config.model), make_searcher(config), data_dir / "persona.md",
                               [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
+    responder.mcp = std::make_shared<mcp::Manager>(config.mcp);
+    responder.mcp->start([&tasks](Task<> task) { tasks.spawn(std::move(task)); });
     responder.fallbacks = make_fallbacks(config.model);
     auto web = search::make_web(config.search);
     responder.web = &web;
@@ -943,6 +945,10 @@ int main(int argc, char **argv) {
     log::g_threshold = parse_level(config->log_level);
     if (check_only) {
         log::info("{} is valid", path.string());
+        auto masked = config->mcp;
+        for (auto &server : masked.servers)
+            for (auto &[key, value] : server.env) value = "[masked]";
+        log::info("mcp: {}", glz::write_json(masked).value_or("{}"));
         return 0;
     }
     const auto database = std::filesystem::path(config->data_dir) / "lilia.db";

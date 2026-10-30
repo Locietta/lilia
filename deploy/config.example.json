@@ -1,6 +1,26 @@
 // Copy to ~/.config/lilia/config.json. Comments are allowed; unknown keys are
 // rejected so typos surface at startup (`lilia --check-config`).
 {
+  "mcp": {
+    "enabled": false,
+    "timeout_seconds": 20,
+    "list_timeout_seconds": 10,
+    "max_result_bytes": 8000,
+    "max_turn_bytes": 24000,
+    "max_calls_per_turn": 3,
+    "servers": [
+      {
+        "name": "engrave",
+        "command": "engrave-mcp",
+        "args": [],
+        "env": {},
+        "cwd": "",
+        "allow": [],
+        "deny": [],
+        "chats": []
+      }
+    ]
+  },
   "onebot": {
     // OneBot 11 websocket server, published on loopback only.
     "host": "127.0.0.1",

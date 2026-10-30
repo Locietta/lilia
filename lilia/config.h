@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <optional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -286,7 +287,29 @@ struct SearchConfig {
     ModelFallback hosted;
 };
 
+struct McpServerConfig {
+    std::string name;
+    std::string command;
+    std::vector<std::string> args;
+    std::map<std::string, std::string> env;
+    std::string cwd;
+    std::vector<std::string> allow;
+    std::vector<std::string> deny;
+    std::vector<i64> chats;
+};
+
+struct McpConfig {
+    bool enabled = false;
+    usize max_result_bytes = 8000;
+    usize max_turn_bytes = 24000;
+    usize max_calls_per_turn = 3;
+    u32 timeout_seconds = 20;
+    u32 list_timeout_seconds = 10;
+    std::vector<McpServerConfig> servers;
+};
+
 struct Config {
+    McpConfig mcp;
     OneBotConfig onebot;
     ModelConfig model;
     SearchConfig search;

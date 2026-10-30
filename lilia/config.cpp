@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <set>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -77,6 +78,8 @@ std::vector<std::pair<std::string *, std::string>> secret_fields(Config &config)
     for (auto &fallback : config.model.fallbacks) fields.emplace_back(&fallback.api_key, "model.fallbacks.api_key");
     for (auto &fallback : config.model.helper_fallbacks) fields.emplace_back(&fallback.api_key, "model.helper_fallbacks.api_key");
     for (auto &engine : config.search.engines) fields.emplace_back(&engine.api_key, "search.engines." + engine.kind + ".api_key");
+    for (auto &server : config.mcp.servers)
+        for (auto &[key, value] : server.env) fields.emplace_back(&value, "mcp.servers." + server.name + ".env." + key);
     return fields;
 }
 
@@ -102,6 +105,18 @@ Result<Config> parse_config(std::string_view text) {
     if (config.memory.instruction_mode != "inline" && config.memory.instruction_mode != "field") {
         return lighter::outcome_error(Error::config("memory.instruction_mode must be \"inline\" or \"field\""));
     }
+    std::set<std::string> names;
+    for (const auto &server : config.mcp.servers) {
+        if (server.name.empty() || server.name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-") != std::string::npos)
+            return lighter::outcome_error(Error::config("mcp: invalid server name"));
+        if (!names.insert(server.name).second) return lighter::outcome_error(Error::config("mcp: duplicate server name"));
+        if (server.command.empty() || server.command.contains('$') ||
+            std::ranges::any_of(server.args, [](const auto &arg) { return arg.contains('$'); }))
+            return lighter::outcome_error(Error::config("mcp: command required; command/args must not contain $VAR"));
+    }
+    if (config.mcp.max_result_bytes < 128 || config.mcp.max_turn_bytes < 128 || !config.mcp.timeout_seconds ||
+        !config.mcp.list_timeout_seconds)
+        return lighter::outcome_error(Error::config("mcp: byte limits must be at least 128 and timeouts positive"));
     const auto known_provider = [](const std::string &kind) { return kind == "anthropic" || kind == "opencode"; };
     const auto &model = config.model;
     const auto known_fallbacks = [&](const std::vector<ModelFallback> &fallbacks) {

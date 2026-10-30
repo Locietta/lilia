@@ -159,6 +159,15 @@ void set_env(const char *name, const char *value) {
 }
 
 void test_config() {
+    require(
+        parse_config(
+            R"({"mcp":{"enabled":true,"servers":[{"name":"echo","command":"echo","env":{"TOKEN":"$TOKEN"},"allow":["echo"],"deny":[],"chats":[555]}]}})")
+            .has_value(),
+        "MCP config parses");
+    require(parse_config(R"({"mcp":{"servers":[{"name":"Bad","command":"echo"}]}})").has_error(), "MCP bad name");
+    require(parse_config(R"({"mcp":{"servers":[{"name":"echo","command":"echo"},{"name":"echo","command":"echo"}]}})").has_error(),
+            "MCP duplicate name");
+    require(parse_config(R"({"mcp":{"unknown":true}})").has_error(), "MCP unknown key");
     auto parsed = parse_config(R"jsonc({
         // comments are allowed
         "onebot": {"port": 3002, "access_token": "$LILIA_TEST_TOKEN"},
