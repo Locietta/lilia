@@ -170,6 +170,28 @@ Result<void> Store::add_fact(const PersonFact &fact) {
     return statement->run();
 }
 
+Result<bool> Store::update_fact(const ChatKey &chat, i64 id, std::string_view fact, i64 time) {
+    auto statement = database.prepare("UPDATE person_facts SET fact = ?1, time = ?2 WHERE id = ?3 AND chat_type = ?4 AND chat_id = ?5");
+    if (statement.has_error()) return lighter::outcome_error(statement.error());
+    statement->bind(1, fact);
+    statement->bind(2, time);
+    statement->bind(3, id);
+    statement->bind(4, chat.type);
+    statement->bind(5, chat.id);
+    if (auto ran = statement->run(); ran.has_error()) return lighter::outcome_error(ran.error());
+    return database.changes() != 0;
+}
+
+Result<bool> Store::forget_fact(const ChatKey &chat, i64 id) {
+    auto statement = database.prepare("DELETE FROM person_facts WHERE id = ?1 AND chat_type = ?2 AND chat_id = ?3");
+    if (statement.has_error()) return lighter::outcome_error(statement.error());
+    statement->bind(1, id);
+    statement->bind(2, chat.type);
+    statement->bind(3, chat.id);
+    if (auto ran = statement->run(); ran.has_error()) return lighter::outcome_error(ran.error());
+    return database.changes() != 0;
+}
+
 Result<void> Store::delete_fact(i64 id) {
     auto statement = database.prepare("DELETE FROM person_facts WHERE id = ?1");
     if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());

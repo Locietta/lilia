@@ -116,6 +116,28 @@ void test_facts() {
     require(db->facts(8, 0)->empty() && db->facts(7, 0)->size() == 2 && db->all_facts()->size() == 2, "per person; 0 lists all");
 }
 
+void test_fact_edits_scope() {
+    auto db = store::Store::open_memory();
+    require(db.has_value(), "open");
+    const store::ChatKey group{.type = "group", .id = 1};
+    for (const auto &chat : {group, store::ChatKey{.type = "group", .id = 2}, store::ChatKey{.type = "private", .id = 1}}) {
+        require(db->add_fact({.person_id = 7, .fact = "original", .chat = chat}).has_value(), "add scoped fact");
+    }
+    auto original = db->all_facts();
+    for (const auto &fact : *original) {
+        if (fact.chat == group) continue;
+        require(!*db->update_fact(group, fact.id, "changed", 10), "foreign update refused");
+        require(!*db->forget_fact(group, fact.id), "foreign delete refused");
+    }
+    require(!*db->update_fact({.type = "private", .id = 1}, 1, "changed", 10), "private cannot edit group fact");
+    require(!*db->forget_fact({.type = "private", .id = 1}, 1), "private cannot forget group fact");
+    require(*db->update_fact(group, 1, "changed", 10), "own update works");
+    auto facts = db->all_facts();
+    require(facts->front().fact == "changed" && facts->front().chat == group && facts->back().fact == "original", "scope preserved");
+    require(*db->forget_fact(group, 1), "own delete works");
+    require(!*db->forget_fact(group, 999), "missing fact refused");
+}
+
 void test_summaries() {
     const std::vector<store::ChatSummary> previous{{.summary = "阿紫说周六去成都"}, {.summary = ""}};
     const auto request = memory::build_summary_request("PROMPT", previous, "[10-05 21:00] a: 定了\n");
@@ -470,6 +492,7 @@ int main() {
         test_render();
         test_store();
         test_facts();
+        test_fact_edits_scope();
         test_summaries();
         lighter::EventLoop loop;
         auto task = test_memory();

@@ -213,6 +213,8 @@ struct Store {
     Result<std::vector<PersonFact>> all_facts();
 
     Result<void> delete_fact(i64 id);
+    Result<bool> update_fact(const ChatKey &chat, i64 id, std::string_view fact, i64 time);
+    Result<bool> forget_fact(const ChatKey &chat, i64 id);
 
     /// Stored vectors of `profile` for these text hashes: (hash, raw
     /// little-endian float32) for each one found.

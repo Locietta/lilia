@@ -677,14 +677,8 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
             auto new_fact = text_field(call.input, "fact");
             if (new_fact.empty()) co_return Step{.receipt = "fact 不能为空。"};
 
-            auto statement = ctx.responder->store.database.prepare("UPDATE person_facts SET fact = ?1, time = ?2 WHERE id = ?3");
-            if (statement.has_error()) {
-                co_return Step{.receipt = "更新事实数据库失败。"};
-            }
-            statement->bind(1, new_fact);
-            statement->bind(2, ctx.responder->now());
-            statement->bind(3, *fact_id);
-            if (auto ran = statement->run(); ran.has_error() || ctx.responder->store.database.changes() == 0) {
+            auto updated = ctx.responder->store.update_fact(ctx.chat, *fact_id, new_fact, ctx.responder->now());
+            if (updated.has_error() || !*updated) {
                 co_return Step{.receipt = std::format("没有找到编号为 f{} 的事实（或者更新失败）。", *fact_id)};
             }
             log::info("{} updated fact f{}: {}", detail::describe(ctx.chat), *fact_id, new_fact);
@@ -700,8 +694,8 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
             auto fact_id = parse_fact_id(call.input, "fact_id");
             if (!fact_id) co_return Step{.receipt = "没有提供有效的事实编号（fact_id 填整数，如 42）。"};
 
-            auto del = ctx.responder->store.delete_fact(*fact_id);
-            if (del.has_error() || ctx.responder->store.database.changes() == 0) {
+            auto del = ctx.responder->store.forget_fact(ctx.chat, *fact_id);
+            if (del.has_error() || !*del) {
                 co_return Step{.receipt = std::format("没有找到编号为 f{} 的事实（或者已经删除了）。", *fact_id)};
             }
             log::info("{} forgot fact f{}", detail::describe(ctx.chat), *fact_id);
