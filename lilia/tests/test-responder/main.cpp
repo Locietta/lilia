@@ -1013,8 +1013,8 @@ Task<> test_memory_tools() {
     require(h.store.add_fact({.person_id = 10001, .fact = "喜欢爬山", .quote = "q", .chat = k_chat, .time = h.clock}).has_value(),
             "another fact about the same person to keep");
 
-    // 3. Next turn: both facts are shown with their store ids, and the tail
-    // says how an outdated one can be corrected.
+    // 3. Next turn: both facts carry their ids; the system memory rules
+    // say how an outdated one can be corrected.
     h.model->answer = [](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         return std::vector{test::tool_call("stay_silent", R"({"reason":"看看记忆"})", "call_silent_3")};
     };
@@ -1023,7 +1023,8 @@ Task<> test_memory_tools() {
     const auto shown = text_of(h.model->requests.back().back());
     require(shown.contains(std::format("[f{}]", self_fact)), "self notes show the fact id: " + shown);
     require(shown.contains(std::format("[f{}]", person_fact)), "known facts show the fact id: " + shown);
-    require(shown.contains("update_fact") && shown.contains("forget_fact"), "the tail says an outdated fact can be corrected: " + shown);
+    const auto system = text_of(h.model->requests.back().front());
+    require(system.contains("update_fact") && system.contains("forget_fact"), "system memory rules explain fact correction");
 
     // 4. update_fact changes what that record says.
     h.model->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {

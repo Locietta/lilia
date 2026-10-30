@@ -662,8 +662,8 @@ lighter::Task<> test_memory_id_labels() {
     const auto rendered = text_of(history.back());
     require(rendered.contains(std::format("[f{}]", self_fact)) && rendered.contains(std::format("[f{}]", person_fact)),
             "the planner sees the ids it can update or forget: " + rendered);
-    require(rendered.contains("update_fact") && rendered.contains("forget_fact"),
-            "the tail says an outdated self fact can be corrected: " + rendered);
+    const auto rule = chat::memory_rule(true, true);
+    require(rule.contains("update_fact") && rule.contains("forget_fact"), "memory rules explain fact correction");
 }
 
 } // namespace

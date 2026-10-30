@@ -24,9 +24,7 @@ std::string render_tail(const TurnTail &tail, const ChatInfo &info) {
     if (!tail.reminders.empty()) text += "\n她定好的提醒（到时间会叫她；不需要了可以用 cancel_reminder 取消）：\n" + tail.reminders;
     if (!tail.known.empty()) text += "\n" + tail.known + "\n";
     if (!tail.self_notes.empty()) {
-        text += std::format("\n{}以前说过的关于她自己的事（供背景参考；若与事实不符、过时或群友指出错误，可用 update_fact/forget_fact "
-                            "更新修正，不必死板维护旧说法）：\n{}",
-                            info.name, tail.self_notes);
+        text += std::format("\n{}以前说过的关于她自己的事（供背景参考）：\n{}", info.name, tail.self_notes);
     }
     if (!tail.habits.empty()) {
         text += "\n她从群里学来的说法（写 text 时可以参考，贴切才用）：\n";

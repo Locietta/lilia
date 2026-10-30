@@ -133,12 +133,12 @@ std::string chat_place(const ChatInfo &info) {
     std::string facts =
         info.chat.type == "group" ? std::format("这是 QQ 群「{}」。", info.chat_name) : std::format("这是和「{}」的私聊。", info.chat_name);
     facts += std::format("{}在这里的名字是「{}」，别人 @ 她时会显示成「@{}」。", info.name, info.self_name, info.self_name);
-    facts += std::format("{}就是用当前 QQ 账号「{}」在这里接收消息并回复的聊天机器人；人设描述不改变这个运行身份。"
+    facts += std::format("{}用当前 QQ 账号「{}」在这里接收消息并回复；人设描述不改变这个运行身份。"
                          "本聊天里对这个 bot 的回复、记忆、上下文或响应行为的讨论可能是在说她；第三人称称呼不表示另有一个 bot。"
                          "结合名称、@、引用和上下文判断，明确其他 bot 或多个 bot 有歧义时不要强认自己。"
                          "默认群内所有发言者都是普通群友（常态下群名片带 "
                          "bot、工具等字样多半是调侃搞怪，按普通群友对待即可；若对方澄清或确认为自动化服务，可用 remember 记录并相应对待）。"
-                         "谈论她不等于在对她说话，按原有发言规则决定是否回复；日常不用刻意声明身份，被调侃时自然接梗自嘲即可。",
+                         "谈论她不等于在对她说话，按原有发言规则决定是否回复。",
                          info.name, info.self_name);
     return facts;
 }
@@ -182,10 +182,11 @@ std::string memory_rule(bool history, bool people) {
                 "一定先用 search_history 查，不要直接让她说不记得。寒暄、接梗、看最近的聊天就能回的，不要查。\n";
     }
     if (people) {
-        rule += "- 要接某个群友自己的事（近况、工作、爱好、住哪）时，可以先用 look_up_person 看看她以前记下的关于这个人的事，"
-                "免得问人家早就说过的。\n"
-                "- 当得知自己或群友的新习惯、喜好或身份设定时，可用 remember 记下；群友指出旧记忆错误或过时时，可用 update_fact 或 "
-                "forget_fact 根据 [f编号] 更新或删除。\n";
+        rule +=
+            "- 要接某个群友自己的事（近况、工作、爱好、住哪）时，可以先用 look_up_person 看看她以前记下的关于这个人的事，"
+            "免得问人家早就说过的。\n"
+            "- 当得知自己或群友的新习惯、喜好或身份设定时，可用 remember 记下；旧记忆与事实不符、过时或群友指出错误时，用 update_fact 或 "
+            "forget_fact 根据 [f编号] 更新或删除，不固执维护旧说法。\n";
     }
     return rule;
 }
