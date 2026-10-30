@@ -26,19 +26,11 @@ Task<std::vector<store::Sticker>> find_stickers(Responder *r, std::string feelin
     auto pool = r->stickers ? r->store.stickers("registered") : Result<std::vector<store::Sticker>>(std::vector<store::Sticker>{});
     if (pool.has_error() || pool->empty()) co_return std::vector<store::Sticker>{};
     const usize count = std::max<usize>(r->config.stickers.candidates, 1);
-    // How her sends of each went down (hindsight feedback).
-    auto rewards = r->store.sticker_rewards();
-    sticker::Weighing weighing{.now = r->now(),
-                               .half_life_days = r->config.stickers.half_life_days,
-                               .rewards = rewards.has_value() ? *std::move(rewards) : sticker::Rewards{}};
+    const sticker::Weighing weighing{.now = r->now(), .half_life_days = r->config.stickers.half_life_days};
     if (!r->memory) co_return sticker::match(*std::move(pool), feeling, count, r->rng, weighing);
     std::vector<retrieval::Document> documents;
     for (const auto &sticker : *pool) {
-        documents.push_back(
-            {.id = sticker.id,
-             .texts = sticker::embedding_inputs(sticker),
-             .lexical = sticker::lexical_text(sticker),
-             .boost = sticker::reward_boost(sticker::reward_mean(weighing.rewards, sticker.id), r->config.feedback.reward_weight)});
+        documents.push_back({.id = sticker.id, .texts = sticker::embedding_inputs(sticker), .lexical = sticker::lexical_text(sticker)});
     }
     const auto matches =
         co_await r->memory->retriever.search(retrieval::k_sticker_task, std::move(feeling), documents, {.top_k = count, .lexical = true});

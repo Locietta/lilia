@@ -249,36 +249,6 @@ void test_gates() {
     }
 }
 
-void test_sticker_rewards() {
-    auto db = store::Store::open_memory();
-    require(db.has_value(), "open");
-    const store::ChatKey chat{.type = "group", .id = k_group};
-    const auto effect = [&](i64 message, std::string kind, i64 sticker, double reward) {
-        require(db->add_reply_effect({.chat = chat,
-                                      .her_message_id = message,
-                                      .kind = std::move(kind),
-                                      .sticker_id = sticker,
-                                      .for_her = "yes",
-                                      .answered_by_other = "no",
-                                      .stance = "neutral",
-                                      .contribution = "maintain",
-                                      .reward = reward,
-                                      .time = message})
-                    .has_value(),
-                "effect");
-    };
-    effect(1, "sticker", 7, 1.2);
-    effect(2, "sticker", 7, -0.5);
-    effect(3, "text", 0, 1.0);
-    const auto rewards = db->sticker_rewards();
-    require(rewards.has_value() && rewards->size() == 1, "only stickers count");
-    require(rewards->at(7).judged == 2 && rewards->at(7).welcomed == 1, "two sends of one sticker");
-    // Judged again: the effect is replaced, not counted twice.
-    effect(2, "sticker", 7, 0.3);
-    const auto again = db->sticker_rewards();
-    require(again.has_value() && again->at(7).judged == 2 && again->at(7).welcomed == 2, "a replaced effect is counted once");
-}
-
 void test_probe_picks() {
     const auto label = [](i64 row, bool to_her, std::string type = "group") {
         return store::AddresseeLabel{
@@ -336,7 +306,6 @@ int main() {
         test_logistic();
         test_parse();
         test_gates();
-        test_sticker_rewards();
         test_probe_picks();
         test_probe_flow();
         lighter::EventLoop loop;

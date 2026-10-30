@@ -421,11 +421,6 @@ asks every configured engine and prints what each found.
      replace a never-sent member and counts never decayed, so the pool froze.
      Heat also weights the sample used without embeddings and orders word
      matches. Schema 18 started heat at seen + 2 × used.
-   - Reward (2026-10-13): n of her sends of a sticker were judged, s of them
-     with a positive hindsight reward. The Beta(1, 1) posterior mean
-     m = (1 + s) / (2 + n) adds `feedback.reward_weight` × 6 × (m − 0.5) to
-     its search score (at most ±0.06 at the default 0.02, as the clamped
-     reward sum it replaces), and the sample weight is (heat + 1) × 2m.
    - Usage (2026-10-12, after MaiBot's jargon cycle; MaiBot itself freezes
      sticker tags): each sighting, hers included, keeps an anonymised snippet
      of up to 3 lines before and 3 after (within 3 minutes) in

@@ -49,28 +49,15 @@ std::optional<Tagged> parse_tagging(std::string_view answer);
 /// Download URLs of the sticker segments (emoji-panel images and market faces).
 std::vector<std::string> sticker_urls(const onebot::Message &message);
 
-/// The rewards of stickers by id (Store::sticker_rewards).
-using Rewards = std::map<i64, store::StickerReward>;
-
-/// How likely a send of the sticker goes down well: the mean of its Beta(1, 1)
-/// posterior, (1 + welcomed) / (2 + judged); 0.5 when never judged.
-double reward_mean(const Rewards &rewards, i64 sticker_id);
-
-/// Its search boost: weight * 6 * (mean - 0.5), within ±3 * weight (±0.06 at
-/// the default 0.02, the most the clamped reward sum gave before).
-double reward_boost(double mean, double weight);
-
 /// What sampling and matching weigh a sticker by besides its words: its heat
-/// at `now`, and how her sends of it went down.
+/// at `now`.
 struct Weighing {
     i64 now = 0;
     double half_life_days = 0;
-    Rewards rewards;
 };
 
 /// Up to `count` stickers sampled without replacement, weighted by
-/// (heat + 1) * 2 * reward_mean, so popular ones come up more and ones whose
-/// sends went down badly less (a sticker never judged counts its heat alone).
+/// heat + 1, so popular ones come up more.
 std::vector<store::Sticker> sample(std::vector<store::Sticker> pool, usize count, std::mt19937 &rng, const Weighing &weighing = {});
 
 /// What a sticker is embedded as: its tags and description.

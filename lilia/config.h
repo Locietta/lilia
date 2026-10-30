@@ -256,9 +256,6 @@ struct FeedbackConfig {
     usize min_rows_group = 80;
     usize min_positives = 10;
     usize refit_every = 20;
-    /// Sticker search boost: reward_weight * 6 * (m - 0.5), m the Beta mean of
-    /// her sends of it going down well; at most ±3 * reward_weight.
-    double reward_weight = 0.02;
 };
 
 /// A web search service.

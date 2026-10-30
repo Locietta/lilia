@@ -256,23 +256,6 @@ void test_sample() {
     for (int i = 0; i < 300; ++i) popular += sticker::sample(pool, 1, rng).front().id == 3;
     // Weight 41 against 9 others of weight 2: about 70% of single picks.
     require(popular > 150, "hot means picked often");
-    // Sends of sticker 3 went down badly every time: mean 1/10, a fifth of its weight.
-    const sticker::Weighing weighing{.rewards = {{3, {.judged = 8, .welcomed = 0}}}};
-    popular = 0;
-    for (int i = 0; i < 300; ++i) popular += sticker::sample(pool, 1, rng, weighing).front().id == 3;
-    // Weight 8.2 against 18: about 31%.
-    require(popular > 60 && popular < 130, "a sticker that goes down badly comes up less");
-}
-
-void test_rewards() {
-    const sticker::Rewards rewards{{7, {.judged = 2, .welcomed = 2}}, {8, {.judged = 3, .welcomed = 0}}};
-    require(sticker::reward_mean(rewards, 9) == 0.5, "never judged: even odds");
-    require(std::abs(sticker::reward_mean(rewards, 7) - 0.75) < 1e-12 && std::abs(sticker::reward_mean(rewards, 8) - 0.2) < 1e-12,
-            "the mean of the Beta(1, 1) posterior");
-    require(sticker::reward_boost(0.5, 0.02) == 0 && std::abs(sticker::reward_boost(1, 0.02) - 0.06) < 1e-12 &&
-                std::abs(sticker::reward_boost(0, 0.02) + 0.06) < 1e-12,
-            "a boost within ±0.06 at the default weight");
-    require(std::abs(sticker::reward_boost(0.75, 0.02) - 0.03) < 1e-12, "two good sends of two: +0.03");
 }
 
 void test_finding() {
@@ -393,7 +376,6 @@ int main() {
         test_parse_tagging();
         test_urls();
         test_sample();
-        test_rewards();
         test_finding();
         test_resend();
         test_store_and_pool();

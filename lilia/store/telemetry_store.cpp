@@ -240,21 +240,6 @@ Result<std::vector<AddresseeModel>> Store::addressee_models() {
     return out;
 }
 
-Result<std::map<i64, StickerReward>> Store::sticker_rewards() {
-    // Derived each time: a message judged again replaces its effect.
-    auto statement = database.prepare("SELECT sticker_id, COUNT(*), SUM(reward > 0) FROM reply_effects "
-                                      "WHERE kind = 'sticker' AND sticker_id != 0 GROUP BY sticker_id");
-    if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
-    std::map<i64, StickerReward> out;
-    for (;;) {
-        auto row = statement->step();
-        if (row.has_error()) return lighter::outcome_error(std::move(row).error());
-        if (!*row) break;
-        out[statement->column_int(0)] = {.judged = statement->column_int(1), .welcomed = statement->column_int(2)};
-    }
-    return out;
-}
-
 Result<void> Store::add_llm_call(const LlmCall &call) {
     auto statement = database.prepare("INSERT INTO llm_calls (time, chat_type, chat_id, model, input_tokens, output_tokens, "
                                       "cache_read_tokens, cache_write_tokens, stop, request_id, error, purpose) "

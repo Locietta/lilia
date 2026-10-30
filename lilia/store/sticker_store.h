@@ -48,13 +48,6 @@ struct Sticker {
 /// heat_time (not grown when `now` is earlier; 0 days: no decay).
 double current_heat(const Sticker &sticker, i64 now, double half_life_days);
 
-/// How her sends of a sticker went down, from its reply_effects: sends
-/// judged, and those with a positive reward.
-struct StickerReward {
-    i64 judged = 0;
-    i64 welcomed = 0;
-};
-
 /// An anonymised snippet of a chat a sticker turned up in; `own` when lilia
 /// sent it.
 struct StickerEvidence {

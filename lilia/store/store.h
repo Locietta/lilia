@@ -72,9 +72,6 @@ struct Store {
     Result<std::vector<ReplyEffect>> reply_effects(const ChatKey &chat, i64 since);
     Result<void> save_addressee_model(const AddresseeModel &model);
     Result<std::vector<AddresseeModel>> addressee_models();
-    /// The reward of every sticker she has sent and had judged, by id.
-    Result<std::map<i64, StickerReward>> sticker_rewards();
-
     /// Input plus output tokens of the calls at or after `since` (unix
     /// seconds): all of them, those made for chats (group and private), or
     /// the background ones (learning, sticker tagging).

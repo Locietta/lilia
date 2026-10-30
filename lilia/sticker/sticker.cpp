@@ -102,20 +102,11 @@ std::vector<std::string> sticker_urls(const onebot::Message &message) {
     return urls;
 }
 
-double reward_mean(const Rewards &rewards, i64 sticker_id) {
-    const auto it = rewards.find(sticker_id);
-    if (it == rewards.end()) return 0.5;
-    return static_cast<double>(1 + it->second.welcomed) / static_cast<double>(2 + it->second.judged);
-}
-
-double reward_boost(double mean, double weight) { return weight * 6 * (mean - 0.5); }
-
 std::vector<store::Sticker> sample(std::vector<store::Sticker> pool, usize count, std::mt19937 &rng, const Weighing &weighing) {
     std::vector<store::Sticker> picked;
     std::vector<double> weights;
     for (const auto &sticker : pool) {
-        weights.push_back((store::current_heat(sticker, weighing.now, weighing.half_life_days) + 1) * 2 *
-                          reward_mean(weighing.rewards, sticker.id));
+        weights.push_back(store::current_heat(sticker, weighing.now, weighing.half_life_days) + 1);
     }
     while (picked.size() < count && picked.size() < pool.size()) {
         std::discrete_distribution<usize> pick(weights.begin(), weights.end());
