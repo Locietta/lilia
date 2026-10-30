@@ -191,7 +191,13 @@ Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vecto
         // words, which the split would take for breaks.
         const auto casual = tighten_spacing(first_lines(reply, std::numeric_limits<usize>::max()));
 
-        segments = add_typos(split_segments(casual, r->rng), settings.typos, r->rng);
+        auto names = settings.aliases;
+        names.push_back(settings.name);
+        names.push_back(info.self_name);
+        names.push_back(r->self.nickname);
+        if (auto known = r->store.sender_names(chat); known.has_value()) names.insert(names.end(), known->begin(), known->end());
+        for (const auto &line : log_lines) names.push_back(line.sender_name);
+        segments = add_typos(split_segments(casual, r->rng), settings.typos, r->rng, names);
         if (segments.size() > k_max_pieces) {
             segments.clear();
             for (auto &whole : whole_message(casual)) segments.push_back({.text = std::move(whole)});

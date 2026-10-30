@@ -27,13 +27,15 @@ struct Typoed {
 /// create_typo_sentence: each word may become a homophone word
 /// (word_replace_rate), else each of its characters a homophone character
 /// (error_rate, lowered inside longer words), favouring frequent ones. Half
-/// the time a correction is offered for one of the typos.
-Typoed make_typos(std::string_view sentence, const TypoConfig &config, std::mt19937 &rng);
+/// the time a correction is offered for one of the typos. Words overlapping
+/// any exact name substring are preserved.
+Typoed make_typos(std::string_view sentence, const TypoConfig &config, std::mt19937 &rng, const std::vector<std::string> &names = {});
 
 /// _apply_response_post_processing: typos for each segment; when there is a
 /// correction, half the time the mistyped segment goes out followed by the
 /// correction (quoting it), otherwise the segment goes out clean.
-std::vector<Segment> add_typos(std::vector<Segment> segments, const TypoConfig &config, std::mt19937 &rng);
+std::vector<Segment> add_typos(std::vector<Segment> segments, const TypoConfig &config, std::mt19937 &rng,
+                               const std::vector<std::string> &names = {});
 
 /// The TONE3 reading MaiBot uses for `c` (pypinyin's first reading); `c`
 /// itself when it has none.

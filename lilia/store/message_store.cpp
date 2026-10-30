@@ -100,6 +100,22 @@ Result<std::optional<StoredMessage>> Store::message(const ChatKey &chat, i64 mes
     return std::optional<StoredMessage>(detail::read_message(*statement, chat));
 }
 
+Result<std::vector<std::string>> Store::sender_names(const ChatKey &chat) {
+    auto statement =
+        database.prepare("SELECT DISTINCT sender_name FROM messages WHERE chat_type = ?1 AND chat_id = ?2 AND sender_name != ''");
+    if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
+    statement->bind(1, chat.type);
+    statement->bind(2, chat.id);
+    std::vector<std::string> names;
+    for (;;) {
+        auto row = statement->step();
+        if (row.has_error()) return lighter::outcome_error(std::move(row).error());
+        if (!*row) break;
+        names.push_back(statement->column_text(0));
+    }
+    return names;
+}
+
 Result<std::string> Store::sender_name(const ChatKey &chat, i64 user_id) {
     auto statement = database.prepare("SELECT sender_name FROM messages WHERE chat_type = ?1 AND chat_id = ?2 AND sender_id = ?3 "
                                       "ORDER BY id DESC LIMIT 1");

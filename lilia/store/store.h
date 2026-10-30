@@ -41,6 +41,8 @@ struct Store {
     /// The name `user_id` had on their newest stored message in `chat`;
     /// empty when they have none.
     Result<std::string> sender_name(const ChatKey &chat, i64 user_id);
+    /// Display names/cards observed in this chat, including older names.
+    Result<std::vector<std::string>> sender_names(const ChatKey &chat);
 
     Result<void> add_llm_call(const LlmCall &call);
 

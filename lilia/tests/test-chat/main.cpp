@@ -539,6 +539,15 @@ void test_bubbles() {
 }
 
 /// Expected candidates come from MaiBot's ChineseTypoGenerator.
+void test_typo_names() {
+    const TypoConfig always{.error_rate = 1.0, .tone_error_rate = 0.0, .word_replace_rate = 1.0};
+    std::mt19937 rng(1);
+    require(chat::make_typos("事实", always, rng).text == "适时", "the name contains a typo-eligible word");
+    require(chat::make_typos("小事实", always, rng, {"小事实"}).text == "小事实", "a name spanning words stays intact");
+    const auto split = chat::add_typos({{"事", ""}, {"实", ""}}, always, rng, {"事实"});
+    require(split.size() == 2 && split[0].text == "事" && split[1].text == "实", "a name stays intact across split bubbles");
+}
+
 void test_typos() {
     require(chat::reading_of(U'做') == "zuo4" && chat::readings_of("银行") == std::vector<std::string>({"yin2", "hang2"}),
             "readings, in context for dictionary words");
@@ -676,6 +685,7 @@ int main() {
         test_bot_reference();
         test_typing_clock();
         test_bubbles();
+        test_typo_names();
         test_typos();
         test_clean_reply();
         {

@@ -224,7 +224,7 @@ std::vector<std::string> word_homophones(std::string_view word, double min_freq)
     return out;
 }
 
-Typoed make_typos(std::string_view sentence, const TypoConfig &config, std::mt19937 &rng) {
+Typoed make_typos(std::string_view sentence, const TypoConfig &config, std::mt19937 &rng, const std::vector<std::string> &names) {
     std::uniform_real_distribution<double> chance(0.0, 1.0);
     std::string result;
     std::vector<std::pair<std::string, std::string>> word_typos; ///< (typo, right)
@@ -239,7 +239,20 @@ Typoed make_typos(std::string_view sentence, const TypoConfig &config, std::mt19
         if (chance(rng) >= replacement_probability(char_frequency(c), char_frequency(typo))) return std::nullopt;
         return typo;
     };
+    std::vector<bool> protected_bytes(sentence.size());
+    for (const auto &name : names) {
+        if (name.empty()) continue;
+        for (usize at = sentence.find(name); at != std::string_view::npos; at = sentence.find(name, at + 1))
+            std::fill(protected_bytes.begin() + at, protected_bytes.begin() + at + name.size(), true);
+    }
+    usize offset = 0;
     for (const auto word : learn::cut(sentence)) {
+        const usize start = offset;
+        offset += word.size();
+        if (std::any_of(protected_bytes.begin() + start, protected_bytes.begin() + offset, [](bool b) { return b; })) {
+            result += word;
+            continue;
+        }
         const auto chars = learn::utf8_chars(word);
         if (std::ranges::none_of(chars, [](const learn::Utf8Char &c) { return is_han(c.cp); })) {
             result += word;
@@ -276,12 +289,34 @@ Typoed make_typos(std::string_view sentence, const TypoConfig &config, std::mt19
     return {.text = std::move(result), .correction = std::move(correction)};
 }
 
-std::vector<Segment> add_typos(std::vector<Segment> segments, const TypoConfig &config, std::mt19937 &rng) {
+std::vector<Segment> add_typos(std::vector<Segment> segments, const TypoConfig &config, std::mt19937 &rng,
+                               const std::vector<std::string> &names) {
     if (!config.enabled) return segments;
     std::uniform_real_distribution<double> chance(0.0, 1.0);
     std::vector<Segment> out;
+    // Reassemble boundaries so even the rare single-character split protects names.
+    std::string joined;
+    for (const auto &segment : segments) joined += segment.text + segment.separator;
+    std::vector<bool> protected_bytes(joined.size());
+    for (const auto &name : names) {
+        if (name.empty()) continue;
+        for (usize at = joined.find(name); at != std::string::npos; at = joined.find(name, at + 1))
+            std::fill(protected_bytes.begin() + at, protected_bytes.begin() + at + name.size(), true);
+    }
+    usize offset = 0;
     for (auto &segment : segments) {
-        auto typoed = make_typos(segment.text, config, rng);
+        std::vector<std::string> protected_parts = names;
+        for (usize i = 0; i < segment.text.size();) {
+            if (!protected_bytes[offset + i]) {
+                ++i;
+                continue;
+            }
+            const auto start = i;
+            while (i < segment.text.size() && protected_bytes[offset + i]) ++i;
+            protected_parts.push_back(segment.text.substr(start, i - start));
+        }
+        offset += segment.text.size() + segment.separator.size();
+        auto typoed = make_typos(segment.text, config, rng, protected_parts);
         if (typoed.correction.empty()) {
             out.push_back({.text = std::move(typoed.text), .separator = std::move(segment.separator)});
         } else if (chance(rng) < 0.5) {
