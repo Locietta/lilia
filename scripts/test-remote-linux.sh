@@ -58,7 +58,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$ci_root/logs" "$ci_root/pixi" "$ci_root/worktrees"
+mkdir -p "$ci_root/logs" "$ci_root/worktrees"
 exec 9>"$ci_root/test.lock"
 if ! flock -n 9; then
     echo "Another remote Linux test is active; waiting for its build lock."
@@ -81,9 +81,10 @@ rsync \
     "$incoming_root/" \
     "$source_root/"
 
-if [[ ! -e "$source_root/.pixi" ]]; then
-    ln -s "$ci_root/pixi" "$source_root/.pixi"
-fi
+# One environment per mode: pixi pins an environment to the path it was
+# created through, so a directory shared by both worktrees counts as moved.
+mkdir -p "$ci_root/pixi-$mode"
+ln -sfn "$ci_root/pixi-$mode" "$source_root/.pixi"
 
 if ! command -v pixi >/dev/null; then
     echo "test-remote-linux: pixi is not available on the remote PATH" >&2
