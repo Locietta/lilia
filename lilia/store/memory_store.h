@@ -25,9 +25,8 @@ struct MemoryChunk {
     std::string search_text;
 };
 
-/// Kinds of chat summary: every `summary_messages` messages, what is new and
-/// worth keeping (searched); and what the planner's log window dropped, whole
-/// enough to pick the talk up again (shown and recalled).
+/// Legacy rolling summaries remain searchable; window summaries preserve
+/// departing context for search, the prompt prefix and automatic recall.
 inline constexpr std::string_view k_rolling_summary = "rolling";
 inline constexpr std::string_view k_window_summary = "window";
 

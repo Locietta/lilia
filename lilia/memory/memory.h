@@ -53,12 +53,7 @@ struct FactRequest {
 /// "对芒果过敏；住在杭州": facts about TA, newest first, joined.
 std::string render_facts(const std::vector<store::PersonFact> &facts, bool with_ids = false);
 
-// Chat summaries, two kinds. Rolling summaries (MaiBot's incremental chat
-// summary): every `summary_messages` messages of a chat get one summary of
-// what is new and worth keeping, seeing the previous ones; they are
-// searchable. Window summaries (MaiBot's mid-term memory): what the model's
-// log window drops is summarised whole, with recall cues; the newest few lead
-// the model's log, and an older one comes back when its cues match the chat.
+// Window summaries preserve departing context; legacy rolling summaries remain searchable.
 
 /// Window summaries shown ahead of the model's log. MaiBot keeps the newest
 /// 10 in its history too, but hides them from the model and only recalls.
@@ -115,10 +110,6 @@ struct Memory {
     /// in their own private chat), up to `limit`: the newest few plus the closest
     /// to `context` when there are more, rendered with render_facts().
     lighter::Task<std::string> person_notes(i64 person_id, store::ChatKey chat, std::string context, usize limit);
-
-    /// Summarizes the next `summary_messages` messages of `chat` if that many
-    /// are waiting (called by index()). Needs `summarizer`.
-    lighter::Task<> summarize(store::ChatKey chat);
 
     /// Before (or once) the model's window of `chat` moves past
     /// `through_row`: one window summary of the lines up to it that no window

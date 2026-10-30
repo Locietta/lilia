@@ -196,8 +196,6 @@ struct MemoryConfig {
     /// different facts ("学吉他" vs "学钢琴") ~0.75. Similarities shift with the
     /// model; re-measure this and the scores below when changing it.
     double duplicate_fact_score = 0.82;
-    /// Messages per rolling summary (0 turns summaries off).
-    usize summary_messages = 36;
     /// Recall: the last messages compared against window summary cues, and
     /// the similarity that brings a summary back (measured on rolling
     /// summaries' cues; window summaries' may want another).

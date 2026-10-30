@@ -127,7 +127,6 @@ Task<> Memory::index(store::ChatKey chat) {
             log::info("memory: indexed {} chunk(s) of {}:{}{}", stored, chat.type, chat.id,
                       missing ? std::format(" ({} not embedded yet)", missing) : "");
         }
-        co_await summarize(chat);
         // A full scan means more history is waiting (the first backfill).
         more = messages->size() == k_scan_messages && !chunks.empty();
         if (const auto it = std::ranges::find(again, chat); it != again.end()) {

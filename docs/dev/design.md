@@ -206,9 +206,10 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     Database tables retain their historical names. Schema 21 records each call
     in `llm_calls.purpose`; old rows keep an empty value. `planner` means a
     chat turn, retained for continuity. Other purposes are `search`, `digest`,
-    `rolling_summary`, `window_summary`, `learning`, `review`, `jargon`,
+    `window_summary`, `learning`, `review`, `jargon`,
     `jargon_inference`, `jargon_word_inference`, `jargon_compare`,
-    `sticker_tagging`, `sticker_usage` and `hindsight`.
+    `sticker_tagging`, `sticker_usage` and `hindsight`. Legacy calls may have
+    purpose `rolling_summary`.
   - `delivery` sends replies the way MaiBot does (2026-10-10).
     - Casual replies are split at "，,。;", spaces and newlines, then
       neighbours merge at random. `typos` swaps in a homophone now and then
@@ -376,10 +377,11 @@ asks every configured engine and prints what each found.
      Explicit updates and deletions require the exact source chat; updates
      preserve scope. `Memory::person_notes` retrieves older facts semantically
      when a person has more than `facts_per_person` facts.
-   - Rolling summaries cover indexed batches and are searched by
-     `search_history`, alongside window summaries and raw chunks. Window summaries cover departing context and supply
-     the cached prefix and automatic recall. Store reads require the kind
-     explicitly; both kinds still run.
+   - Window summaries cover departing context, supply the cached prefix and
+     automatic recall, and are searched by `search_history` alongside raw chunks
+     and legacy rolling summaries. Rolling summaries are no longer generated;
+     existing rows remain readable and searchable. Store reads require the kind
+     explicitly.
    - Then: ranking by recency and use.
 3. **lilia's own style.**
    - Expression learning (done 2026-10-07, `learn/`). Every group the
