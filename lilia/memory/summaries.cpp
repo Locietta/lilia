@@ -154,11 +154,11 @@ Task<bool> Memory::write_summary(store::ChatKey chat, std::string_view kind, std
 Task<> Memory::summarize(store::ChatKey chat) {
     if (!summarizer || config.summary_messages == 0) co_return;
     for (;;) {
-        auto last = store.last_summary_row(chat);
+        auto last = store.last_summary_row(chat, store::k_rolling_summary);
         if (last.has_error()) co_return;
         auto messages = store.messages_after(chat, *last, config.summary_messages);
         if (messages.has_error() || messages->size() < config.summary_messages) co_return;
-        auto previous = store.summaries(chat, 2);
+        auto previous = store.summaries(chat, 2, store::k_rolling_summary);
         const auto prompt = chat::fill_template({reinterpret_cast<const char *>(xmake::summary_md.data()), xmake::summary_md.size()},
                                                 {{"name", self_name}});
         if (!co_await write_summary(chat, store::k_rolling_summary, prompt,

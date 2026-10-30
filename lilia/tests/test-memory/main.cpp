@@ -155,17 +155,17 @@ void test_summaries() {
         require(db->add_summary({.chat = chat, .first_row = last - 9, .last_row = last, .summary = std::to_string(last)}).has_value(),
                 "add summary");
     }
-    require(*db->last_summary_row(chat) == 30, "last summarized row");
-    auto newest = db->summaries(chat, 2);
+    require(*db->last_summary_row(chat, store::k_rolling_summary) == 30, "last summarized row");
+    auto newest = db->summaries(chat, 2, store::k_rolling_summary);
     require(newest.has_value() && newest->size() == 2 && newest->front().summary == "20" && newest->back().summary == "30",
             "the newest summaries, oldest first");
-    require(db->summaries(chat, 0)->size() == 3 && db->all_summaries()->size() == 3, "0 lists all");
+    require(db->summaries(chat, 0, store::k_rolling_summary)->size() == 3 && db->all_summaries()->size() == 3, "0 lists all");
     require(db->add_summary({.chat = chat, .first_row = 31, .last_row = 40, .summary = "w", .kind = std::string(store::k_window_summary)})
                 .has_value(),
             "add a window summary");
-    require(*db->last_summary_row(chat) == 30 && *db->last_summary_row(chat, store::k_window_summary) == 40 &&
-                db->summaries(chat, 0)->size() == 3 && db->summaries(chat, 0, store::k_window_summary)->front().summary == "w" &&
-                db->all_summaries()->size() == 4,
+    require(*db->last_summary_row(chat, store::k_rolling_summary) == 30 && *db->last_summary_row(chat, store::k_window_summary) == 40 &&
+                db->summaries(chat, 0, store::k_rolling_summary)->size() == 3 &&
+                db->summaries(chat, 0, store::k_window_summary)->front().summary == "w" && db->all_summaries()->size() == 4,
             "each kind keeps its own rows");
 }
 

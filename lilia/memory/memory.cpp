@@ -154,7 +154,7 @@ Task<std::vector<Hit>> Memory::search(store::ChatKey chat, std::string query) {
         documents.push_back({.id = chunk.id, .texts = {chunk.search_text}, .lexical = chunk.search_text, .boost = recency(chunk.end_time)});
     }
     // Summaries compete with raw chunks; they cover more ground per hit.
-    if (auto summaries = store.summaries(chat, 0); summaries.has_value()) {
+    if (auto summaries = store.summaries(chat, 0, store::k_rolling_summary); summaries.has_value()) {
         for (const auto &summary : *summaries) {
             if (summary.summary.empty()) continue;
             auto texts = summary_texts(summary);

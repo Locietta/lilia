@@ -167,10 +167,10 @@ struct Store {
     Result<void> add_summary(const ChatSummary &summary);
 
     /// The last message row covered by summaries of `chat` of `kind` (0: none).
-    Result<i64> last_summary_row(const ChatKey &chat, std::string_view kind = k_rolling_summary);
+    Result<i64> last_summary_row(const ChatKey &chat, std::string_view kind);
 
     /// Summaries of `chat` of `kind`, oldest first; `limit` > 0 keeps only the newest.
-    Result<std::vector<ChatSummary>> summaries(const ChatKey &chat, usize limit, std::string_view kind = k_rolling_summary);
+    Result<std::vector<ChatSummary>> summaries(const ChatKey &chat, usize limit, std::string_view kind);
 
     /// Every summary of every chat, of either kind.
     Result<std::vector<ChatSummary>> all_summaries();
