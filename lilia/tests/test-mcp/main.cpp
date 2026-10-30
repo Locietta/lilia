@@ -98,6 +98,8 @@ Task<> run(std::string executable) {
         responder.self = {.user_id = 10001, .nickname = "lilia"};
         responder.now = [] { return 1791032700; };
         usize sent = 0;
+        // Unseeded, the random split now and then sends 收到 as 收 and 到.
+        responder.rng.seed(1);
         responder.outbox = [&](const store::ChatKey &, onebot::Message) -> Task<std::optional<i64>> {
             ++sent;
             co_return 900 + sent;
@@ -140,7 +142,7 @@ Task<> run(std::string executable) {
                               .message = {onebot::text_segment("lilia hi")}});
             co_await responder.run_turn({.type = "group", .id = 555});
             require(turn == 3 || receipt_seen, "turn receives MCP receipt");
-            require(sent == static_cast<usize>(turn + 1), "turn still sends reply");
+            require(sent == static_cast<usize>(turn + 1), std::format("turn {} still sends reply (sent {})", turn, sent));
         }
         auto filtered = std::ranges::find_if(listed, [](const auto &t) { return t.definition.name == "mcp__filtered__echo"; });
         mcp::Budget budget;
