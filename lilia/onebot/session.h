@@ -37,7 +37,7 @@ struct SessionOptions {
     std::string access_token;
     std::chrono::milliseconds action_timeout{30'000};
     /// Treat the connection as dead after this long without any frame.
-    /// NapCat sends a heartbeat every 30s by default.
+    /// SnowLuma sends a heartbeat every 30s by default.
     std::chrono::milliseconds idle_timeout{95'000};
 };
 
@@ -72,7 +72,7 @@ struct Session : std::enable_shared_from_this<Session> {
 };
 
 /// Up to `count` of a group's newest messages, oldest first, paged through
-/// get_group_msg_history; fewer when NapCat fails (logged).
+/// get_group_msg_history; fewer when OneBot server fails (logged).
 lighter::Task<std::vector<MessageEvent>> group_history(std::shared_ptr<Session> session, i64 group, usize count);
 
 /// Classifies one incoming frame. Exposed for tests.

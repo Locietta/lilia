@@ -73,7 +73,8 @@ constexpr auto k_readonly_actions = std::to_array<ActionEntry>({
         .name = "get_group_msg_history",
         .category = "message",
         .summary = "获取群历史消息记录",
-        .params_hint = R"({"group_id": 群号(可选,默认当前群), "message_seq": 起始序号(可选), "count": 获取条数(可选,默认20)})",
+        .params_hint =
+            R"({"group_id": 群号(可选,默认当前群), "message_id": 起始消息ID(可选), "reverse_order": true, "count": 获取条数(可选,默认20)})",
         .group_scoped = true,
         .message_scoped = false,
     },
@@ -150,7 +151,7 @@ constexpr auto k_readonly_actions = std::to_array<ActionEntry>({
         .message_scoped = false,
     },
     {
-        .name = "get_GroupFileSystemInfo",
+        .name = "get_group_file_system_info",
         .category = "file",
         .summary = "获取群文件系统空间与限制信息",
         .params_hint = R"({"group_id": 群号(可选,默认当前群)})",
@@ -208,7 +209,7 @@ constexpr auto k_readonly_actions = std::to_array<ActionEntry>({
     {
         .name = "get_version_info",
         .category = "system",
-        .summary = "获取协议端（NapCat）版本信息",
+        .summary = "获取协议端版本信息",
         .params_hint = R"({})",
         .group_scoped = false,
         .message_scoped = false,

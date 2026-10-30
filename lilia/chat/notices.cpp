@@ -173,7 +173,7 @@ void Responder::notice(const onebot::NoticeEvent &notice) {
                       lifted   ? std::format("{}解除了{}的禁言", operator_name(), person(this, chat, notice.user_id)) :
                                  std::format("{}把{}禁言了{}", operator_name(), person(this, chat, notice.user_id),
                                              duration_text(notice.duration.value_or(0))));
-    } else if (type == "group_msg_emoji_like" && notice.message_id && notice.is_add.value_or(true)) {
+    } else if (type == "group_msg_emoji_like" && notice.message_id && notice.is_add.value_or(notice.sub_type != "remove")) {
         record_notice(this, chat, notice.time,
                       std::format("{}给{}贴了{}", person(this, chat, notice.user_id), message_ref(this, chat, *notice.message_id),
                                   reaction_faces(notice.likes)));

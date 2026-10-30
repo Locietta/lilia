@@ -171,7 +171,7 @@ std::string response(std::string_view echo, std::string_view data) {
            std::string(echo) + R"("})";
 }
 
-lighter::Task<> fake_napcat(lighter::Tcp::Acceptor listener) {
+lighter::Task<> fake_onebot(lighter::Tcp::Acceptor listener) {
     auto peer = co_await FakeWsPeer::accept(listener);
     listener = {};
     require(peer.has_header("Authorization: Bearer token-123"), "access token must be sent as a bearer header");
@@ -191,6 +191,20 @@ lighter::Task<> fake_napcat(lighter::Tcp::Acceptor listener) {
     auto unsupported = parse_request(co_await peer.read_text());
     co_await peer.send_text(R"({"status":"failed","retcode":1404,"data":null,"message":"不支持的Api","wording":"不支持的Api","echo":")" +
                             unsupported.echo + R"("})");
+
+    // SnowLuma v2.2.1 extended.ts: message_id/reverse_order, inclusive anchor;
+    // message-actions.ts returns sanitized events in ascending sequence order.
+    auto history = parse_request(co_await peer.read_text());
+    require(history.action == "get_group_msg_history", "history action");
+    co_await peer.send_text(response(
+        history.echo,
+        R"({"messages":[{"message_id":-12,"time":100,"message_type":"group","group_id":7,"message":[]},{"message_id":13,"time":100,"message_type":"group","group_id":7,"message":[]}]})"));
+    history = parse_request(co_await peer.read_text());
+    require(history.params["message_id"].get<i64>() == -12 && history.params["reverse_order"].get<bool>(),
+            "SnowLuma paging uses the oldest message id and reverse_order");
+    co_await peer.send_text(response(
+        history.echo,
+        R"({"messages":[{"message_id":-11,"time":99,"message_type":"group","group_id":7,"message":[]},{"message_id":-12,"time":100,"message_type":"group","group_id":7,"message":[]}]})"));
 
     // Never answered: the close must fail it.
     std::ignore = parse_request(co_await peer.read_text());
@@ -231,6 +245,10 @@ lighter::Task<> client(i32 port, Observed &observed) {
     require(failed.has_error() && failed.error().kind == OneBotErrorKind::ACTION_FAILED && failed.error().retcode == 1404,
             "a failed status must surface as ACTION_FAILED with its retcode");
 
+    auto history = co_await group_history(session, 7, 3);
+    require(history.size() == 3 && history[0].message_id == -11 && history[1].message_id == -12 && history[2].message_id == 13,
+            "history pages back, deduplicates the anchor and preserves same-second sequence order");
+
     auto orphaned = co_await session->call("get_status", "{}");
     require(orphaned.has_error() && orphaned.error().kind == OneBotErrorKind::DISCONNECTED,
             "a pending call must fail with DISCONNECTED when the connection closes");
@@ -246,7 +264,7 @@ void test_session() {
     require(static_cast<bool>(port), "listener port");
 
     Observed observed;
-    auto server_task = fake_napcat(std::move(*listener));
+    auto server_task = fake_onebot(std::move(*listener));
     auto client_task = client(*port, observed);
     loop.schedule(server_task);
     loop.schedule(client_task);
@@ -300,7 +318,7 @@ void test_action_catalog() {
     require(std::ranges::any_of(msg_search, [](const ActionEntry *e) { return e->name == "get_msg"; }), "search get_msg");
 
     const auto fs_search = search_readonly_actions("get_group_file_system_info");
-    require(!fs_search.empty() && fs_search[0]->name == "get_GroupFileSystemInfo", "search snake_case get_group_file_system_info");
+    require(!fs_search.empty() && fs_search[0]->name == "get_group_file_system_info", "search snake_case get_group_file_system_info");
 
     const auto essence_search = search_readonly_actions("精华");
     require(!essence_search.empty() && essence_search[0]->name == "get_essence_msg_list", "search 精华");

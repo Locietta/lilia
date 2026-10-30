@@ -238,6 +238,19 @@ Task<> test_mutes_and_notices() {
         {.time = h.clock, .notice_type = "notify", .sub_type = "poke", .group_id = k_group, .user_id = 20001, .target_id = 20004});
     h.responder->notice({.time = h.clock, .notice_type = "group_increase", .group_id = k_group, .user_id = 30003});
     h.responder->notice({.time = h.clock, .notice_type = "group_recall", .group_id = 999, .message_id = 1});
+    // SnowLuma v2.2.1 to-notice.ts uses sub_type, with no is_add field.
+    onebot::NoticeEvent removed;
+    require(
+        !glz::read<
+            onebot::k_read_opts
+        >(removed,
+          R"({"notice_type":"group_msg_emoji_like","sub_type":"remove","group_id":7,"user_id":20002,"operator_id":20002,"message_id":1,"message_seq":42,"likes":[{"emoji_id":"76","count":0}]})"),
+        "SnowLuma reaction removal");
+    removed.group_id = k_group;
+    removed.time = h.clock;
+    const auto before_removal = h.notices();
+    h.responder->notice(removed);
+    require(h.notices() == before_removal, "removing a reaction does not log an added reaction");
     const auto lines = h.notices();
     require(lines == std::vector<std::string>{"管理把lilia禁言了10分钟", "管理解除了lilia的禁言", "20002给小明的「今晚打吗」贴了[赞]",
                                               "小明戳了戳管理", "30003加入了群聊"},

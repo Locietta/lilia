@@ -1,7 +1,7 @@
 # lilia
 
-A QQ group chat companion for a small group of friends. lilia talks to a NapCat
-(OneBot 11) instance over a loopback websocket, keeps a local SQLite log of the
+A QQ group chat companion for a small group of friends. lilia talks to a OneBot 11
+server (deployed with SnowLuma) over a loopback websocket, keeps a local SQLite log of the
 chats it is allowed in, and answers through an Anthropic-compatible model
 endpoint (DeepSeek by default) when someone @-mentions it, replies to it or
 calls it by name.
@@ -16,7 +16,7 @@ Set `LIGHTER_SOURCE_DIR` to build against a local lighter checkout.
 ```powershell
 pixi run configure     # releasedbg
 pixi run build
-pixi run test-all      # unit tests + end-to-end test (fake NapCat + fake model)
+pixi run test-all      # unit tests + end-to-end test (fake OneBot server + fake model)
 pixi run test-remote-linux --host cachy            # same on Linux
 pixi run test-remote-linux-sanitize --host cachy   # ASan/UBSan
 ```

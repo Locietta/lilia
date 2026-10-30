@@ -10,6 +10,7 @@
 
 #include <lighter/async/io/loop.h>
 
+#include <lilia/archive/archiver.h>
 #include <lilia/onebot/message.h>
 #include <lilia/sticker/sticker.h>
 #include <lilia/store/store.h>
@@ -20,6 +21,27 @@ namespace {
 
 using namespace lilia;
 using lilia::test::require;
+
+void test_snowluma_market_face() {
+    // SnowLuma v2.2.1 event-converter/element-codecs.ts, mface.toSegment.
+    onebot::Message message;
+    require(
+        !glz::read_json(
+            message,
+            R"([{"type":"image","data":{"file":"ab-abcdef.gif","url":"https://gxh.vip.qq.com/club/item/parcel/item/ab/abcdef/raw300.gif","summary":"[开心]","sub_type":0,"emoji_id":"abcdef","emoji_package_id":42,"key":"test-key"}}])"),
+        "market face payload");
+    require(onebot::is_sticker(message.front()) && onebot::render_plain(message) == "[表情: 开心]" &&
+                onebot::render_plain(message, {{0, "开心的猫"}}) == "[表情: 开心的猫]",
+            "market face renders as a sticker without double brackets");
+    require(archive::collect_media(message).front().kind == archive::MediaKind::STICKER && sticker::sticker_urls(message).size() == 1,
+            "market face is archived and learned as a sticker");
+    const auto again = sticker::resend_segment(message);
+    require(again && again->type == "image" && onebot::data_string(*again, "emoji_id") == "abcdef" &&
+                onebot::data_integer(*again, "emoji_package_id") == 42 && onebot::data_string(*again, "key") == "test-key",
+            "resending preserves market-face identity");
+    message.front().data["summary"] = "开心";
+    require(onebot::render_plain(message) == "[表情: 开心]", "unwrapped summaries also work");
+}
 
 void test_usage_helpers() {
     using sticker::ContextLine;
@@ -367,6 +389,7 @@ void test_store_and_pool() {
 
 int main() {
     try {
+        test_snowluma_market_face();
         test_parse_tagging();
         test_urls();
         test_sample();

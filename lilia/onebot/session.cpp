@@ -280,8 +280,7 @@ struct HistoryPage {
 
 } // namespace
 
-// With `message_seq` (a message id) NapCat pages forward from that message
-// unless `reverseOrder` is set, which pages back up to it.
+// SnowLuma anchors on a message id; reverse_order includes it and older messages.
 Task<std::vector<MessageEvent>> group_history(std::shared_ptr<Session> session, i64 group, usize count) {
     constexpr usize k_page = 500;
     std::vector<MessageEvent> collected;
@@ -289,7 +288,7 @@ Task<std::vector<MessageEvent>> group_history(std::shared_ptr<Session> session, 
     std::optional<i64> anchor;
     while (collected.size() < count) {
         auto params = std::format(R"({{"group_id":{},"count":{})", group, std::min(k_page, count - collected.size() + 1));
-        if (anchor) params += std::format(R"(,"message_seq":{},"reverseOrder":true)", *anchor);
+        if (anchor) params += std::format(R"(,"message_id":{},"reverse_order":true)", *anchor);
         params += "}";
         auto data = co_await session->call("get_group_msg_history", std::move(params));
         if (data.has_error()) {
@@ -306,7 +305,7 @@ Task<std::vector<MessageEvent>> group_history(std::shared_ptr<Session> session, 
             if (seen.insert(message.message_id).second) older.push_back(std::move(message));
         }
         if (older.empty()) break;
-        std::ranges::sort(older, {}, &MessageEvent::time);
+        std::ranges::stable_sort(older, {}, &MessageEvent::time);
         anchor = older.front().message_id;
         collected.insert(collected.begin(), std::make_move_iterator(older.begin()), std::make_move_iterator(older.end()));
     }

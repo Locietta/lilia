@@ -14,12 +14,15 @@ namespace lilia::onebot {
 /// The text a recalled message is stored with (its segments are kept).
 inline constexpr std::string_view k_recalled_text = "[已撤回]";
 
-/// Reads a segment data field as text. NapCat sends ids sometimes as JSON
+/// Reads a segment data field as text. Servers send ids sometimes as JSON
 /// strings and sometimes as numbers; numbers come back as integer text.
 std::optional<std::string> data_string(const Segment &segment, std::string_view key);
 
 /// Same, parsed as an integer id.
 std::optional<i64> data_integer(const Segment &segment, std::string_view key);
+
+/// Emoji-panel images and market faces, including SnowLuma image-shaped faces.
+bool is_sticker(const Segment &segment);
 
 Segment text_segment(std::string text);
 Segment at_segment(i64 user_id);
@@ -52,8 +55,7 @@ std::string_view face_name(i64 id);
 /// nothing readable is in it.
 std::string render_card(std::string_view card_json);
 
-/// The inline nodes of a forward segment (NapCat sends them with
-/// parseMultMsg); null when it carries only an id.
+/// The inline nodes of a forward segment; null when it carries only an id.
 const glz::generic_i64 *forward_nodes(const Segment &segment);
 
 /// A preview of forwarded nodes, as sent inline or by get_forward_msg

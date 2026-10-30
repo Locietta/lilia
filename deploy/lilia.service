@@ -1,7 +1,7 @@
 [Unit]
 Description=lilia QQ bot
-Wants=network-online.target napcat.service
-After=network-online.target napcat.service
+Wants=network-online.target snowluma.service
+After=network-online.target snowluma.service
 ConditionPathExists=%h/.config/lilia/config.json
 
 [Service]

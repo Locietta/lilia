@@ -46,7 +46,7 @@ struct Tagged {
 /// follow the format.
 std::optional<Tagged> parse_tagging(std::string_view answer);
 
-/// Download URLs of the sticker segments (images with sub_type 1, mface).
+/// Download URLs of the sticker segments (emoji-panel images and market faces).
 std::vector<std::string> sticker_urls(const onebot::Message &message);
 
 /// The rewards of stickers by id (Store::sticker_rewards).

@@ -1,4 +1,4 @@
-"""End-to-end test: the real lilia binary against a fake NapCat (OneBot 11
+"""End-to-end test: the real lilia binary against a fake OneBot server (OneBot 11
 forward websocket) and a fake Anthropic-compatible model endpoint.
 
 Scenario:
@@ -6,7 +6,7 @@ Scenario:
   2. An @-mention in a group that is not allow-listed is ignored entirely.
   3. An @-mention in the allowed group produces exactly one model call and one
      quoted send_group_msg reply.
-  4. The fake NapCat drops the connection; lilia reconnects and identifies again.
+  4. The fake OneBot server drops the connection; lilia reconnects and identifies again.
 Afterwards the SQLite database must hold the trigger, the bot's own reply and
 one llm_calls row, and nothing from the ignored group.
 """
@@ -464,7 +464,7 @@ def group_event(group_id, message_id, text, segments=None):
     )
 
 
-class FakeNapCat:
+class FakeOneBot:
     def __init__(self, media_port):
         self.media_port = media_port
         self.port = None
@@ -632,7 +632,7 @@ class FakeNapCat:
 
     def start(self):
         threading.Thread(target=lambda: asyncio.run(self.main()), daemon=True).start()
-        assert self.ready.wait(10), "fake NapCat did not start"
+        assert self.ready.wait(10), "fake OneBot server did not start"
 
     def shutdown(self):
         if self.loop and self.stop:
@@ -643,8 +643,8 @@ class FakeNapCat:
 
 def test_reply_and_reconnect(tmp_path):
     model, model_state = start_model_server()
-    napcat = FakeNapCat(model.server_port)
-    napcat.start()
+    onebot = FakeOneBot(model.server_port)
+    onebot.start()
 
     data_dir = tmp_path / "data"
     qq_dir = tmp_path / "qq"
@@ -656,7 +656,7 @@ def test_reply_and_reconnect(tmp_path):
         json.dumps(
             {
                 "onebot": {
-                    "port": napcat.port,
+                    "port": onebot.port,
                     "access_token": "$LILIA_TEST_ONEBOT_TOKEN",
                 },
                 "model": {
@@ -711,16 +711,16 @@ def test_reply_and_reconnect(tmp_path):
             stderr=subprocess.STDOUT,
         )
         try:
-            reconnected = napcat.reconnected.wait(45)
+            reconnected = onebot.reconnected.wait(45)
         finally:
             process.terminate()
             process.wait(20)
-            napcat.shutdown()
+            onebot.shutdown()
             model.shutdown()
 
     output = log_path.read_text(encoding="utf-8", errors="replace")
     assert reconnected, f"lilia did not reconnect\n{output}"
-    assert not napcat.errors, f"{napcat.errors}\n{output}"
+    assert not onebot.errors, f"{onebot.errors}\n{output}"
     assert not model_state["errors"], model_state["errors"]
 
     def offered(body):
@@ -832,7 +832,7 @@ def test_reply_and_reconnect(tmp_path):
     )
     assert "魔王(20002)→她: @lilia" in log, "an @ of her is marked on the line"
     assert "魔王(20002): [已撤回]" in log, "a recalled line is shown as recalled"
-    assert napcat.member_requests[0]["params"] == {
+    assert onebot.member_requests[0]["params"] == {
         "group_id": GROUP,
         "user_id": SELF_ID,
         "no_cache": True,
@@ -845,8 +845,8 @@ def test_reply_and_reconnect(tmp_path):
     texts = "".join(b.get("text", "") for b in last["content"] if b["type"] == "text")
     assert "你好呀" in texts and "打个招呼" in texts and "别理我" not in texts
     assert "测试群" in last["content"][-1]["text"], "where she is comes with the note"
-    assert len(napcat.sent) == 1
-    params = napcat.sent[0]["params"]
+    assert len(onebot.sent) == 1
+    params = onebot.sent[0]["params"]
     assert params["group_id"] == GROUP
     assert params["message"] == [{"type": "text", "data": {"text": "fake reply"}}], (
         "no quote; narration, speaker label, Markdown and the final period are dropped"
@@ -933,7 +933,7 @@ def test_reply_and_reconnect(tmp_path):
     ], media
     assert (data_dir / media[0][6]).read_bytes() == PNG_BYTES
     assert (data_dir / media[1][6]).read_bytes() == VOICE_BYTES
-    assert napcat.file_requests[0]["params"] == {"file": "voice.amr"}
+    assert onebot.file_requests[0]["params"] == {"file": "voice.amr"}
     assert model_state["gets"] == ["/img.png"], "only allowed-group media is fetched"
 
 

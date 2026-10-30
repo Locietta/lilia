@@ -33,7 +33,7 @@
 namespace lilia::chat {
 
 /// Turns OneBot events into stored messages and replies. Lives for the whole
-/// process; sessions come and go as NapCat reconnects.
+/// process; sessions come and go as OneBot server reconnects.
 ///
 /// A turn: every batch of new messages gets one; after the burst settles
 /// (at once when she is called), the planner works in rounds, as MaiBot's does. Each round it

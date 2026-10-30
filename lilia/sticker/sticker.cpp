@@ -92,8 +92,7 @@ std::optional<Tagged> parse_tagging(std::string_view answer) {
 std::vector<std::string> sticker_urls(const onebot::Message &message) {
     std::vector<std::string> urls;
     for (const auto &segment : message) {
-        const bool sticker =
-            segment.type == "mface" || (segment.type == "image" && onebot::data_integer(segment, "sub_type").value_or(0) == 1);
+        const bool sticker = onebot::is_sticker(segment);
         if (!sticker) continue;
         if (auto url = onebot::data_string(segment, "url"); url && (url->starts_with("http://") || url->starts_with("https://"))) {
             urls.push_back(*std::move(url));
@@ -207,8 +206,8 @@ std::string render_candidates(const std::vector<store::Sticker> &candidates, i64
 std::optional<onebot::Segment> resend_segment(const onebot::Message &message) {
     if (message.size() != 1) return std::nullopt;
     const auto &segment = message.front();
-    if (segment.type == "mface") return segment;
-    if (segment.type != "image" || onebot::data_integer(segment, "sub_type").value_or(0) != 1) return std::nullopt;
+    if (!onebot::is_sticker(segment)) return std::nullopt;
+    if (segment.type == "mface" || !onebot::data_string(segment, "emoji_id").value_or("").empty()) return segment;
     const auto url = onebot::data_string(segment, "url");
     if (!url || !(url->starts_with("http://") || url->starts_with("https://"))) return std::nullopt;
     onebot::Segment again{.type = "image"};

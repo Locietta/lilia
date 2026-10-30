@@ -6,7 +6,7 @@ experiments are in [conversation-quality.md](conversation-quality.md).
 ## Shape (milestone 1)
 
 ```text
-NapCat (Podman, OneBot 11 ws server on 127.0.0.1:3001)
+SnowLuma (Podman, OneBot 11 ws server on 127.0.0.1:3001)
    │  forward websocket, Authorization: Bearer
    ▼
 net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::Client (or opencode::) ── model API
@@ -21,12 +21,12 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
   - Actions are JSON requests tagged with an `echo`; responses complete the
     matching pending call.
   - `run()` reads frames until the connection dies (or no frame arrives for
-    95 s, since NapCat sends a heartbeat every 30 s), then fails every pending
+    95 s, since SnowLuma sends a heartbeat every 30 s), then fails every pending
     call with `DISCONNECTED`.
   - Segments keep their data as `glz::generic_i64`, so ids stay exact and
     unknown segment types survive.
   - `onebot/catalog.*` (2026-10-26) keeps a curated allow-list of 20 read-only
-    OneBot 11 and NapCat actions (message, forward, history and essence queries,
+    OneBot 11 actions and server extensions (message, forward, history and essence queries,
     group/member/honor/notice/file info, stranger/friend/group lists, connection
     status), resolves unicode emoji or QQ face names to `emoji_id` for
     `set_msg_emoji_like`, and summarises raw action payloads into bounded text
@@ -283,7 +283,7 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       the calls, but cannot be relied on to be offered. A hit is no faster
       than a miss through the gateway: this saves money, not time.
   - `lilia replay <chat.jsonl>` runs the same ingest and turn code on a
-    recorded or synthetic log without NapCat and prints every decision;
+    recorded or synthetic log without a OneBot server and prints every decision;
     `scripts/replay-remote.sh` runs it on cachy with the live keys. A
     recorded line carries the message as QQ sent it, anonymised (2026-10-19:
     before, an export script rendered it to text and lost quotes, @s and
@@ -303,7 +303,7 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
   - **Why:** the QQ client cache on the host is pruned after a few days, and
     Tencent's download links expire.
   - **Sources, in order:** the segment's `url`; a container `path` mapped
-    through NapCat's bind mount; `get_group_file_url`; `get_file`.
+    through the protocol container's bind mount; `get_group_file_url`; `get_file`.
   - **Bookkeeping:** content addressing deduplicates files. The extension
     comes from magic bytes, and each segment gets a row in the `media` table,
     including failures and `too_large` (default cap 50 MB).

@@ -89,7 +89,7 @@ Task<> identify(std::shared_ptr<onebot::Session> session, chat::Responder &respo
         session->close();
         co_return;
     }
-    log::info("connected to NapCat as {} ({})", login->nickname, login->user_id);
+    log::info("connected to OneBot server as {} ({})", login->nickname, login->user_id);
     responder.attach(std::move(session), *std::move(login));
 }
 

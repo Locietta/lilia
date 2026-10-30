@@ -33,7 +33,7 @@ struct MediaRecord {
     std::string path;   ///< relative to the data directory; empty unless stored
     i64 bytes = 0;
     std::string name;   ///< original file name, when known
-    std::string source; ///< url or napcat path the bytes came from
+    std::string source; ///< url or OneBot container path the bytes came from
     std::string error;
     i64 time = 0;
     /// What a vision model saw in an image or sticker; empty otherwise.

@@ -21,7 +21,7 @@
 namespace lilia::archive {
 
 // Keeps the media of allowed chats permanently. The QQ client's own cache is
-// pruned after a few days (deployment: napcat-cleanup.timer) and Tencent's
+// pruned after a few days and Tencent's
 // download links expire, so lilia copies pictures, stickers, voice, video and
 // files into <data_dir>/media as soon as a message arrives.
 
@@ -40,8 +40,8 @@ struct MediaRef {
     usize segment_index = 0;
     MediaKind kind = MediaKind::IMAGE;
     std::string url;     ///< direct http(s) download, when present
-    std::string path;    ///< absolute path inside the NapCat container, when present
-    std::string file;    ///< NapCat file identifier for get_file
+    std::string path;    ///< absolute path inside the OneBot server container, when present
+    std::string file;    ///< OneBot server file identifier for get_file
     std::string file_id; ///< group file id for get_group_file_url
     std::string name;    ///< original file name, when known
 };
@@ -56,7 +56,7 @@ bool needs_enrichment(const onebot::Message &message, bool media);
 /// name and then to a per-kind default.
 std::string detect_extension(std::string_view bytes, MediaKind kind, std::string_view name);
 
-/// Maps a path inside the NapCat container to the bind-mounted host path.
+/// Maps a path inside the OneBot server container to the bind-mounted host path.
 /// nullopt when the path is outside the shared QQ data directory.
 std::optional<std::filesystem::path> map_container_path(std::string_view container_path, const ArchiveConfig &config);
 

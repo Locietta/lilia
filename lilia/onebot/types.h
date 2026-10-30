@@ -15,11 +15,10 @@ namespace lilia::onebot {
 
 using namespace lighter::types;
 
-// OneBot 11 wire vocabulary as NapCat sends it with
-// `messagePostFormat: "array"`. Segments stay generic so unknown segment
+// OneBot 11 wire vocabulary with array-format messages. Segments stay generic so unknown segment
 // types survive a round trip; typed helpers live in message.h.
 
-/// NapCat adds fields freely; never fail on keys we do not model.
+/// Servers may add fields; never fail on keys we do not model.
 inline constexpr lighter::codec::json::Opts k_read_opts{{.null_terminated = false, .error_on_unknown_keys = false}};
 
 /// Segment data keeps integers exact (generic_i64) because ids such as
@@ -82,7 +81,7 @@ struct NoticeEvent {
     std::optional<i64> operator_id;
     std::optional<i64> sender_id;
     std::optional<i64> duration;
-    /// [{"emoji_id": "76", "count": 1}, ...]; kept generic, NapCat varies the id type.
+    /// [{"emoji_id": "76", "count": 1}, ...]; kept generic for numeric or string ids.
     std::optional<glz::generic_i64> likes;
     std::optional<bool> is_add;
 };

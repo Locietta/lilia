@@ -82,7 +82,7 @@ std::string card_text(const glz::generic &object, std::string_view key, bool enc
 std::string bracketed(std::string_view label, std::optional<std::string> summary) {
     std::string out = "[";
     out += label;
-    // NapCat wraps sticker summaries in brackets already, e.g. "[动画表情]".
+    // Sticker summaries may already be bracketed, e.g. "[动画表情]".
     if (summary && !summary->empty() && *summary != "[" + std::string(label) + "]") {
         std::string_view inner = *summary;
         if (inner.starts_with('[') && inner.ends_with(']')) inner = inner.substr(1, inner.size() - 2);
@@ -115,6 +115,11 @@ std::optional<i64> data_integer(const Segment &segment, std::string_view key) {
     const auto [end, ec] = std::from_chars(text->data(), text->data() + text->size(), value);
     if (ec != std::errc{} || end != text->data() + text->size()) return std::nullopt;
     return value;
+}
+
+bool is_sticker(const Segment &segment) {
+    return segment.type == "mface" || (segment.type == "image" && (data_integer(segment, "sub_type").value_or(0) == 1 ||
+                                                                   !data_string(segment, "emoji_id").value_or("").empty()));
 }
 
 Segment text_segment(std::string text) {
@@ -214,7 +219,7 @@ std::string render_forward(const glz::generic_i64 &nodes) {
     for (const auto &node : list->get_array()) {
         if (shown == k_forward_nodes || out.size() >= k_forward_bytes) break;
         if (!node.is_object()) continue;
-        // NapCat nodes are messages (sender + message); go-cqhttp-style ones
+        // Forward nodes may be messages (sender + message); go-cqhttp-style ones
         // carry nickname + content.
         std::string name;
         if (const auto *sender = find_field(node, "sender")) {
@@ -257,7 +262,7 @@ std::string render_plain(const Message &message, const std::map<usize, std::stri
         const auto &type = segment.type;
         const auto described = descriptions.find(index);
         if (described != descriptions.end() && (type == "image" || type == "mface")) {
-            const bool sticker = type == "mface" || data_integer(segment, "sub_type").value_or(0) == 1;
+            const bool sticker = is_sticker(segment);
             out += std::string(sticker ? "[表情: " : "[图片: ") + described->second + "]";
             continue;
         }
@@ -276,7 +281,7 @@ std::string render_plain(const Message &message, const std::map<usize, std::stri
             continue;
         } else if (type == "image") {
             // sub_type 1 marks a sticker sent from the emoji panel.
-            const bool sticker = data_integer(segment, "sub_type").value_or(0) == 1;
+            const bool sticker = is_sticker(segment);
             out += bracketed(sticker ? "表情" : "图片", data_string(segment, "summary"));
         } else if (type == "mface") {
             out += bracketed("表情", data_string(segment, "summary"));

@@ -103,7 +103,7 @@ Task<FetchResult> read_container_file(const Archiver &archiver, std::string cont
         if (file) co_await lighter::yield();
     }
     if (file.bad()) co_return lighter::outcome_error(FetchError{.detail = "cannot read " + host->string()});
-    co_return Fetched{.bytes = std::move(bytes), .source = "napcat:" + container_path};
+    co_return Fetched{.bytes = std::move(bytes), .source = "onebot:" + container_path};
 }
 
 template <typename T>
@@ -228,7 +228,7 @@ struct SlotGuard {
     lighter::Semaphore *slots;
 };
 
-/// The nodes of a forward NapCat sent by id only, through get_forward_msg,
+/// The nodes of a forward sent by id only, through get_forward_msg,
 /// rendered as a preview; empty when they cannot be had.
 Task<std::string> fetch_forward(const std::shared_ptr<onebot::Session> &session, const onebot::Segment &segment) {
     const auto id = onebot::data_string(segment, "id");
@@ -278,7 +278,7 @@ std::vector<MediaRef> collect_media(const onebot::Message &message) {
         const auto field = [&segment](std::string_view key) { return onebot::data_string(segment, key).value_or(""); };
         MediaRef ref{.segment_index = i, .url = field("url"), .path = field("path"), .file = field("file")};
         if (segment.type == "image") {
-            ref.kind = onebot::data_integer(segment, "sub_type").value_or(0) == 1 ? MediaKind::STICKER : MediaKind::IMAGE;
+            ref.kind = onebot::is_sticker(segment) ? MediaKind::STICKER : MediaKind::IMAGE;
             ref.name = ref.file;
         } else if (segment.type == "mface") {
             ref.kind = MediaKind::STICKER;

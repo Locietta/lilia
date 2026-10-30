@@ -42,7 +42,7 @@ provider::Provider make_judge(const ModelConfig &model);
 provider::Provider make_summarizer(const ModelConfig &model);
 
 /// Feeds a JSONL chat log through the real gate, planner and writer (no
-/// NapCat, in-memory store, no delays) and prints every decision. Each line:
+/// OneBot server, in-memory store, no delays) and prints every decision. Each line:
 ///   {"t": 12, "uid": 2001, "name": "小明", "text": "@莉莉娅 在吗"}
 /// `t` is seconds from the start. "@name" at the start of `text`, where name
 /// is lilia's name, an alias or `nickname`, becomes a mention.
@@ -105,7 +105,7 @@ i64 self_id_of(store::Store &store, const std::vector<i64> &groups);
 /// batches of `learning.batch_messages` and prints what it would learn.
 lighter::Task<int> run_learn(Config config, std::filesystem::path log);
 
-/// Learns from the groups' recent history, fetched once from NapCat over a
+/// Learns from the groups' recent history, fetched once from the OneBot server over a
 /// second (read-only) connection into the live database: up to `count`
 /// newest messages per group (`groups` empty: every group the account is
 /// in), skipping excluded groups and the stretch already learned (live or by

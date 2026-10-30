@@ -15,7 +15,7 @@ namespace lilia {
 using namespace lighter::types;
 
 struct OneBotConfig {
-    std::string host = "127.0.0.1"; ///< numeric address of NapCat's websocket server
+    std::string host = "127.0.0.1"; ///< numeric address of the OneBot websocket server
     i32 port = 3001;
     std::string path = "/";
     std::string access_token; ///< secret; usually "$LILIA_ONEBOT_TOKEN"
@@ -188,10 +188,10 @@ struct ArchiveConfig {
     /// Copy media of allowed chats into <data_dir>/media.
     bool enabled = true;
     u64 max_file_bytes = 50ull * 1024 * 1024;
-    /// NapCat's QQ data directory inside its container and where that
+    /// The OneBot server's QQ data directory inside its container and where that
     /// directory is bind-mounted on the host (paths from get_file are mapped).
     std::string container_qq_dir = "/app/.config/QQ";
-    std::string host_qq_dir = "~/services/napcat/qq";
+    std::string host_qq_dir = "~/services/snowluma/qq-config/QQ";
 };
 
 struct LearningConfig {

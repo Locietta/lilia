@@ -2,7 +2,7 @@
 // rejected so typos surface at startup (`lilia --check-config`).
 {
   "onebot": {
-    // NapCat's OneBot 11 websocket server, published on loopback only.
+    // OneBot 11 websocket server, published on loopback only.
     "host": "127.0.0.1",
     "port": 3001,
     "access_token": "$LILIA_ONEBOT_TOKEN"
@@ -60,9 +60,9 @@
     // Media of allowed chats is copied into <data_dir>/media and kept forever.
     "enabled": true,
     "max_file_bytes": 52428800,
-    // NapCat's QQ data dir inside its container, and its host bind mount.
+    // The OneBot server's QQ data dir inside its container, and its host bind mount.
     "container_qq_dir": "/app/.config/QQ",
-    "host_qq_dir": "~/services/napcat/qq"
+    "host_qq_dir": "~/services/snowluma/qq-config/QQ"
   },
   "log_level": "info"
 }

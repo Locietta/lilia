@@ -18,7 +18,7 @@ namespace lilia::net {
 using namespace lighter::types;
 
 // Minimal RFC 6455 client for plain ws:// endpoints on a trusted network
-// (NapCat's OneBot server on loopback). There is no TLS and no extension
+// (the OneBot server on loopback). There is no TLS and no extension
 // negotiation; host names must be numeric because lighter::Tcp does not
 // resolve names.
 
