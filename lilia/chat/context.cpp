@@ -224,7 +224,7 @@ provider::History build_digest_history(std::string_view query, const std::vector
 std::string_view search_rule(bool enabled) {
     if (!enabled) return "";
     return "- 有人提到具体的新闻、发布、事件、数据或者说法，她不确定真假、不了解细节，或者被问到要查才知道的事（天气、价格、时间、"
-           "最新消息）时，先用 web_search 查一下，看到结果再决定怎么回。纯闲聊、接梗不要查。\n";
+           "最新消息）时，先用 search_web 查一下，看到结果再决定怎么回。纯闲聊、接梗不要查。\n";
 }
 
 std::string strip_markdown(std::string_view text) {
