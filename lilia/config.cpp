@@ -69,12 +69,12 @@ void expand_paths(Config &config) {
 /// Every secret setting, with its name for error messages.
 std::vector<std::pair<std::string *, std::string>> secret_fields(Config &config) {
     std::vector<std::pair<std::string *, std::string>> fields{
-        {&config.onebot.access_token, "onebot.access_token"},     {&config.model.api_key, "model.api_key"},
-        {&config.model.writer_api_key, "model.writer_api_key"},   {&config.model.planner_api_key, "model.planner_api_key"},
+        {&config.onebot.access_token, "onebot.access_token"},
+        {&config.model.api_key, "model.api_key"},
+        {&config.model.chat_api_key, "model.chat_api_key"},
         {&config.search.hosted.api_key, "search.hosted.api_key"},
     };
-    for (auto &fallback : config.model.writer_fallbacks) fields.emplace_back(&fallback.api_key, "model.writer_fallbacks.api_key");
-    for (auto &fallback : config.model.planner_fallbacks) fields.emplace_back(&fallback.api_key, "model.planner_fallbacks.api_key");
+    for (auto &fallback : config.model.fallbacks) fields.emplace_back(&fallback.api_key, "model.fallbacks.api_key");
     for (auto &fallback : config.model.helper_fallbacks) fields.emplace_back(&fallback.api_key, "model.helper_fallbacks.api_key");
     for (auto &engine : config.search.engines) fields.emplace_back(&engine.api_key, "search.engines." + engine.kind + ".api_key");
     return fields;
@@ -107,9 +107,8 @@ Result<Config> parse_config(std::string_view text) {
     const auto known_fallbacks = [&](const std::vector<ModelFallback> &fallbacks) {
         return std::ranges::all_of(fallbacks, [&](const ModelFallback &f) { return known_provider(f.provider); });
     };
-    if (!known_provider(model.provider) || !known_provider(model.writer_provider) || !known_provider(model.planner_provider) ||
-        !known_fallbacks(model.writer_fallbacks) || !known_fallbacks(model.planner_fallbacks) || !known_fallbacks(model.helper_fallbacks) ||
-        !known_provider(config.search.hosted.provider)) {
+    if (!known_provider(model.provider) || (!model.chat_provider.empty() && !known_provider(model.chat_provider)) ||
+        !known_fallbacks(model.fallbacks) || !known_fallbacks(model.helper_fallbacks) || !known_provider(config.search.hosted.provider)) {
         return lighter::outcome_error(Error::config("model providers must be \"anthropic\" or \"opencode\""));
     }
     for (const auto &engine : config.search.engines) {

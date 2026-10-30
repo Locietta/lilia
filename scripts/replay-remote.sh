@@ -2,7 +2,7 @@
 # Runs `lilia replay` from the remote test tree (pixi run test-remote-linux
 # builds it) with the live config and secrets, so API keys never leave the
 # host. Usage: replay-remote.sh <log.jsonl relative to the repo> [persona.md]
-# LILIA_REPLAY_CONFIG selects another config (e.g. a different writer model).
+# LILIA_REPLAY_CONFIG selects another config (e.g. a different chat model).
 set -euo pipefail
 tree="$HOME/.cache/lilia-ci/worktrees/normal"
 binary=$(ls -t "$tree"/build/linux/x86_64/*/lilia | head -1)

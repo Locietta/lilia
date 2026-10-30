@@ -99,9 +99,7 @@ def text_block(index, text):
     ]
 
 
-BROKEN_WRITER = "broken-writer"
 BROKEN_PLANNER = "broken-planner"
-WRITER_TIMEOUT = 2
 
 
 def start_model_server():
@@ -153,8 +151,8 @@ def start_model_server():
                 state["errors"].append(str(error))
                 self.send_error(500, str(error))
                 return
-            if body.get("model") in (BROKEN_WRITER, BROKEN_PLANNER):
-                # The primary writer or planner is down; lilia must fall back.
+            if body.get("model") == BROKEN_PLANNER:
+                # The primary chat model is down; lilia must fall back.
                 error = json.dumps(
                     {
                         "type": "error",
@@ -181,7 +179,7 @@ def start_model_server():
                     "record_jargon", {"items": [{"content": "这也行", "source": "2"}]}
                 )
             else:
-                data = writer_answer()
+                raise AssertionError("unexpected model request without tools")
             self.send_response(200)
             self.send_header("content-type", "text/event-stream")
             self.send_header("request-id", "req_test")
@@ -248,7 +246,7 @@ def planner_answer(body):
                 "quote": False,
                 "style": "short",
                 "search": False,
-                "intent": "打个招呼",
+                "text": "fake reply",
             },
         )
     return sse(
@@ -373,63 +371,6 @@ def tool_answer(name, arguments):
             ),
             ("content_block_stop", {"type": "content_block_stop", "index": 0}),
             *message_end("tool_use", 4),
-        ]
-    )
-
-
-def writer_answer():
-    """Narration, a server-side search, then the answer."""
-    return sse(
-        [
-            message_start(10),
-            *text_block(0, "我搜一下。"),
-            (
-                "content_block_start",
-                {
-                    "type": "content_block_start",
-                    "index": 1,
-                    "content_block": {
-                        "type": "server_tool_use",
-                        "id": "srvtoolu_1",
-                        "name": "web_search",
-                        "input": {},
-                    },
-                },
-            ),
-            (
-                "content_block_delta",
-                {
-                    "type": "content_block_delta",
-                    "index": 1,
-                    "delta": {
-                        "type": "input_json_delta",
-                        "partial_json": '{"query": "minecraft"}',
-                    },
-                },
-            ),
-            ("content_block_stop", {"type": "content_block_stop", "index": 1}),
-            (
-                "content_block_start",
-                {
-                    "type": "content_block_start",
-                    "index": 2,
-                    "content_block": {
-                        "type": "web_search_tool_result",
-                        "tool_use_id": "srvtoolu_1",
-                        "content": [
-                            {
-                                "type": "web_search_result",
-                                "url": "https://minecraft.wiki/",
-                                "title": "Minecraft Wiki",
-                                "encrypted_content": "x",
-                            }
-                        ],
-                    },
-                },
-            ),
-            ("content_block_stop", {"type": "content_block_stop", "index": 2}),
-            *text_block(3, "莉莉娅：**fake** reply。"),
-            *message_end("end_turn", 12),
         ]
     )
 
@@ -661,26 +602,15 @@ def test_reply_and_reconnect(tmp_path):
                 },
                 "model": {
                     "base_url": f"http://127.0.0.1:{model.server_port}",
-                    "model": BROKEN_WRITER,
-                    # The fallbacks stand in for OpenCode: same server, its route.
-                    "writer_fallbacks": [
+                    "model": BROKEN_PLANNER,
+                    "fallbacks": [
                         {
                             "model": "fake-model",
                             "base_url": f"http://127.0.0.1:{model.server_port}",
                             "provider": "opencode",
                         }
                     ],
-                    "planner_model": BROKEN_PLANNER,
-                    "planner_fallbacks": [
-                        {
-                            "model": "fake-model",
-                            "base_url": f"http://127.0.0.1:{model.server_port}",
-                            "provider": "opencode",
-                        }
-                    ],
-                    "planner_writes": False,
                     "helper_model": "fake-model",
-                    "writer_timeout_seconds": WRITER_TIMEOUT,
                     "api_key": "$LILIA_TEST_KEY",
                 },
                 "chat": {
@@ -759,23 +689,17 @@ def test_reply_and_reconnect(tmp_path):
     ), reviewed
     learned_from = learners[0]["messages"][-1]["content"][0]["text"]
     assert learned_from == "1. 群友1: 别理我\n2. 群友1: 笑死 这也行", learned_from
-    assert len(turns) == 4, (
-        "a planner round, the broken writer, its fallback, and the round after the reply"
-    )
-    # Both planner fallbacks and the writer fallback went the OpenCode way,
+    assert len(turns) == 2, "a chat round and the round after the reply"
+    # Chat fallbacks went through OpenCode,
     # each with the group's conversation id: a hash, not the group number.
     session = "lilia-" + hashlib.sha1(f"group:{GROUP}".encode()).hexdigest()[:16]
     assert [(m, s) for m, s, _ in model_state["opencode"]] == [
         ("fake-model", session)
-    ] * 3, model_state["opencode"]
+    ] * 2, model_state["opencode"]
     assert all(ua.startswith("lilia/") for _, _, ua in model_state["opencode"]), (
         "lilia names herself"
     )
-    planner, broken, writer, follow_up = turns
-    assert broken["model"] == BROKEN_WRITER and writer["model"] == "fake-model"
-    assert broken["messages"] == writer["messages"], (
-        "the fallback gets the same request"
-    )
+    planner, follow_up = turns
     assert [tool["name"] for tool in planner["tools"]] == [
         "reply",
         "find_expressions",
@@ -837,14 +761,6 @@ def test_reply_and_reconnect(tmp_path):
         "user_id": SELF_ID,
         "no_cache": True,
     }, "she asks for her own card"
-    assert "tools" not in writer, "no search unless the planner asks for it"
-    assert "莉莉娅" in writer["system"] and "测试群" not in writer["system"], (
-        "the writer's system prompt is the same in every chat"
-    )
-    last = writer["messages"][-1]
-    texts = "".join(b.get("text", "") for b in last["content"] if b["type"] == "text")
-    assert "你好呀" in texts and "打个招呼" in texts and "别理我" not in texts
-    assert "测试群" in last["content"][-1]["text"], "where she is comes with the note"
     assert len(onebot.sent) == 1
     params = onebot.sent[0]["params"]
     assert params["group_id"] == GROUP
@@ -888,13 +804,10 @@ def test_reply_and_reconnect(tmp_path):
         # The model column is what the response reports; the fake says fake-model.
         (GROUP, BROKEN_PLANNER, 0, 0, 1),
         (GROUP, "fake-model", 5, 3, 0),
-        (GROUP, BROKEN_WRITER, 0, 0, 1),
-        (GROUP, "fake-model", 10, 12, 0),
         (GROUP, BROKEN_PLANNER, 0, 0, 1),
         (GROUP, "fake-model", 5, 3, 0),
     ], (
-        "failed planner, planner fallback, failed writer, fallback writer, "
-        "failed planner, planner fallback",
+        "failed chat model, fallback, failed planner, planner fallback",
         calls,
     )
 
@@ -949,8 +862,7 @@ def test_probe_db(tmp_path):
                 "model": {
                     "base_url": f"http://127.0.0.1:{model.server_port}",
                     "model": "fake-model",
-                    "planner_model": "fake-model",
-                    "planner_writes": False,
+                    "model": "fake-model",
                     "helper_model": "fake-model",
                     "api_key": "$LILIA_TEST_KEY",
                 },
@@ -1098,8 +1010,7 @@ def test_replay_segments(tmp_path):
                 "model": {
                     "base_url": f"http://127.0.0.1:{model.server_port}",
                     "model": "fake-model",
-                    "planner_model": "fake-model",
-                    "planner_writes": False,
+                    "model": "fake-model",
                     "helper_model": "fake-model",
                     "api_key": "$LILIA_TEST_KEY",
                 },

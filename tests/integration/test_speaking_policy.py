@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import eval_speaking_policy as policy
 
 
-def planner_ok(ms: int = 12, purpose: str = "planner") -> str:
+def chat_ok(ms: int = 12, purpose: str = "chat") -> str:
     return (
         f"[info] {purpose} call for group:1 in {ms} ms: "
         "10 in / 2 out / 0 cache read / 0 cache write tokens\n"
@@ -41,7 +41,7 @@ def test_valid_silent_probe_is_valid() -> None:
     result = policy.evaluate_output(
         returncode=0,
         stdout=silent_stdout(),
-        stderr=planner_ok(12),
+        stderr=chat_ok(12),
         scenario="dyad-1",
         expect_line=4,
         expect={"speak": False, "to_her": "other"},
@@ -51,7 +51,7 @@ def test_valid_silent_probe_is_valid() -> None:
     assert result["to_her"] is None
     assert result["decision_error"] is None
     assert result["model_ms"] == 12
-    assert result["planner_calls"] == 1
+    assert result["chat_calls"] == 1
     assert result["invalid_reason"] is None
 
 
@@ -59,7 +59,7 @@ def test_valid_spoken_probe_is_valid() -> None:
     result = policy.evaluate_output(
         returncode=0,
         stdout=spoke_stdout(),
-        stderr=planner_ok(),
+        stderr=chat_ok(),
         scenario="dyad-1",
         expect_line=4,
         expect={"speak": True, "to_her": "her"},
@@ -71,7 +71,7 @@ def test_valid_spoken_probe_is_valid() -> None:
 
 
 def test_provider_failure_is_invalid_even_when_probe_says_silent() -> None:
-    stderr = "[error] planner call for group:1 failed after 5 ms: timeout\n"
+    stderr = "[error] chat call for group:1 failed after 5 ms: timeout\n"
     result = policy.evaluate_output(
         returncode=0,
         stdout=silent_stdout(),
@@ -82,42 +82,10 @@ def test_provider_failure_is_invalid_even_when_probe_says_silent() -> None:
     )
     assert result["status"] == "invalid"
     assert "service failure" in result["invalid_reason"]
-    assert "no successful planner call" in result["invalid_reason"]
+    assert "no successful chat call" in result["invalid_reason"]
 
 
-def test_writer_failure_after_successful_planner_is_invalid() -> None:
-    stderr = planner_ok() + (
-        "[error] writer call for group:1 failed after 9 ms: bad gateway\n"
-    )
-    result = policy.evaluate_output(
-        returncode=0,
-        stdout=spoke_stdout(),
-        stderr=stderr,
-        scenario="dyad-1",
-        expect_line=4,
-        expect={"speak": True, "to_her": "her"},
-    )
-    assert result["status"] == "invalid"
-    assert "service failure" in result["invalid_reason"]
-
-
-def test_selector_failure_after_successful_planner_is_invalid() -> None:
-    stderr = planner_ok() + (
-        "[error] select call for group:1 failed after 9 ms: overloaded\n"
-    )
-    result = policy.evaluate_output(
-        returncode=0,
-        stdout=spoke_stdout(),
-        stderr=stderr,
-        scenario="dyad-1",
-        expect_line=4,
-        expect={"speak": True, "to_her": "her"},
-    )
-    assert result["status"] == "invalid"
-    assert "service failure" in result["invalid_reason"]
-
-
-def test_exit_code_zero_without_successful_planner_log_is_invalid() -> None:
+def test_exit_code_zero_without_successful_chat_log_is_invalid() -> None:
     result = policy.evaluate_output(
         returncode=0,
         stdout=silent_stdout(),
@@ -127,14 +95,14 @@ def test_exit_code_zero_without_successful_planner_log_is_invalid() -> None:
         expect={"speak": False, "to_her": "other"},
     )
     assert result["status"] == "invalid"
-    assert result["invalid_reason"] == "no successful planner call log"
+    assert result["invalid_reason"] == "no successful chat call log"
 
 
 def test_nonzero_exit_is_invalid_even_with_good_output() -> None:
     result = policy.evaluate_output(
         returncode=1,
         stdout=silent_stdout(),
-        stderr=planner_ok(),
+        stderr=chat_ok(),
         scenario="dyad-1",
         expect_line=4,
         expect={"speak": False, "to_her": "other"},
@@ -194,7 +162,7 @@ def test_malformed_or_duplicate_output_is_invalid(stdout: str, reason: str) -> N
     result = policy.evaluate_output(
         returncode=0,
         stdout=stdout,
-        stderr=planner_ok(),
+        stderr=chat_ok(),
         scenario="dyad-1",
         expect_line=4,
         expect={"speak": False, "to_her": "other"},
@@ -212,7 +180,7 @@ def test_probe_substring_inside_reply_is_not_a_second_line() -> None:
     result = policy.evaluate_output(
         returncode=0,
         stdout=stdout,
-        stderr=planner_ok(),
+        stderr=chat_ok(),
         scenario="dyad-1",
         expect_line=4,
         expect={"speak": False, "to_her": "other"},
@@ -252,7 +220,7 @@ def make_result(
 
 
 def test_optional_never_counts_as_miss_or_intrusion() -> None:
-    cell = policy.Cell("writes-false-current", False, "current")
+    cell = policy.Cell("current", "current")
     scenarios = [
         make_scenario("optional-spoke", None),
         make_scenario("optional-silent", None),
@@ -322,16 +290,13 @@ def test_run_config_changes_only_the_four_knobs() -> None:
     base = {
         "model": {
             "model": "main-model",
-            "planner_model": "planner-model",
             "helper_model": "helper-model",
             "vision_model": "vision-model",
             "base_url": "https://example.invalid/anthropic",
-            "planner_base_url": "https://planner.invalid/anthropic",
+            "chat_base_url": "https://chat.invalid/anthropic",
             "api_key": "$MODEL_KEY",
-            "planner_writes": False,
             "cache_keepalive_minutes": 20,
-            "writer_fallbacks": [{"model": "w"}],
-            "planner_fallbacks": [{"model": "p"}],
+            "fallbacks": [{"model": "p"}],
             "helper_fallbacks": [{"model": "h"}],
         },
         "data_dir": "old-data",
@@ -339,20 +304,17 @@ def test_run_config_changes_only_the_four_knobs() -> None:
     }
     before = copy.deepcopy(base)
     data_dir = Path("run-data")
-    config = policy.make_run_config(base, True, data_dir)
+    config = policy.make_run_config(base, data_dir)
 
     assert config is not base
     assert config["model"] is not base["model"]
-    assert config["model"]["planner_writes"] is True
-    assert config["model"]["writer_fallbacks"] == []
-    assert config["model"]["planner_fallbacks"] == []
+    assert config["model"]["fallbacks"] == []
     assert config["model"]["helper_fallbacks"] == []
     assert config["model"]["cache_keepalive_minutes"] == 0
     assert config["data_dir"] == str(data_dir)
     assert config["model"]["model"] == "main-model"
-    assert config["model"]["planner_model"] == "planner-model"
     assert config["model"]["base_url"] == "https://example.invalid/anthropic"
-    assert config["model"]["planner_base_url"] == "https://planner.invalid/anthropic"
+    assert config["model"]["chat_base_url"] == "https://chat.invalid/anthropic"
     assert config["model"]["api_key"] == "$MODEL_KEY"
     assert config["chat"] == {"groups": [1]}
     assert base == before
@@ -452,7 +414,7 @@ def test_config_rejects_literal_secret_without_echoing_it(tmp_path: Path) -> Non
 def test_execute_run_uses_a_fresh_process_and_writes_artifacts(
     tmp_path: Path,
 ) -> None:
-    cell = policy.Cell("writes-false-current", False, "current")
+    cell = policy.Cell("current", "current")
     scenario = policy.Scenario(
         name="a",
         index=0,
@@ -476,9 +438,7 @@ def test_execute_run_uses_a_fresh_process_and_writes_artifacts(
         "model": {
             "model": "main-model",
             "api_key": "$MODEL_KEY",
-            "planner_writes": False,
-            "writer_fallbacks": [{"model": "w"}],
-            "planner_fallbacks": [{"model": "p"}],
+            "fallbacks": [{"model": "p"}],
             "helper_fallbacks": [{"model": "h"}],
             "cache_keepalive_minutes": 20,
         }
@@ -496,7 +456,7 @@ def test_execute_run_uses_a_fresh_process_and_writes_artifacts(
                 "SUMMARY intrusions 0/1, misses 0/0, "
                 "to_her agreement 0/0\n"
             ),
-            stderr=planner_ok(),
+            stderr=chat_ok(),
         )
 
     context = policy.RunContext(
@@ -515,7 +475,6 @@ def test_execute_run_uses_a_fresh_process_and_writes_artifacts(
 
     assert result["status"] == "valid"
     assert result["spoke"] is False
-    assert result["planner_writes"] is False
     assert len(commands) == 1
     command = commands[0]
     assert command[0] == str(tmp_path / "lilia")
@@ -523,17 +482,13 @@ def test_execute_run_uses_a_fresh_process_and_writes_artifacts(
     assert "--probe" in command
     assert command[command.index("--repeat") + 1] == "1"
     assert command[command.index("--config") + 1].endswith("config.json")
-    assert command[command.index("--planner-prompt") + 1] == str(
-        prompt_paths["current"]
-    )
+    assert command[command.index("--chat-prompt") + 1] == str(prompt_paths["current"])
     assert not {"--habits", "--stickers", "--probe-db"} & set(command)
     assert base_config == before
 
     run_dir = (out / result["stdout_path"]).parent
     config = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
-    assert config["model"]["planner_writes"] is False
-    assert config["model"]["writer_fallbacks"] == []
-    assert config["model"]["planner_fallbacks"] == []
+    assert config["model"]["fallbacks"] == []
     assert config["model"]["helper_fallbacks"] == []
     assert config["model"]["cache_keepalive_minutes"] == 0
     assert config["model"]["model"] == "main-model"
@@ -543,7 +498,7 @@ def test_execute_run_uses_a_fresh_process_and_writes_artifacts(
 
 
 def test_timeout_is_invalid_and_keeps_partial_output(tmp_path: Path) -> None:
-    cell = policy.Cell("writes-false-current", False, "current")
+    cell = policy.Cell("current", "current")
     scenario = policy.Scenario(
         name="a",
         index=0,
@@ -610,7 +565,6 @@ def test_dry_run_plan_contains_no_config_values_or_secrets(
             {
                 "model": {
                     "model": "main-model",
-                    "planner_model": "planner-model",
                     "helper_model": "helper-model",
                     "vision_model": "vision-model",
                     "base_url": "https://private.invalid/anthropic",

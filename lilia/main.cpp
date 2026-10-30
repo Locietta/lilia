@@ -44,9 +44,9 @@ using namespace std::chrono_literals;
 void print_usage(FILE *output) {
     std::fputs("usage: lilia [--config <path>] [--check-config]\n"
                "       lilia replay <chat.jsonl> [--config <path>] [--persona <persona.md>] [--habits <lilia.db>]\n"
-               "                    [--writer-prompt <writer.md>] [--stickers <lilia.db>] [--continue-at <line> [--free]]\n"
-               "       lilia replay <probes.jsonl> --probe [--repeat <n>] [--planner-prompt <planner.md>] [--config <path>]\n"
-               "       lilia replay --probe-db <copy.db> [--repeat <n>] [--limit <n>] [--planner-prompt <planner.md>] [--config <path>]\n"
+               "                    [--stickers <lilia.db>] [--continue-at <line> [--free]]\n"
+               "       lilia replay <probes.jsonl> --probe [--repeat <n>] [--chat-prompt <chat.md>] [--config <path>]\n"
+               "       lilia replay --probe-db <copy.db> [--repeat <n>] [--limit <n>] [--chat-prompt <chat.md>] [--config <path>]\n"
                "       lilia learn <chat.jsonl> [--config <path>]\n"
                "       lilia learn-history [--group <id>]... [--count <n>] [--config <path>]\n"
                "       lilia expressions [--config <path>] [--limit <n>]\n"
@@ -692,24 +692,21 @@ Task<int> run_app(const Config &config) {
         log::error("{}", store.error().message());
         co_return 1;
     }
-    // The planner's decision log keeps half a year.
-    constexpr i64 k_planner_turn_seconds = 180 * 86'400;
+    // The model's decision log keeps half a year.
+    constexpr i64 k_turn_retention_seconds = 180 * 86'400;
     std::ignore = store->prune_planner_turns(
         std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count() -
-        k_planner_turn_seconds);
+        k_turn_retention_seconds);
 
     lighter::TaskGroup tasks(lighter::EventLoop::current());
-    chat::Responder responder(config, *store, make_planner(config.model), make_searcher(config), make_writer(config.model),
-                              data_dir / "persona.md", [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
-    responder.writer_fallbacks = make_writer_fallbacks(config.model);
-    responder.planner_fallbacks = make_planner_fallbacks(config.model);
-    responder.selector = make_selector(config.model);
+    chat::Responder responder(config, *store, make_chat(config.model), make_searcher(config), data_dir / "persona.md",
+                              [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
+    responder.fallbacks = make_fallbacks(config.model);
     auto web = search::make_web(config.search);
     responder.web = &web;
     responder.digester = make_digester(config.model);
     // Only Claude needs asking to cache, and only its cache needs keeping.
-    if (config.model.cache_keepalive_minutes > 0 && config.model.planner_model.starts_with("claude"))
-        responder.warmer = make_warmer(config.model);
+    if (config.model.cache_keepalive_minutes > 0 && config.model.model.starts_with("claude")) responder.warmer = make_warmer(config.model);
     archive::Archiver archiver(config.archive, data_dir, *store);
     // Also with archiving off: forwards sent by id are still fetched.
     responder.archiver = &archiver;
@@ -756,8 +753,8 @@ Task<int> run_app(const Config &config) {
         co_return 1;
     }
 
-    log::info("lilia {} starting; data in {}; {} allowed group(s); writer {}, planner {}", xmake::version::version, data_dir.string(),
-              config.chat.groups.size(), config.model.model, config.model.planner_model);
+    log::info("lilia {} starting; data in {}; {} allowed group(s); model {}", xmake::version::version, data_dir.string(),
+              config.chat.groups.size(), config.model.model);
     tasks.spawn(supervise(config, responder));
     co_await tasks.join();
     co_return 0;
@@ -771,12 +768,11 @@ int main(int argc, char **argv) {
     std::optional<std::filesystem::path> replay_log;
     std::optional<std::filesystem::path> persona_path;
     std::optional<std::filesystem::path> habits_db;
-    std::optional<std::filesystem::path> writer_prompt;
     std::optional<std::filesystem::path> stickers_db;
     std::optional<usize> continue_at;
     bool free_turn = false;
     bool probe = false;
-    std::optional<std::filesystem::path> planner_prompt;
+    std::optional<std::filesystem::path> chat_prompt;
     usize probe_repeat = 1;
     std::optional<std::filesystem::path> probe_db;
     usize probe_limit = 0;
@@ -854,8 +850,6 @@ int main(int argc, char **argv) {
             persona_path = argv[++i];
         } else if (arg == "--habits" && replay_log && i + 1 < argc) {
             habits_db = argv[++i];
-        } else if (arg == "--writer-prompt" && replay_log && i + 1 < argc) {
-            writer_prompt = argv[++i];
         } else if (arg == "--stickers" && replay_log && i + 1 < argc) {
             stickers_db = argv[++i];
         } else if (arg == "--probe" && replay_log) {
@@ -864,8 +858,8 @@ int main(int argc, char **argv) {
             probe_db = argv[++i];
         } else if (arg == "--limit" && replay && !replay_log && i + 1 < argc) {
             probe_limit = static_cast<usize>(std::max(1, std::atoi(argv[++i])));
-        } else if (arg == "--planner-prompt" && replay && i + 1 < argc) {
-            planner_prompt = argv[++i];
+        } else if (arg == "--chat-prompt" && replay && i + 1 < argc) {
+            chat_prompt = argv[++i];
         } else if (arg == "--repeat" && replay && i + 1 < argc) {
             probe_repeat = static_cast<usize>(std::max(1, std::atoi(argv[++i])));
         } else if (arg == "--continue-at" && replay_log && i + 1 < argc) {
@@ -972,19 +966,19 @@ int main(int argc, char **argv) {
         log::error("cannot watch process signals: {}", interrupts.error().message());
         return 1;
     }
-    auto app = lighter::with_token(
-        probe_db            ? run_db_probes(*config, *probe_db, persona_path, probe_repeat, probe_limit, planner_prompt) :
-        replay_log && probe ? run_probes(*config, *replay_log, persona_path, probe_repeat, planner_prompt) :
-        replay_log      ? run_replay(*config, *replay_log, persona_path, habits_db, writer_prompt, stickers_db, continue_at, !free_turn) :
-        learn_log       ? run_learn(*config, *learn_log) :
-        learn_history   ? run_learn_history(*config, history_groups, history_count) :
-        review          ? review_expressions(*config, apply, keep) :
-        retrieval_check ? run_retrieval(*config, database_path.value_or(database), queries, labels_path) :
-        web_query       ? run_web_search(*config, *web_query) :
-        sticker_tool    ? run_stickers(*config, database_path, stickers) :
-        feedback_tool   ? run_feedback(*config, database_path, database, feedback_options) :
-                          run_app(*config),
-        interrupts->token());
+    auto app =
+        lighter::with_token(probe_db            ? run_db_probes(*config, *probe_db, persona_path, probe_repeat, probe_limit, chat_prompt) :
+                            replay_log && probe ? run_probes(*config, *replay_log, persona_path, probe_repeat, chat_prompt) :
+                            replay_log ? run_replay(*config, *replay_log, persona_path, habits_db, stickers_db, continue_at, !free_turn) :
+                            learn_log  ? run_learn(*config, *learn_log) :
+                            learn_history   ? run_learn_history(*config, history_groups, history_count) :
+                            review          ? review_expressions(*config, apply, keep) :
+                            retrieval_check ? run_retrieval(*config, database_path.value_or(database), queries, labels_path) :
+                            web_query       ? run_web_search(*config, *web_query) :
+                            sticker_tool    ? run_stickers(*config, database_path, stickers) :
+                            feedback_tool   ? run_feedback(*config, database_path, database, feedback_options) :
+                                              run_app(*config),
+                            interrupts->token());
     loop.schedule(app);
     loop.run();
 

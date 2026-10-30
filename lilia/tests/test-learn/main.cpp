@@ -317,23 +317,6 @@ void test_store() {
     require(chat::sample_fallback({}, rng).empty(), "empty pool");
 }
 
-void test_selection() {
-    require(learn::parse_picks({tool_call("select_expressions", R"({"ids": ["1", "1"]})")}, "select_expressions", "ids", 1, 5) ==
-                std::vector<usize>({0}),
-            "selection picks");
-    const auto history = chat::build_writer_history({
-        .persona = "P",
-        .rules = "R",
-        .info = {.chat = {.type = "group", .id = 1}, .name = "莉莉娅"},
-        .recent = {{.message_id = 5, .sender_name = "a", .text = "笑死"}},
-        .target = {.message_id = 5, .sender_name = "a", .text = "笑死"},
-        .plan = {.reply = true, .target = 5},
-        .habits = {"当附和时，可以用\"确实\""},
-    });
-    require(text_of(history.back()).find("【表达习惯参考，请视情况自然地使用】\n- 当附和时，可以用\"确实\"") != std::string::npos,
-            "picked habits reach the writer");
-}
-
 std::string joined(const auto &words) {
     std::string out;
     for (const auto &word : words) {
@@ -427,7 +410,6 @@ int main() {
         test_sharing();
         test_learnable_text();
         test_store();
-        test_selection();
         test_segment();
         test_frequency();
         test_learned_span();

@@ -362,7 +362,7 @@ Task<> test_memory() {
     hits = co_await memory.search(chat, "成都");
     require(hits.size() == 1 && hits[0].chunk.id < 0 && hits[0].chunk.text.contains("聊天摘要"), "a summary is a hit too");
 
-    // Window summaries: what the planner's window dropped.
+    // Window summaries: what the model's window dropped.
     auto summarizer = std::make_shared<test::FakeProvider::State>();
     summarizer->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         std::string seen;

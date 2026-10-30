@@ -154,19 +154,6 @@ std::vector<std::string> embedded_texts(store::Store &store);
 std::string jargon_reference(const std::vector<store::Jargon> &terms, const std::vector<store::StoredMessage> &log,
                              const std::vector<store::FrequentTerm> &frequent, usize limit);
 
-/// What the selector sees at reply time: recent chat lines ("昵称: 内容"),
-/// the message she answers, her intent, and candidates "当X时，可以Y".
-struct SelectionInput {
-    std::vector<std::string> recent;
-    std::string target;
-    std::string intent;
-    std::vector<std::string> candidates;
-    usize max_picks = 3;
-};
-
-/// The selector call: picks 0 to `max_picks` candidates that fit this reply.
-LearnerRequest build_selection_request(std::string_view prompt, const SelectionInput &input);
-
 /// Reads the number list `field` of tool `tool` ("3", 3 or "#3"), as 0-based
 /// indices below `count`, deduplicated, at most `limit`. Empty when the tool
 /// was not called.

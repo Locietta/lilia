@@ -36,11 +36,11 @@ namespace lilia::chat {
 /// process; sessions come and go as OneBot server reconnects.
 ///
 /// A turn: every batch of new messages gets one; after the burst settles
-/// (at once when she is called), the planner works in rounds, as MaiBot's does. Each round it
+/// (at once when she is called), the model works in rounds, as MaiBot's does. Each round it
 /// sees its whole history in this chat (the recent lines with its own earlier
 /// analyses, tool calls and results among them), writes a short analysis and
 /// replies, waits, looks something up or ends the turn. A reply's text comes
-/// from the writer and goes out as 1-3 messages.
+/// from the model and goes out as 1-3 messages.
 struct Responder {
     using Spawn = std::move_only_function<void(lighter::Task<>)>;
     using Clock = std::move_only_function<i64()>;
@@ -48,10 +48,10 @@ struct Responder {
     using Outbox = std::move_only_function<lighter::Task<std::optional<i64>>(const store::ChatKey &, onebot::Message)>;
     /// Observes every turn decision (replay output, tests).
     using PlanObserver = std::move_only_function<void(const store::ChatKey &, const Plan &, const std::vector<std::string> &)>;
-    /// Lets `seconds` pass during a planner wait.
+    /// Lets `seconds` pass during a model wait.
     using Pause = std::move_only_function<lighter::Task<>(const store::ChatKey &, i64 seconds)>;
 
-    Responder(const Config &config, store::Store &store, provider::Provider planner, provider::Provider searcher, provider::Provider writer,
+    Responder(const Config &config, store::Store &store, provider::Provider model, provider::Provider searcher,
               std::filesystem::path persona_path, Spawn spawn);
 
     void attach(std::shared_ptr<onebot::Session> session, onebot::LoginInfo login);
@@ -83,12 +83,12 @@ struct Responder {
     std::string self_name(const store::ChatKey &chat) const;
 
     /// Stores an allowed message and updates its chat's flow. Returns the
-    /// chat when the planner should look at it (not for her own messages,
+    /// chat when the model should look at it (not for her own messages,
     /// admin commands or while she is muted). Spawns admin commands and
     /// media archiving.
     std::optional<store::ChatKey> ingest(const onebot::MessageEvent &message);
 
-    /// One turn of planner rounds and the replies they ask for. Consumes the
+    /// One turn of model rounds and the replies they ask for. Consumes the
     /// chat's unseen messages, including those arriving during the turn.
     lighter::Task<> run_turn(store::ChatKey chat);
 
@@ -99,13 +99,13 @@ struct Responder {
     /// Replaces the live session for sending (replay).
     Outbox outbox;
     PlanObserver observer;
-    /// How a planner wait passes; unset, it sleeps (when realtime). Replay
+    /// How a model wait passes; unset, it sleeps (when realtime). Replay
     /// advances its clock and feeds the messages of that time.
     Pause pause;
     /// Debounce and typing delays; replay turns them off.
     bool realtime = true;
     /// Blind comparisons (replay --continue-at): until she has replied, the
-    /// planner may only reply (or look something up); a turn without a reply
+    /// model may only reply (or look something up); a turn without a reply
     /// answers the newest message anyway.
     bool must_speak = false;
 
@@ -114,13 +114,11 @@ struct Responder {
         std::string name;
         bool busy = false;
         i64 budget_notice_day = -1;
-        /// The planner's own rounds since the window's anchor (its analyses,
+        /// The model's own rounds since the window's anchor (its analyses,
         /// tool calls and results), part of its history; see render_session().
-        std::deque<PlannerRecord> records;
-        /// Planner turns run here so far.
+        std::deque<TurnRecord> records;
+        /// model turns run here so far.
         u64 cycles = 0;
-        /// What she said to recent targets (message id, her text), newest last.
-        std::deque<std::pair<i64, std::string>> replied;
         /// Why she is only now looking (just came back online), for the
         /// next turn; consumed by it.
         std::string presence_note;
@@ -140,9 +138,9 @@ struct Responder {
         std::optional<i64> pending_anchor;
         /// Whom each shown row is said to, by row; a row's never change.
         std::map<i64, LineEdges> edges;
-        /// Set when a message comes in; ends a planner wait in a private chat.
+        /// Set when a message comes in; ends a model wait in a private chat.
         std::shared_ptr<lighter::Event> arrival = std::make_shared<lighter::Event>();
-        /// The cached part of the last planner prompt, which the warmer sends
+        /// The cached part of the last model prompt, which the warmer sends
         /// again while the chat is quiet; a newer prompt bumps the
         /// generation and ends the warming of the one before.
         provider::History warm_prompt;
@@ -163,40 +161,33 @@ struct Responder {
 
     const Config &config;
     store::Store &store;
-    provider::Provider planner;
+    provider::Provider model;
     /// Searches with its host's own web_search tool, when the engines found
     /// nothing (`search.hosted_fallback`).
     provider::Provider searcher;
-    provider::Provider writer;
     /// The search engines search_web asks first; null or empty: only the
     /// hosted search.
     search::Web *web = nullptr;
     /// Sums up what the engines found; unset: the searcher.
     std::optional<provider::Provider> digester;
-    /// Tried in order when `writer` fails or returns nothing.
+    /// Tried in order when `model` fails or returns nothing.
     struct NamedProvider {
         std::string model;
         provider::Provider provider;
     };
-    std::vector<NamedProvider> writer_fallbacks;
-    /// Tried in order when a `planner` call fails.
-    std::vector<NamedProvider> planner_fallbacks;
-    /// The planner model with its tool call forced, for expression
-    /// selection; unset: the planner.
-    std::optional<provider::Provider> selector;
-    /// The planner with one output token, keeping its prompt cache warm
+    /// Tried in order when a `model` call fails.
+    std::vector<NamedProvider> fallbacks;
+    /// The model with one output token, keeping its prompt cache warm
     /// (`model.cache_keepalive_minutes`); unset: no keep-alives.
     std::optional<provider::Provider> warmer;
-    /// The planner model is skipped until then (unix seconds): it was rate
+    /// The chat model is skipped until then (unix seconds): it was rate
     /// limited or failed twice in a row. Consecutive failures so far.
-    i64 planner_down_until = 0;
-    u32 planner_failures = 0;
+    i64 model_down_until = 0;
+    u32 model_failures = 0;
     std::filesystem::path persona_path;
     std::string persona;
-    /// The writer's rules (writer.md); replays may swap in a variant.
-    std::string writer_rules;
-    /// Replaces prompts/planner.md when set (replays comparing prompts).
-    std::string planner_prompt;
+    /// Replaces prompts/chat.md when set (replays comparing prompts).
+    std::string chat_prompt;
     /// Hindsight judging and the addressee prior; null when off.
     feedback::Feedback *feedback = nullptr;
     Spawn spawn;
@@ -226,7 +217,7 @@ struct Responder {
 /// Built-in persona used until the data directory has a persona.md.
 std::string_view default_persona();
 
-/// Learned patterns offered to the planner: about a third the most counted,
+/// Learned patterns offered to the model: about a third the most counted,
 /// the rest random, shuffled; rendered "当X时，可以Y".
 /// MaiBot's expression sample without embeddings: five weighted by count
 /// (mapped onto 1..5) from `pool`, five more from patterns learned more than

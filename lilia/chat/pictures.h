@@ -14,7 +14,7 @@ namespace lilia::chat {
 
 // Models see the pictures of a chat themselves (2026-10-19): a photo is not
 // described in advance (one sentence about a picture seen once says little),
-// it goes to the planner as an image beside its line. Stickers the collection
+// it goes to the model as an image beside its line. Stickers the collection
 // has learned read as their description instead; one it has not learned yet
 // goes as a picture too.
 

@@ -12,15 +12,7 @@
     "model": "deepseek-flash",
     "api_key": "$DEEPSEEK_API_KEY",
     "max_tokens": 2048,
-    // Decides whether and how she speaks (one tool call per turn).
-    "planner_model": "deepseek-flash",
-    "planner_max_tokens": 400,
-    // true: the planner writes her replies itself, no writer call (one model with tools).
-    "planner_writes": false,
-    // A backup writer on OpenCode Go (its API root, "provider": "opencode");
-    // the planner_fallbacks take the same entries.
-    // "writer_fallbacks": [{"model": "deepseek-v4.1-flash", "base_url": "https://opencode.ai/inference/go",
-    //                       "provider": "opencode", "api_key": "$OPENCODE_API_KEY"}],
+    // Optional backup chat endpoints use the same ModelFallback entries.
     // Thinking makes replies slower; off sends thinking: {"type": "disabled"}.
     "thinking": false,
     // Describes images and stickers of allowed chats ("" turns it off).

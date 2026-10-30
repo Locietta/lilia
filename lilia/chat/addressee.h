@@ -15,7 +15,7 @@ namespace lilia::chat {
 // name. Language models find the addressee of a group-chat line far better
 // with this structure in view (speakers, reply-to links) than from the text
 // alone; "你" between two friends is the classic misreading. Only explicit
-// signals go here; for lines that name no one, the planner reads them with
+// signals go here; for lines that name no one, the model reads them with
 // one derived estimate, the addressee prior over line_features (feedback/).
 
 struct LineEdges {
@@ -46,7 +46,7 @@ LineEdges line_edges(const store::StoredMessage &line, i64 self_id, std::string_
 /// "→她", "→小明、阿紫", "→全体" or empty: how a line shows its addressee.
 std::string edge_label(const LineEdges &edges);
 
-/// The text of a line for the planner: "#row" put into its quote ("[回复 #1201
+/// The text of a line for the model: "#row" put into its quote ("[回复 #1201
 /// 小明: …] "), her own quote restored.
 std::string text_with_quote(const store::StoredMessage &line, const LineEdges &edges);
 

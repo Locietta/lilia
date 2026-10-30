@@ -42,7 +42,7 @@ std::string display_text(const std::vector<store::StoredMessage> &messages, std:
 /// "名字: 内容" lines without times, the embedded form.
 std::string embed_text(const std::vector<store::StoredMessage> &messages, std::string_view self_name);
 
-/// Search results as the planner and the writer see them.
+/// Search results as the model see them.
 std::string render_hits(const std::vector<Hit> &hits);
 
 // Facts about people (MaiBot's person-fact writeback): extracted after she
@@ -74,12 +74,12 @@ std::string render_facts(const std::vector<store::PersonFact> &facts, bool with_
 // Chat summaries, two kinds. Rolling summaries (MaiBot's incremental chat
 // summary): every `summary_messages` messages of a chat get one summary of
 // what is new and worth keeping, seeing the previous ones; they are
-// searchable. Window summaries (MaiBot's mid-term memory): what the planner's
+// searchable. Window summaries (MaiBot's mid-term memory): what the model's
 // log window drops is summarised whole, with recall cues; the newest few lead
-// the planner's log, and an older one comes back when its cues match the chat.
+// the model's log, and an older one comes back when its cues match the chat.
 
-/// Window summaries shown ahead of the planner's log. MaiBot keeps the newest
-/// 10 in its history too, but hides them from the planner and only recalls.
+/// Window summaries shown ahead of the model's log. MaiBot keeps the newest
+/// 10 in its history too, but hides them from the model and only recalls.
 inline constexpr usize k_earlier_summaries = 10;
 
 struct SummaryResult {
@@ -138,7 +138,7 @@ struct Memory {
     /// are waiting (called by index()). Needs `summarizer`.
     lighter::Task<> summarize(store::ChatKey chat);
 
-    /// Before (or once) the planner's window of `chat` moves past
+    /// Before (or once) the model's window of `chat` moves past
     /// `through_row`: one window summary of the lines up to it that no window
     /// summary covers yet, at most the newest `span`, with `rounds`: what she
     /// thought and did about them (chat::render_rounds). One runs per chat at

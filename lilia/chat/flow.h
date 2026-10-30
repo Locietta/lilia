@@ -9,17 +9,17 @@
 
 namespace lilia::chat {
 
-// What waits for the planner. Every batch of new messages gets a turn; the
-// planner decides whether she speaks.
+// What waits for the model. Every batch of new messages gets a turn; the
+// model decides whether she speaks.
 
-/// Per-chat state between planner runs.
+/// Per-chat state between model runs.
 struct Flow {
-    /// Others' messages since the planner last ran, oldest first.
+    /// Others' messages since the model last ran, oldest first.
     std::vector<store::StoredMessage> unseen;
     /// The newest unseen message that @s her, replies to her or is private:
-    /// the planner looks at once (it still decides).
+    /// the model looks at once (it still decides).
     std::optional<i64> addressed;
-    /// The newest unseen message that names her: the planner looks at once.
+    /// The newest unseen message that names her: the model looks at once.
     std::optional<i64> named;
     i64 last_arrival = 0; ///< unix seconds the newest message arrived
 };

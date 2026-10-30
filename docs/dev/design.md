@@ -30,17 +30,17 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     group/member/honor/notice/file info, stranger/friend/group lists, connection
     status), resolves unicode emoji or QQ face names to `emoji_id` for
     `set_msg_emoji_like`, and summarises raw action payloads into bounded text
-    for the planner.
-- **`chat/`**: one turn per decision, modelled on MaiBot's planner/replyer split.
+    for the model.
+- **`chat/`**: one model loop per turn.
   - Every batch of new messages gets a turn; whether she speaks is the
-    planner's call, and how often she chimes in is a matter for its prompt.
+    model's call, and how often she chimes in is a matter for its prompt.
     An @, a reply to her, a private message or her name (ASCII aliases as
     whole words, never inside a link) makes it look at once. Until
     2026-10-23 a gate stood in front, after MaiBot's: a `talk_value`
     threshold of messages with silence as credit, and a backoff after two
     silent turns (15 s doubling to 5 min). The threshold was 1 live, so it
     did nothing; the backoff held her back where she might have chimed in,
-    by a rule the planner could not see, and the calls it saved are cheap.
+    by a rule the model could not see, and the calls it saved are cheap.
     So did her day: asleep 01:30–07:00 and two busy stretches drawn at
     random, answering calls 1–5 minutes late. Her character is the persona
     and the prompts, not a timetable; people are up at night too, and a
@@ -51,18 +51,17 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     she just came back online.
   - The worker waits for the burst to settle (`debounce_seconds`, 15 s at
     most). Called, she looks at once (2026-10-14; before, 2 s of quiet): the
-    lines that follow reach the planner's next round.
-  - The planner (`prompts/planner.md`, `planner_model`, thinking off) keeps
+    lines that follow reach the model's next round.
+  - The model (`prompts/chat.md`, `model.model`, thinking off) keeps
     one history per chat, as MaiBot's does (`chat/session.*`, 2026-10-11).
     - It is rendered each round from the stored lines after the window's
-      anchor (`#<row id> [HH:MM] name(qq)→addressee: text`) with the planner's
+      anchor (`#<row id> [HH:MM] name(qq)→addressee: text`) with the model's
       own rounds among them: its analysis, its tool calls and their results.
       New lines simply follow. Between trims it only grows, so it is a cached
       prefix. The newest window summaries (below) lead it.
-    - Its rules depend on the chat (2026-10-12): `planner_group.md` (whom a
-      line is said to, when to chip in) or `planner_private.md` (MaiBot's
-      private prompt: everything is said to her; mind the other's pace). The
-      writer's opening likewise (`writer_group.md` / `writer_private.md`).
+    - Its rules depend on the chat (2026-10-12): `chat_group.md` (whom a
+      line is said to, when to chip in) or `chat_private.md` (MaiBot's
+      private prompt: everything is said to her; mind the other's pace).
     - Who a line is said to (`chat/addressee`, 2026-10-12): `→她` / `→小明` /
       `→全体` from its @s and quotes, quotes as `[回复 #row 小明: …]` (hers
       restored from her stored segments), computed once per row. An @ without a
@@ -71,9 +70,8 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       al. 2024): in a four-person group, friends say 你 to each other.
     - Each round it writes a short analysis, then calls tools
       (`chat/tools/registry.*`, extracted 2026-10-26):
-      `reply(target, to_her, quote, at, style, text)` (or `intent` when
-      `model.planner_writes` is off), `find_expressions(situation)` (up to 8
-      MMR-ranked learned expressions on demand when `planner_writes` is on),
+      `reply(target, to_her, quote, at, style, text)`, `find_expressions(situation)`
+      (up to 8 MMR-ranked learned expressions on demand),
       `find_sticker(feeling)`, `send_sticker(sticker)`, `repeat` (text or a
       sticker), `react(target, emoji)` (`set_msg_emoji_like` on a group line),
       `recall_own_message(target)` (`delete_msg` on her own line, marking the
@@ -90,7 +88,7 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       restart keeps them; the pending ones are listed in the tail. Every 15 s
       a watcher fires the due ones: each becomes a notice line
       "（提醒）她 21:30 定的提醒到了：…" (sender `提醒`) that calls her like an
-      @, and the planner decides what to do; one fired while she was offline
+      @, and the model decides what to do; one fired while she was offline
       says how late it is. At most 5 pending per chat, 1 minute to a day
       ahead, 2 set per turn. Replay fires them on its own clock, before the
       next line.
@@ -114,12 +112,12 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     - `inspect_self` reads a timestamped snapshot of this chat's recent
       message records, retained action receipts, pending queue and reminders,
       plus the current OneBot connection. It runs at most once per turn and
-      passes the requested snapshot to the writer too. Missing records stay
+      returns the snapshot as a tool receipt. Missing records stay
       unknown; it neither wakes her nor creates a background monitor. See
       [conversation-quality.md](conversation-quality.md) for the identity,
       state and evaluation boundaries.
-    - `to_her` is the planner's reading of the reply's target (called,
-      likely, group, unsure, no); for `no` the writer is told it is
+    - `to_her` is the model's reading of the reply's target (called,
+      likely, group, unsure, no); for `no` she is
       chipping in, for `group` (said to everyone, 2026-10-13) that it
       answers as one of them and was not asked itself. Hand labels showed
       lines to everyone read as `likely` without it.
@@ -137,7 +135,7 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       prior learns her-or-not; probes report misreads by whom the line was
       for. A logistic prior is fitted on them
       (Newton/IRLS, pulled toward hand-set weights, per group toward the pooled
-      model) and shown to the planner for lines that name no one
+      model) and shown to the model for lines that name no one
       (「像是在对她说」的可能：#n 低/中/高) while `feedback.hint` is on (the
       default since 2026-10-13); before a model is fitted, or with judging
       off, the hand-set weights give it, with no model calls. It is always
@@ -176,7 +174,7 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       settled, with recall cues). Since 2026-10-19 the summariser also gets
       her own rounds about those lines (`render_rounds`: analysis and
       results), which only she knows, and keeps her stances and promises as
-      hers, so she can still stand by what she said once it scrolls out. The newest 10 lead the planner's log, in
+      hers, so she can still stand by what she said once it scrolls out. The newest 10 lead the model's log, in
       the cached part; older ones come back through recall. MaiBot shows
       none of them, only the one recalled (a cue above 0.8 against the last
       12 lines); showing the newest is lilia's choice.
@@ -188,70 +186,34 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     - Each tool is one entry of a table in `chat/tools/registry.*` (2026-10-13;
       extracted from `turn.cpp` and `session.cpp` on 2026-10-26): whether
       the chat offers it this turn, its calls per turn, what a call does.
-      A mistake gets a receipt and the round goes on, so the planner sees it:
+      A mistake gets a receipt and the round goes on, so the model sees it:
       a tool that is off here ("现在用不了 X。") or does not exist, a limit
       reached ("这次已经用过 N 次 X 了"), her own line as a reply target, a
       wait without seconds, a target not shown. Nothing is silently repaired.
       Replay's `must_speak` is one guard on the tools that stop a turn plus
       the end of the turn.
-  - One model or two (2026-10-24, `model.planner_writes`, on by default since
-    2026-10-26). When the planner model writes too, the
-    prompt's first line has it speak as her, `reply` takes the `text` she
-    says (`prompts/reply_text.md`) instead of an intent
-    (`prompts/reply_intent.md`), and the writer's voice rules
-    (`prompts/voice.md`, which `writer.md` also includes) join its prompt.
-    Its tail adds what the writer would get: 5 learned expressions
-    retrieved against the last lines (no selector call), and what she knows
-    of whoever called her; if the turn shifts or needs a specific tone, the
-    planner can also call `find_expressions(situation)` in the tool loop. The
-    text passes the same `repair_reply`; when
-    nothing is left, or `text` is missing, the receipt has the planner
-    write again. That saves the selector and writer calls after the
-    decision: in the live log of 2026-10-24 her first message went out
-    3.7–7.8 s after it, most of that those calls (1.4–5.7 s each), not
-    typing. AstrBot is one model with a tool loop. MaiBot splits planner and
-    replyer, and lilia did so too while the two were different models; since
-    2026-10-20 both are the same flash model. The two-model selector + writer
-    path remains available when `model.planner_writes` is set to `false`.
-  - The writer (`prompts/persona.md` + `prompts/writer.md`) sees the log as
-    turns (her lines are assistant turns) plus the planner's style and
-    intent ("#n" becomes the line it names), never its analysis: that is
-    decision talk, and MaiBot stopped passing it on (2026-10-09, `908dfa6e`).
-    What the turn found reaches it as facts: the newest window summary (what
-    just scrolled out of its log, as background; 2026-10-19), the recalled
-    summary, what `search_history` and `search_web` found, jargon reference notes
-    (`Findings::jargon` -> `WriterInput::jargon`), what she knows about the
-    person she answers and anyone `look_up_person` looked up. Then the
-    picked expressions. Everything else about how she talks lives in
-    `writer.md`. Its answer passes one repair step (`repair_reply`, 2026-10-13):
-    a transcript echo, a leading label or typed mention, Markdown, asides, then
-    the byte, length and emoji bounds. Each repair is logged by kind as a
-    warning; an answer with nothing left goes to the next writer fallback.
+  - One chat model runs the agent loop and writes `reply.text` itself.
+    Its prompt includes `persona.md`, `voice.md` and `reply_text.md`.
+    The tail carries five retrieved expressions, caller facts, jargon and memory.
+    `find_expressions` retrieves more on demand; expression learning continues.
+    Delivery cleanup and limits apply to tool text; an empty result gets a
+    receipt asking her to write again. Replay's forced reply uses the same model.
+    The two-stage writer and expression selector were removed on 2026-10-30.
+    `model.model` names the chat model, `chat_*` optionally overrides its endpoint,
+    `fallbacks` supplies backups, and `max_tokens` defaults to 2048.
+    Helper settings remain separate. Old planner/writer config keys are rejected.
+    Database tables and the `llm_calls` role `planner` retain their historical names.
   - `delivery` sends replies the way MaiBot does (2026-10-10).
     - Casual replies are split at "，,。;", spaces and newlines, then
       neighbours merge at random. `typos` swaps in a homophone now and then
       (jieba plus pypinyin), sometimes followed by the correction quoting it.
       Everything is packed into at most 3 messages.
-    - Messages wait for typing: 0.3 s per Han character. The first was being
-      typed since the planner decided, so it goes out once the selector and
-      writer are done or once it could have been typed, whichever is later
-      (2026-10-14). MaiBot sends it at once. There is no other delay. The
-      random read moment before the
-      planner (3–20 s, 1–8 s when called) was dropped: it did not depend on
-      what she said, so "草" waited as long as a sentence. In the friend
-      group her first message came a median 14 s after the line before it
-      (slowest quarter 24–58 s), 9 s of it before the planner. About 6 s is
-      the model calls: planner, selector, writer, 2 s each, one after
-      another. A Haiku call through the gateway takes 1.1–1.8 s even for one
-      token, and a cache hit on 23k tokens is no faster than a miss, so what
-      costs time is calls in a row, not tokens: the selector now runs beside
-      the planner when she is called (below).
+    - Messages wait for typing from the moment the reply tool runs.
     - A deliberate long reply (`ReplyStyle::LONG`) goes out whole and
       untouched: it relaxes casual prose and punctuation rules, allows
       concrete facts/dates from `search_web`, preserves CJK parenthetical
-      explanations (`keep_asides`), and skips casual expression habits
-      (`select_habits`).
-    - The first message quotes or @-mentions its target only when the planner
+      explanations (`keep_asides`), and keeps parenthetical explanations.
+    - The first message quotes or @-mentions its target only when the model
       asks (`quote`, `at`).
   - What the models see (2026-10-11). A quote is stored as part of the text
     ("[回复 小明: 前二十字…] 内容"). QQ faces render by name, cards by their
@@ -264,16 +226,13 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     card, from `get_group_member_info` on connect, is her name in each group.
   - Prompts are laid out for prompt caching (2026-10-11). The log window is
     anchored and only grows between trims (MaiBot's 2× then 1×), so a turn's
-    log is a prefix of the next one's. The planner gets the place and
+    log is a prefix of the next one's. The model gets the place and
     the numbered log as one cached part, then a tail with what changes per
-    turn, the time last. The writer's system prompt is persona plus rules,
-    the same in every chat; the log turns end a cached prefix; the place,
-    time, style and notes form the final user part. The planner's tools
-    never change between rounds; a tool she cannot use right now answers
+    turn, the time last. Tools never change between rounds; a tool she cannot use right now answers
     with a receipt instead.
     - Claude's cache lives 5 minutes, and group turns are often 5–60
       minutes apart, so nearly every turn wrote its whole log again (9–16k
-      tokens at 1.25×). While a chat is quiet, the planner's last prompt up
+      tokens at 1.25×). While a chat is quiet, the model's last prompt up
       to its breakpoint (without the tail) goes out again every 4 minutes
       with one output token (`model.cache_keepalive_minutes`, 2026-10-14):
       a read at 0.1× that restarts the 5 minutes. Through the gateway such a
@@ -312,18 +271,14 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
   - **Pictures (2026-10-19):** the models see them themselves. A stored photo
     is not described in advance: one sentence about a picture seen once says
     little and cost a model call before every turn. Its line reads `[图片]`
-    and the planner gets the picture as an image right before the line
+    and the model gets the picture as an image right before the line
     (`chat/pictures`, sized by `image/preview` to fit 1024 px), in the cached
     part of its log for as long as the line is shown. A sticker the
     collection has learned reads as its learned description (`[表情: …]`);
     one it has not learned yet goes as a picture too. A turn waits up to
     `image_wait_seconds` for the pictures of its new messages to be fetched.
     Before, a `vision_model` call described every picture and sticker in a
-    sentence and the models only ever saw that. When the planner replies to a
-    line with a picture, its `reply` call says what the picture shows
-    (`picture`); the writer always gets that, and the picture itself too with
-    `model.writer_vision` (on: every current writer reads images, though a
-    weaker one may read them less well).
+    sentence and the models only ever saw that.
 - **`store/`**: SQLite in WAL mode, split by domain (2026-10-26:
   `store/types.h`, `message_store.*`, `memory_store.*`, `learn_store.*`,
   `sticker_store.*`, `telemetry_store.*`, with schema creation and migrations in
@@ -346,15 +301,15 @@ deadline (2026-10-11).
 
 Model calls (2026-10-11):
 
-- A planner model that is rate limited, or fails twice in a row, rests for 10
+- A model model that is rate limited, or fails twice in a row, rests for 10
   minutes; its fallbacks answer meanwhile instead of each call first waiting
   out the deadline.
 - Independent steps run side by side: the summary recall and her self notes
-  before the planner, the web search and the expression pick before the writer.
+  before the model loop.
 - `chat.daily_token_budget` counts only calls made for chats.
   `learning.daily_token_budget` (rolling 24 h) holds back learning batches;
   learning from busy groups can no longer silence her.
-- Each endpoint (`base_url`, the planner's, the writer's, each fallback's)
+- Each endpoint (`base_url`, the chat model's, each fallback's)
   names its `provider` (2026-10-22): `anthropic`, any Anthropic-compatible
   Messages API, or `opencode`, OpenCode Go (`provider/opencode.*`). OpenCode
   speaks the same Messages API on its `/anthropic` route, DeepSeek included,
@@ -381,7 +336,7 @@ one engine answering alone gave worse results on four of ten. Each call is
 recorded in `llm_calls` as `search:<kind>` with no tokens (they are paid per
 call). The helper model (`Responder::digester`) sums
 up the results (title, site, date and each engine's summary or excerpts) in
-three or four sentences, the same receipt as before, so the planner's prompt
+three or four sentences, the same receipt as before, so the model's prompt
 is unchanged. When no engine found anything, or the summing up failed, the old
 path runs if `search.hosted_fallback`: a model with only its host's hosted
 `web_search` tool, on `search.hosted` (DeepSeek's or Claude's endpoint; not
@@ -391,13 +346,13 @@ asks every configured engine and prints what each found.
 
 ## Roadmap
 
-1. **Reply pipeline (done 2026-10-07).** Gate, debounce, planner and writer,
+1. **Reply pipeline (done 2026-10-07).** Gate, debounce, model and writer,
    multi-message delivery, persona v2, replay tool.
 2. **Memory (in progress).** References: MaiBot's A_Memorix and person
    profiles, and AIRI's #2748 trust labels.
    - Searchable history (done 2026-10-08, `memory/`). Allowed chats are cut
      into chunks of up to 6 messages, stored in `memory_chunks` with their
-     search text; the planner's `search_history` tool ranks them and the
+     search text; the model's `search_history` tool ranks them and the
      summaries (below) with `retrieval/`.
    - One retrieval layer (2026-10-11, `retrieval/`), after MaiBot, OpenClaw
      and LangChain, for chunks, summaries, facts, expressions and stickers:
@@ -441,24 +396,15 @@ asks every configured engine and prints what each found.
      (真菜), not inside common words like 区别 or 菜单 (2026-10-13).
    - MaiBot-style learning (2026-10-09). Patterns are kept per source chat
      (`expression_groups` decides which chats share them), reviewed before
-     storing with every verdict logged, and embedded. In single-model mode
-     (`model.planner_writes = true`, default since 2026-10-26), 5 MMR-ranked
-     expressions are retrieved against the last lines into the planner's tail
-     and `find_expressions(situation)` retrieves up to 8 more on demand; in
-     two-model mode (`planner_writes = false`), a selector call picks up to 3
-     of 30 MMR-ranked candidates (`learning.max_selected`). The selector is
-     the planner model with its tool call forced (2026-10-14: 47 output tokens
-     instead of ~190 of narration, ~0.6 s). When she is called it runs beside
-     the planner's first round for the calling line, without the planner's
-     intent, and a reply to that line uses its picks (about 2 s sooner). Jargon
+     storing with every verdict logged, and embedded. Five MMR-ranked expressions
+     enter each turn; `find_expressions` retrieves up to eight more. Jargon
      is mined from the same batches: each sighting keeps an anonymised ±3-line
      snippet (at most 10 per term), filtering out common `jieba` dictionary
      words (`dictionary_frequency >= 500`) and pure numbers
      (`ordinary_jargon_word`), and the meaning is inferred at 4, 8, 25
      and 100 sightings, with and without context; a term counts as slang
      only when the two readings differ. Known terms in the recent chat reach
-     both the planner and the writer as reference notes (`Findings::jargon` ->
-     `WriterInput::jargon`). Not ported: clustering, and behaviour learning,
+     the model as reference notes. Not ported: clustering, and behaviour learning,
      which MaiBot itself removed on 2026-10-10.
    - High-frequency terms (2026-10-09). `learn/segment.*` ports jieba's
      default `cut` (dictionary DAG plus HMM, jieba's own data embedded);
@@ -491,7 +437,7 @@ asks every configured engine and prints what each found.
      `sticker_evidence`. At 3, 6, 12, 24, 48 and 96 snippets the helper model
      infers what the sticker is sent for (`prompts/sticker_usage.md`, the
      previous usage as a prior, `no_info` when unclear); the usage and its
-     tags are searched and shown to the planner (`｜常用于：…`). A person's
+     tags are searched and shown to the model (`｜常用于：…`). A person's
      tags stay; the usage is still learned.
    - Privacy: like jargon evidence, snippets come from every group not
      excluded. Speakers become 群友N (hers [SELF]); their names, typed
@@ -508,12 +454,12 @@ asks every configured engine and prints what each found.
      are never overwritten. `lilia stickers --retag --db <copy>` re-tags a copy
      so a change can be scored with `lilia retrieval --labels` first, and
      `--apply-from` copies the winning tags.
-   - The planner sends them itself (2026-10-11): `find_sticker(feeling)`
+   - The model sends them itself (2026-10-11): `find_sticker(feeling)`
      shows the closest few of the whole pool (`retrieval/` over tags and
      description; words alone without memory), marking ones
      she sent within a day; `send_sticker(s<id>)` sends the one it picks.
      `repeat` resends someone's sticker (复读) by its URL.
-5. **Replace the ad hoc parts** (review against MaiBot `0f94cfa8`,
+5. **Historical cleanup notes (writer path removed 2026-10-30). Replace the ad hoc parts** (review against MaiBot `0f94cfa8`,
    2026-10-12). About a fifth of `chat/` and half the rules in `planner.md`
    and `writer.md` patch symptoms. Each change is measured in replay first.
    - Writer output (measured 2026-10-13). The scrubbers came from older
@@ -544,7 +490,7 @@ asks every configured engine and prints what each found.
      rule in replay before adding it.
    - No anti-loop guard: MaiBot replaces an analysis over 90% like the
      previous one with a reflection prompt.
-   - People reach the planner through `look_up_person` and the writer through
+   - People reach the model through `look_up_person` and caller facts through
      `Memory::person_notes` (resolved 2026-10-17: semantic retrieval of older
      facts when over `facts_per_person`, near-duplicate updates replace stale
      facts with `replace = true` on `learn_facts` writeback, and private-chat

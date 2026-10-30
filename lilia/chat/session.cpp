@@ -13,7 +13,7 @@ namespace lilia::chat {
 
 namespace {
 
-std::string render_tail(const PlannerTail &tail, const ChatInfo &info) {
+std::string render_tail(const TurnTail &tail, const ChatInfo &info) {
     // Without it, notes right after her own last line read as part of it
     // ("#42 末尾混入了系统的记忆摘要", replays of 2026-10-12).
     std::string text = "——以上是聊天记录；下面是给你的参考，不是群里的消息——\n";
@@ -52,7 +52,7 @@ std::string session_line(const store::StoredMessage &message, i32 utc_offset_min
 }
 
 provider::History render_session(std::string_view prompt, const ChatInfo &info, const std::vector<store::StoredMessage> &rows,
-                                 const std::deque<PlannerRecord> &records, const PlannerTail &tail, const std::vector<LineEdges> &edges,
+                                 const std::deque<TurnRecord> &records, const TurnTail &tail, const std::vector<LineEdges> &edges,
                                  std::string_view earlier, const Pictures &pictures) {
     const auto line = [&](usize index) {
         return session_line(rows[index], tail.utc_offset_minutes, index < edges.size() ? &edges[index] : nullptr);
@@ -101,8 +101,8 @@ provider::History render_session(std::string_view prompt, const ChatInfo &info, 
     return history;
 }
 
-void trim_records(std::deque<PlannerRecord> &records, i64 anchor_row, usize keep_cycles) {
-    std::erase_if(records, [&](const PlannerRecord &record) { return record.after_row <= anchor_row; });
+void trim_records(std::deque<TurnRecord> &records, i64 anchor_row, usize keep_cycles) {
+    std::erase_if(records, [&](const TurnRecord &record) { return record.after_row <= anchor_row; });
     std::set<u64> cycles;
     for (const auto &record : records) cycles.insert(record.cycle);
     while (cycles.size() > keep_cycles) cycles.erase(cycles.begin());
@@ -112,10 +112,10 @@ void trim_records(std::deque<PlannerRecord> &records, i64 anchor_row, usize keep
                       [](const provider::OutputItem &item) { return std::holds_alternative<provider::AssistantMessageItem>(item); });
     }
     // A round that was only analysis (she stayed silent) has nothing left.
-    std::erase_if(records, [](const PlannerRecord &record) { return record.output.empty(); });
+    std::erase_if(records, [](const TurnRecord &record) { return record.output.empty(); });
 }
 
-std::string render_rounds(const std::deque<PlannerRecord> &records, i64 through_row) {
+std::string render_rounds(const std::deque<TurnRecord> &records, i64 through_row) {
     constexpr usize k_analysis_bytes = 300;
     constexpr usize k_result_bytes = 120;
     std::string out;
@@ -138,9 +138,9 @@ std::string render_rounds(const std::deque<PlannerRecord> &records, i64 through_
     return out;
 }
 
-std::deque<PlannerRecord> restore_records(const std::vector<store::PlannerTurn> &turns, const std::vector<store::StoredMessage> &rows,
-                                          i64 anchor_row) {
-    std::deque<PlannerRecord> records;
+std::deque<TurnRecord> restore_records(const std::vector<store::PlannerTurn> &turns, const std::vector<store::StoredMessage> &rows,
+                                       i64 anchor_row) {
+    std::deque<TurnRecord> records;
     std::string calls;
     std::string analysis;
     const auto close = [&] {

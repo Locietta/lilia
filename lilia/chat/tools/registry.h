@@ -34,7 +34,7 @@ enum struct Next {
 
 /// What one tool call came to.
 struct Step {
-    std::string receipt; ///< its result, for the planner
+    std::string receipt; ///< its result, for the model
     Next next = Next::GO_ON;
     std::string ended; ///< why the turn ended (Next::END)
 };
@@ -45,14 +45,13 @@ struct ToolContext {
     const store::ChatKey &chat;
     const ChatInfo &info;
     const std::vector<store::StoredMessage> &rows;
-    detail::Findings &found;
+    std::string_view presence;
     usize &waits;
     usize &replies;
-    bool writes = false;
     std::move_only_function<lighter::Task<detail::Delivered>(Plan)> reply_to;
 };
 
-/// One planner tool: whether the chat offers it this turn, how often a turn
+/// One model tool: whether the chat offers it this turn, how often a turn
 /// may call it, and what a call does.
 struct ToolHandler {
     std::string_view name;
@@ -64,13 +63,13 @@ struct ToolHandler {
     usize used = 0; ///< calls run this turn
 };
 
-/// The planner's tools; the same every round, so they never break the cache.
-std::vector<provider::ToolDefinition> planner_tools(const PlannerToolSet &set);
+/// The model's tools; the same every round, so they never break the cache.
+std::vector<provider::ToolDefinition> turn_tools(const TurnToolSet &set);
 
-/// Reads the arguments of one planner tool call. Targets are "#<row id>"
+/// Reads the arguments of one model tool call. Targets are "#<row id>"
 /// among `rows`; waits are clamped to 1..60 seconds. A call it cannot read (a
 /// target not shown, a wait without seconds) gives the receipt telling the
-/// planner why. A tool with no arguments for a Plan (search_web, or a name that
+/// model why. A tool with no arguments for a Plan (search_web, or a name that
 /// is no tool) reads as an empty Plan.
 std::expected<Plan, std::string> parse_call(const provider::ToolCall &call, const std::vector<store::StoredMessage> &rows);
 
@@ -82,7 +81,7 @@ Plan parse_plan(const std::vector<provider::OutputItem> &items, const std::vecto
 std::optional<i64> parse_reminder(std::string_view text);
 
 /// Builds the handlers for the tools offered this turn.
-std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const PlannerToolSet &offered);
+std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet &offered);
 
 /// Executes one tool call with its handler, argument validation, and limits.
 lighter::Task<Step> execute_tool_call(std::span<ToolHandler> handlers, const provider::ToolCall &call,

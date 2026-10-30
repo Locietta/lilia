@@ -152,40 +152,33 @@ provider::Provider make_client(const ModelConfig &model, const std::string &kind
 
 } // namespace
 
-provider::Provider make_planner(const ModelConfig &model) {
-    const bool own = !model.planner_base_url.empty();
-    return make_client(model, own ? model.planner_provider : model.provider, own ? model.planner_base_url : model.base_url,
-                       own ? model.planner_api_key : model.api_key, model.planner_model, model.planner_tokens(), model.planner_force_tool,
-                       own && model.planner_bearer, own ? model.planner_thinking_off : std::string(), true, model.planner_reasoning_effort);
-}
-
-provider::Provider make_selector(const ModelConfig &model) {
-    const bool own = !model.planner_base_url.empty();
-    return make_client(model, own ? model.planner_provider : model.provider, own ? model.planner_base_url : model.base_url,
-                       own ? model.planner_api_key : model.api_key, model.planner_model, model.planner_max_tokens, true,
-                       own && model.planner_bearer, own ? model.planner_thinking_off : std::string(), false,
-                       model.planner_reasoning_effort);
+provider::Provider make_chat(const ModelConfig &model) {
+    const bool own = !model.chat_base_url.empty();
+    return make_client(model, model.chat_provider.empty() ? model.provider : model.chat_provider,
+                       own ? model.chat_base_url : model.base_url, model.chat_api_key.empty() ? model.api_key : model.chat_api_key,
+                       model.model, model.max_tokens, false, own && model.chat_bearer, own ? model.chat_thinking_off : std::string(), true,
+                       model.chat_reasoning_effort);
 }
 
 provider::Provider make_warmer(const ModelConfig &model) {
-    // The planner's request but one output token: max_tokens is not part of
+    // The model's request but one output token: max_tokens is not part of
     // what the cache matches; tool_choice and thinking are, so they stay.
-    const bool own = !model.planner_base_url.empty();
-    return make_client(model, own ? model.planner_provider : model.provider, own ? model.planner_base_url : model.base_url,
-                       own ? model.planner_api_key : model.api_key, model.planner_model, 1, model.planner_force_tool,
-                       own && model.planner_bearer, own ? model.planner_thinking_off : std::string(), true, model.planner_reasoning_effort);
+    const bool own = !model.chat_base_url.empty();
+    return make_client(model, model.chat_provider.empty() ? model.provider : model.chat_provider,
+                       own ? model.chat_base_url : model.base_url, model.chat_api_key.empty() ? model.api_key : model.chat_api_key,
+                       model.model, 1, false, own && model.chat_bearer, own ? model.chat_thinking_off : std::string(), true,
+                       model.chat_reasoning_effort);
 }
 
-std::vector<chat::Responder::NamedProvider> make_planner_fallbacks(const ModelConfig &model) {
+std::vector<chat::Responder::NamedProvider> make_fallbacks(const ModelConfig &model) {
     std::vector<chat::Responder::NamedProvider> fallbacks;
-    for (const auto &fallback : model.planner_fallbacks) {
+    for (const auto &fallback : model.fallbacks) {
         const bool own = !fallback.base_url.empty();
         fallbacks.push_back({
             .model = fallback.model,
             .provider = make_client(model, own ? fallback.provider : model.provider, own ? fallback.base_url : model.base_url,
-                                    fallback.api_key.empty() ? model.api_key : fallback.api_key, fallback.model, model.planner_tokens(),
-                                    model.planner_force_tool, !fallback.api_key.empty() && fallback.bearer, fallback.thinking_off, true,
-                                    fallback.reasoning_effort),
+                                    fallback.api_key.empty() ? model.api_key : fallback.api_key, fallback.model, model.max_tokens, false,
+                                    !fallback.api_key.empty() && fallback.bearer, fallback.thinking_off, true, fallback.reasoning_effort),
         });
     }
     return fallbacks;
@@ -237,48 +230,6 @@ provider::Provider make_searcher(const Config &config) {
                        false, !hosted.api_key.empty() && hosted.bearer, hosted.thinking_off, true, hosted.reasoning_effort);
 }
 
-provider::Provider make_writer(const ModelConfig &model) {
-    const bool own = !model.writer_base_url.empty();
-    return make_provider(own ? model.writer_provider : model.provider,
-                         anthropic::ClientOptions{
-                             .auth = provider::api_key_auth(model.writer_api_key.empty() ? model.api_key : model.writer_api_key,
-                                                            !model.writer_api_key.empty() && model.writer_bearer),
-                             .base_url = own ? model.writer_base_url : model.base_url,
-                             .model = model.model,
-                             .reasoning_effort = model.writer_reasoning_effort ? model.writer_reasoning_effort : model.reasoning_effort,
-                             .disable_thinking = !model.thinking,
-                             .thinking_off = model.writer_thinking_off.empty() ? "disabled" : model.writer_thinking_off,
-                             .temperature = model.writer_temperature,
-                             .max_tokens = model.max_tokens,
-                             .prompt_cache = model.model.starts_with("claude"),
-                         });
-}
-
-std::vector<chat::Responder::NamedProvider> make_writer_fallbacks(const ModelConfig &model) {
-    std::vector<chat::Responder::NamedProvider> fallbacks;
-    for (const auto &fallback : model.writer_fallbacks) {
-        const bool own = !fallback.base_url.empty();
-        fallbacks.push_back({
-            .model = fallback.model,
-            .provider =
-                make_provider(own ? fallback.provider : model.provider,
-                              anthropic::ClientOptions{
-                                  .auth = provider::api_key_auth(fallback.api_key.empty() ? model.api_key : fallback.api_key,
-                                                                 !fallback.api_key.empty() && fallback.bearer),
-                                  .base_url = own ? fallback.base_url : model.base_url,
-                                  .model = fallback.model,
-                                  .reasoning_effort = fallback.reasoning_effort ? fallback.reasoning_effort : model.reasoning_effort,
-                                  .disable_thinking = !model.thinking,
-                                  .thinking_off = fallback.thinking_off.empty() ? "disabled" : fallback.thinking_off,
-                                  .temperature = model.writer_temperature,
-                                  .max_tokens = model.max_tokens,
-                                  .prompt_cache = fallback.model.starts_with("claude"),
-                              }),
-        });
-    }
-    return fallbacks;
-}
-
 namespace {
 
 std::optional<std::vector<ReplayLine>> read_log(const std::filesystem::path &log) {
@@ -311,22 +262,20 @@ std::optional<std::string> read_prompt(const std::filesystem::path &path) {
     return std::string(std::istreambuf_iterator<char>(input), {});
 }
 
-/// A responder for one probe run: the persona, fallbacks and planner prompt
+/// A responder for one probe run: the persona, fallbacks and model prompt
 /// the run asks for, without delays. Null (reported) when the persona cannot
 /// be read.
 std::unique_ptr<chat::Responder> probe_responder(const Config &config, store::Store &store, chat::Responder::Spawn spawn,
-                                                 const std::optional<std::filesystem::path> &persona, const std::string &planner_prompt) {
+                                                 const std::optional<std::filesystem::path> &persona, const std::string &chat_prompt) {
     auto responder =
-        std::make_unique<chat::Responder>(config, store, make_planner(config.model), make_searcher(config), make_writer(config.model),
+        std::make_unique<chat::Responder>(config, store, make_chat(config.model), make_searcher(config),
                                           persona.value_or(std::filesystem::path(config.data_dir) / "persona.md"), std::move(spawn));
     if (auto loaded = responder->reload_persona(); loaded.has_error()) {
         std::fprintf(stderr, "%s\n", loaded.error().message().c_str());
         return nullptr;
     }
-    responder->writer_fallbacks = make_writer_fallbacks(config.model);
-    responder->planner_fallbacks = make_planner_fallbacks(config.model);
-    responder->selector = make_selector(config.model);
-    responder->planner_prompt = planner_prompt;
+    responder->fallbacks = make_fallbacks(config.model);
+    responder->chat_prompt = chat_prompt;
     responder->realtime = false;
     return responder;
 }
@@ -334,8 +283,8 @@ std::unique_ptr<chat::Responder> probe_responder(const Config &config, store::St
 } // namespace
 
 Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std::filesystem::path> persona,
-                     std::optional<std::filesystem::path> habits, std::optional<std::filesystem::path> writer_prompt,
-                     std::optional<std::filesystem::path> stickers, std::optional<usize> continue_at, bool forced) {
+                     std::optional<std::filesystem::path> habits, std::optional<std::filesystem::path> stickers,
+                     std::optional<usize> continue_at, bool forced) {
     auto parsed = read_log(log);
     if (!parsed) co_return 1;
     auto lines = *std::move(parsed);
@@ -403,21 +352,14 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
     }
 
     lighter::TaskGroup tasks(lighter::EventLoop::current());
-    chat::Responder responder(config, *store, make_planner(config.model), make_searcher(config), make_writer(config.model),
+    chat::Responder responder(config, *store, make_chat(config.model), make_searcher(config),
                               persona.value_or(std::filesystem::path(config.data_dir) / "persona.md"),
                               [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
     if (auto loaded = responder.reload_persona(); loaded.has_error()) {
         std::fprintf(stderr, "%s\n", loaded.error().message().c_str());
         co_return 1;
     }
-    if (writer_prompt) {
-        auto rules = read_prompt(*writer_prompt);
-        if (!rules) co_return 1;
-        responder.writer_rules = *std::move(rules);
-    }
-    responder.writer_fallbacks = make_writer_fallbacks(config.model);
-    responder.planner_fallbacks = make_planner_fallbacks(config.model);
-    responder.selector = make_selector(config.model);
+    responder.fallbacks = make_fallbacks(config.model);
     auto web = search::make_web(config.search);
     responder.web = &web;
     responder.digester = make_digester(config.model);
@@ -492,7 +434,7 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
         if (!plan.analysis.empty()) print(std::format("        ~ {}", plan.analysis));
         if (plan.wait > 0) {
             print(std::format("        · 等 {} 秒：{}", plan.wait, plan.reason));
-        } else if (plan.repeat || plan.intent == "复读") {
+        } else if (plan.repeat) {
             print("        · 复读");
         } else if (!plan.sticker.empty()) {
             print(std::format("        · 表情包 {}", plan.sticker));
@@ -503,7 +445,7 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
         } else {
             // Notices (a poke, a reminder) have negative ids.
             print(std::format("        · 回复 {}（{}{}）：{}", plan.target < 0 ? std::string("通知") : std::to_string(plan.target),
-                              style_name(plan.style), plan.quote ? "，引用" : "", plan.text.empty() ? plan.intent : plan.text));
+                              style_name(plan.style), plan.quote ? "，引用" : "", plan.text));
         }
     };
 
@@ -531,7 +473,7 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
     };
     const store::ChatKey replay_chat{.type = "group", .id = k_replay_group};
     // One line of the log arrives: printed, then ingested (hers are stored as
-    // said before). Returns the chat when the planner should look.
+    // said before). Returns the chat when the model should look.
     const auto feed = [&](const ReplayLine &line) -> std::optional<store::ChatKey> {
         sim = std::max(sim, line.t);
         const i64 id = ++message_id;
@@ -574,7 +516,7 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
             .message = std::move(message),
         };
         return responder.ingest(event);
-    }; // A planner wait: the clock moves on, and the lines of that time arrive.
+    }; // A model wait: the clock moves on, and the lines of that time arrive.
     responder.pause = [&](const store::ChatKey &, i64 seconds) -> Task<> {
         sim += seconds;
         while (next_line < lines.size() && lines[next_line].t <= sim) std::ignore = feed(lines[next_line++]);
@@ -597,7 +539,7 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
         };
         responder.observer = [&outcome](const store::ChatKey &, const chat::Plan &plan, const std::vector<std::string> &) {
             outcome.decisions.push_back(plan.wait > 0 ? std::format("wait {}: {}", plan.wait, plan.reason) :
-                                        plan.reply    ? std::format("reply {}: {}", plan.target, plan.intent) :
+                                        plan.reply    ? std::format("reply {}: {}", plan.target, plan.text) :
                                                         std::format("end: {}", plan.reason));
         };
         responder.pause = [&sim](const store::ChatKey &, i64 seconds) -> Task<> {
@@ -667,14 +609,14 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
 }
 
 Task<int> run_probes(Config config, std::filesystem::path log, std::optional<std::filesystem::path> persona, usize repeat,
-                     std::optional<std::filesystem::path> planner_prompt) {
+                     std::optional<std::filesystem::path> chat_prompt) {
     auto parsed = read_log(log);
     if (!parsed) co_return 1;
-    std::string planner_text;
-    if (planner_prompt) {
-        auto text = read_prompt(*planner_prompt);
+    std::string prompt_text;
+    if (chat_prompt) {
+        auto text = read_prompt(*chat_prompt);
         if (!text) co_return 1;
-        planner_text = *std::move(text);
+        prompt_text = *std::move(text);
     }
     const auto lines = *std::move(parsed);
     config.chat.groups = {k_replay_group};
@@ -710,7 +652,7 @@ Task<int> run_probes(Config config, std::filesystem::path log, std::optional<std
             if (store.has_error()) co_return 1;
             lighter::TaskGroup tasks(lighter::EventLoop::current());
             const auto made =
-                probe_responder(config, *store, [&tasks](Task<> task) { tasks.spawn(std::move(task)); }, persona, planner_text);
+                probe_responder(config, *store, [&tasks](Task<> task) { tasks.spawn(std::move(task)); }, persona, prompt_text);
             if (!made) co_return 1;
             auto &responder = *made;
             responder.self = {.user_id = k_replay_self, .nickname = config.chat.name};
@@ -879,16 +821,16 @@ i64 self_id_of(store::Store &store, const std::vector<i64> &groups) {
 }
 
 Task<int> run_db_probes(Config config, std::filesystem::path database, std::optional<std::filesystem::path> persona, usize repeat,
-                        usize limit, std::optional<std::filesystem::path> planner_prompt) {
-    // Private conversations: the info log would show the planner's analyses
+                        usize limit, std::optional<std::filesystem::path> chat_prompt) {
+    // Private conversations: the info log would show the model's analyses
     // and what she said.
     if (static_cast<int>(log::g_threshold) > static_cast<int>(log::Level::WARN)) log::g_threshold = log::Level::WARN;
     config.feedback.enabled = false;
-    std::string planner_text;
-    if (planner_prompt) {
-        auto text = read_prompt(*planner_prompt);
+    std::string prompt_text;
+    if (chat_prompt) {
+        auto text = read_prompt(*chat_prompt);
         if (!text) co_return 1;
-        planner_text = *std::move(text);
+        prompt_text = *std::move(text);
     }
     auto source = store::Store::open_readonly(database);
     auto labels = source.has_value() ? source->addressee_labels(0) :
@@ -940,7 +882,7 @@ Task<int> run_db_probes(Config config, std::filesystem::path database, std::opti
             if (store.has_error()) co_return 1;
             lighter::TaskGroup tasks(lighter::EventLoop::current());
             const auto made =
-                probe_responder(config, *store, [&tasks](Task<> task) { tasks.spawn(std::move(task)); }, persona, planner_text);
+                probe_responder(config, *store, [&tasks](Task<> task) { tasks.spawn(std::move(task)); }, persona, prompt_text);
             if (!made) co_return 1;
             auto &responder = *made;
             responder.self = {.user_id = self_id, .nickname = config.chat.name};

@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Evaluate lilia's speaking policy on replay probe cases.
 
-Four cells compare `model.planner_writes` (false/true) with the current group
-prompt or a candidate group prompt.  Every (scenario, repeat, cell) is one
+Two cells compare the current group prompt with a candidate group prompt.  Every (scenario, repeat, cell) is one
 fresh `lilia replay ... --probe --repeat 1` process with its own in-memory
 database and data directory.
 
@@ -35,8 +34,8 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-PLANNER_TEMPLATE = ROOT / "lilia" / "prompts" / "planner.md"
-CURRENT_GROUP_PROMPT = ROOT / "lilia" / "prompts" / "planner_group.md"
+CHAT_TEMPLATE = ROOT / "lilia" / "prompts" / "chat.md"
+CURRENT_GROUP_PROMPT = ROOT / "lilia" / "prompts" / "chat_group.md"
 
 SHUFFLE_SEED = 0x5EED
 MAX_JOBS = 64
@@ -44,10 +43,8 @@ PROBE_PREFIX = "PROBE "
 SUMMARY_PREFIX = "SUMMARY "
 SITUATION = "{situation}"
 
-SUCCESS_CALL_RE = re.compile(
-    r"\b(planner|writer|select|selector) call for .+? in (\d+) ms:"
-)
-SERVICE_WORD_RE = re.compile(r"\b(planner|writer|select|selector)\b", re.IGNORECASE)
+SUCCESS_CALL_RE = re.compile(r"\b(chat) call for .+? in (\d+) ms:")
+SERVICE_WORD_RE = re.compile(r"\b(chat)\b", re.IGNORECASE)
 
 
 class EvalError(Exception):
@@ -81,7 +78,6 @@ class Scenario:
 @dataclass(frozen=True)
 class Cell:
     name: str
-    planner_writes: bool
     group_prompt: str
 
 
@@ -104,9 +100,7 @@ class Probe:
 
 @dataclass(frozen=True)
 class Health:
-    planner_calls: int
-    writer_calls: int
-    selector_calls: int
+    chat_calls: int
     model_ms: int | None
     failure: bool
 
@@ -297,28 +291,24 @@ def load_cases(path: Path) -> tuple[list[Scenario], str]:
 
 
 def compose_prompt(template: str, group_prompt: str) -> str:
-    """Put the group prompt into the planner template's only {situation}."""
+    """Put the group prompt into the chat template's only {situation}."""
 
     count = template.count(SITUATION)
     if count != 1:
         raise EvalError(
-            f"planner template must contain exactly one {SITUATION} (found {count})"
+            f"chat template must contain exactly one {SITUATION} (found {count})"
         )
     return template.replace(SITUATION, group_prompt, 1)
 
 
-def make_run_config(
-    base: dict[str, Any], planner_writes: bool, data_dir: Path
-) -> dict[str, Any]:
+def make_run_config(base: dict[str, Any], data_dir: Path) -> dict[str, Any]:
     """Deep-copy the base config and change only the four evaluation knobs."""
 
     config = copy.deepcopy(base)
     model = config.get("model")
     if not isinstance(model, dict):
         raise ConfigError("config must contain a model object")
-    model["planner_writes"] = planner_writes
-    model["writer_fallbacks"] = []
-    model["planner_fallbacks"] = []
+    model["fallbacks"] = []
     model["helper_fallbacks"] = []
     model["cache_keepalive_minutes"] = 0
     config["data_dir"] = str(data_dir)
@@ -327,10 +317,8 @@ def make_run_config(
 
 def make_cells() -> list[Cell]:
     return [
-        Cell("writes-false-current", False, "current"),
-        Cell("writes-false-candidate", False, "candidate"),
-        Cell("writes-true-current", True, "current"),
-        Cell("writes-true-candidate", True, "candidate"),
+        Cell("current", "current"),
+        Cell("candidate", "candidate"),
     ]
 
 
@@ -490,9 +478,7 @@ def parse_probe_stdout(
 
 
 def scan_stderr(stderr: str) -> Health:
-    planner_calls = 0
-    writer_calls = 0
-    selector_calls = 0
+    chat_calls = 0
     model_ms = 0
     saw_duration = False
     failure = False
@@ -502,23 +488,17 @@ def scan_stderr(stderr: str) -> Health:
             saw_duration = True
             purpose = match.group(1)
             model_ms += int(match.group(2))
-            if purpose == "planner":
-                planner_calls += 1
-            elif purpose == "writer":
-                writer_calls += 1
-            else:
-                selector_calls += 1
+            if purpose == "chat":
+                chat_calls += 1
         lowered = line.lower()
         if (
-            "planner call failed" in lowered
+            "model call failed" in lowered
             or "the reply failed" in lowered
             or ("failed" in lowered and SERVICE_WORD_RE.search(line))
         ):
             failure = True
     return Health(
-        planner_calls=planner_calls,
-        writer_calls=writer_calls,
-        selector_calls=selector_calls,
+        chat_calls=chat_calls,
         model_ms=model_ms if saw_duration else None,
         failure=failure,
     )
@@ -543,8 +523,8 @@ def evaluate_output(
     health = scan_stderr(stderr)
     if health.failure:
         reasons.append("service failure in stderr")
-    if health.planner_calls == 0:
-        reasons.append("no successful planner call log")
+    if health.chat_calls == 0:
+        reasons.append("no successful chat call log")
     if returncode != 0:
         reasons.append(f"exit code {returncode}")
 
@@ -567,9 +547,7 @@ def evaluate_output(
         "decision_error": ", ".join(decision_errors) or None,
         "invalid_reason": "; ".join(reasons) or None,
         "model_ms": health.model_ms,
-        "planner_calls": health.planner_calls,
-        "writer_calls": health.writer_calls,
-        "selector_calls": health.selector_calls,
+        "chat_calls": health.chat_calls,
     }
 
 
@@ -600,7 +578,6 @@ def _invalid_run(run: Run, reason: str, elapsed: float) -> dict[str, Any]:
     return {
         "order": run.order,
         "cell": run.cell.name,
-        "planner_writes": run.cell.planner_writes,
         "group_prompt": run.cell.group_prompt,
         "scenario": run.scenario.name,
         "repeat": run.repeat,
@@ -614,9 +591,7 @@ def _invalid_run(run: Run, reason: str, elapsed: float) -> dict[str, Any]:
         "decision_error": None,
         "invalid_reason": reason,
         "model_ms": None,
-        "planner_calls": 0,
-        "writer_calls": 0,
-        "selector_calls": 0,
+        "chat_calls": 0,
         "elapsed": round(elapsed, 3),
         "exit_code": None,
         "timed_out": False,
@@ -633,7 +608,7 @@ def execute_run(run: Run, context: RunContext) -> dict[str, Any]:
     config_path = directory / "config.json"
     write_json_private(
         config_path,
-        make_run_config(context.base_config, run.cell.planner_writes, data_dir),
+        make_run_config(context.base_config, data_dir),
     )
     case_path = context.case_paths[run.scenario.name]
     prompt_path = context.prompt_paths[run.cell.group_prompt]
@@ -646,7 +621,7 @@ def execute_run(run: Run, context: RunContext) -> dict[str, Any]:
         "1",
         "--config",
         str(config_path),
-        "--planner-prompt",
+        "--chat-prompt",
         str(prompt_path),
     ]
     stdout_path = directory / "stdout.txt"
@@ -695,7 +670,6 @@ def execute_run(run: Run, context: RunContext) -> dict[str, Any]:
             {
                 "order": run.order,
                 "cell": run.cell.name,
-                "planner_writes": run.cell.planner_writes,
                 "group_prompt": run.cell.group_prompt,
                 "scenario": run.scenario.name,
                 "repeat": run.repeat,
@@ -716,7 +690,7 @@ def _model_names(config: dict[str, Any]) -> dict[str, str]:
     if not isinstance(model, dict):
         return {}
     names: dict[str, str] = {}
-    for key in ("model", "planner_model", "helper_model", "vision_model"):
+    for key in ("model", "helper_model", "vision_model"):
         value = model.get(key)
         if isinstance(value, str):
             names[key] = value
@@ -753,21 +727,16 @@ def build_manifest(
             "binary_sha256": binary_hash,
             "cases_sha256": cases_hash,
             "config_sha256": config_hash,
-            "planner_template_sha256": prompt_hashes["template"],
+            "chat_template_sha256": prompt_hashes["template"],
             "current_group_prompt_sha256": prompt_hashes["current"],
             "candidate_group_prompt_sha256": prompt_hashes["candidate"],
             "composed_current_sha256": prompt_hashes["composed_current"],
             "composed_candidate_sha256": prompt_hashes["composed_candidate"],
         },
-        "write_pipelines": [
-            {"name": "writer", "planner_writes": False},
-            {"name": "planner-writes", "planner_writes": True},
-        ],
         "group_prompts": ["current", "candidate"],
         "cells": [
             {
                 "name": cell.name,
-                "planner_writes": cell.planner_writes,
                 "group_prompt": cell.group_prompt,
             }
             for cell in cells
@@ -1001,7 +970,7 @@ def run(args: argparse.Namespace) -> int:
     base_config = load_config(config_path)
     scenarios, cases_hash = load_cases(cases_path)
 
-    template = read_text(PLANNER_TEMPLATE, "planner template")
+    template = read_text(CHAT_TEMPLATE, "chat template")
     current = read_text(CURRENT_GROUP_PROMPT, "current group prompt")
     candidate = read_text(candidate_path, "candidate group prompt")
     composed = {

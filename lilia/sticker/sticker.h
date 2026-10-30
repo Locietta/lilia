@@ -92,7 +92,7 @@ std::string lexical_text(const store::Sticker &sticker);
 std::vector<store::Sticker> match(std::vector<store::Sticker> pool, std::string_view feeling, usize count, std::mt19937 &rng,
                                   const Weighing &weighing = {});
 
-/// "s12": how the planner names a sticker.
+/// "s12": how the model names a sticker.
 std::string handle(const store::Sticker &sticker);
 
 /// "s12", "#s12" or "12" -> 12.

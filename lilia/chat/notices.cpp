@@ -120,7 +120,7 @@ std::vector<store::ChatKey> Responder::fire_reminders() {
         log::info("{}: reminder r{} is due: {}", describe(chat), reminder.id, reminder.note);
         auto &state = chats[chat];
         if (state.muted_until > now()) continue;
-        // Like being called: the planner looks at once.
+        // Like being called: the model looks at once.
         state.flow.addressed = line.message_id;
         state.flow.unseen.push_back(std::move(line));
         state.arrival->set();
@@ -151,7 +151,7 @@ void Responder::notice(const onebot::NoticeEvent &notice) {
         auto line = record_notice(this, chat, notice.time,
                                   std::format("{}戳了戳{}", person(this, chat, notice.user_id), person(this, chat, *notice.target_id)),
                                   notice.user_id);
-        // Poked: like an @, the planner looks at once (and may poke back).
+        // Poked: like an @, the model looks at once (and may poke back).
         if (notice.target_id == self.user_id && notice.user_id != self.user_id && state.muted_until <= now()) {
             state.flow.addressed = line.message_id;
             state.flow.unseen.push_back(std::move(line));

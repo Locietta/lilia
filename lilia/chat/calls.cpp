@@ -9,7 +9,7 @@
 #include <lilia/calls.h>
 #include <lilia/log.h>
 
-// Model calls (deadlines, usage records, planner fallbacks) and sending.
+// Model calls (deadlines, usage records, model fallbacks) and sending.
 
 namespace lilia::chat {
 
@@ -18,15 +18,13 @@ using namespace detail;
 
 namespace {
 
-/// A failing planner model is skipped (fallbacks answer) for this long.
-constexpr i64 k_planner_rest_seconds = 600;
+/// A failing chat model is skipped (fallbacks answer) for this long.
+constexpr i64 k_model_rest_seconds = 600;
 
 /// Per-purpose deadline for one model call (including the client's retries).
 std::chrono::seconds call_deadline(const Responder *r, std::string_view purpose) {
     const auto &model = r->config.model;
-    return std::chrono::seconds(purpose == "search" ? model.search_timeout_seconds :
-                                purpose == "writer" ? model.writer_timeout_seconds :
-                                                      model.timeout_seconds);
+    return std::chrono::seconds(purpose == "search" ? model.search_timeout_seconds : model.timeout_seconds);
 }
 
 /// Claude's cache entry lives 5 minutes from the start of the call that last
@@ -38,10 +36,10 @@ Task<> warm(Responder *r, store::ChatKey chat, u64 generation) {
         co_await lighter::sleep(std::chrono::minutes(k_warm_minutes));
         const auto &state = r->chats[chat];
         // A newer prompt took over, or the fallbacks answer: nothing to keep.
-        if (state.warm_generation != generation || r->now() < r->planner_down_until) co_return;
+        if (state.warm_generation != generation || r->now() < r->model_down_until) co_return;
         const auto prompt = state.warm_prompt;
         const auto tools = state.warm_tools;
-        std::ignore = co_await call_model(r, *r->warmer, r->config.model.planner_model, "keep-warm", chat, prompt, tools);
+        std::ignore = co_await call_model(r, *r->warmer, r->config.model.model, "keep-warm", chat, prompt, tools);
     }
 }
 
@@ -107,51 +105,41 @@ Task<std::optional<std::vector<provider::OutputItem>>> call_model(Responder *r, 
     store::LlmCall call{.time = r->now(), .chat = chat, .model = std::move(model)};
     const auto clock = std::chrono::steady_clock::now();
     // A request that never finishes must not leave her silent: past the
-    // deadline it fails like any other error (and the writer falls back).
+    // deadline it fails like any other error (and the model falls back).
     auto items = co_await call_recorded(provider, history, tools, call_deadline(r, purpose), r->store, call);
     const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - clock).count();
+    const auto label = purpose == "planner" ? std::string_view("chat") : purpose;
     if (items.has_error()) {
-        log::error("{} call for {} failed after {} ms: {}", purpose, describe(chat), took, call.error);
+        log::error("{} call for {} failed after {} ms: {}", label, describe(chat), took, call.error);
         if (failure) *failure = std::move(items).error();
         co_return std::nullopt;
     }
-    log::info("{} call for {} in {} ms: {} in / {} out / {} cache read / {} cache write tokens", purpose, describe(chat), took,
+    log::info("{} call for {} in {} ms: {} in / {} out / {} cache read / {} cache write tokens", label, describe(chat), took,
               call.input_tokens, call.output_tokens, call.cache_read_tokens, call.cache_write_tokens);
     co_return *std::move(items);
 }
 
-Task<std::optional<std::vector<provider::OutputItem>>> call_planner(Responder *r, std::string_view purpose, const store::ChatKey &chat,
-                                                                    const provider::History &history,
-                                                                    const std::vector<provider::ToolDefinition> &tools) {
+Task<std::optional<std::vector<provider::OutputItem>>> call_chat(Responder *r, std::string_view purpose, const store::ChatKey &chat,
+                                                                 const provider::History &history,
+                                                                 const std::vector<provider::ToolDefinition> &tools) {
     std::optional<std::vector<provider::OutputItem>> items;
-    if (r->planner_fallbacks.empty() || r->now() >= r->planner_down_until) {
+    if (r->fallbacks.empty() || r->now() >= r->model_down_until) {
         Error failure;
-        items = co_await call_model(r, r->planner, r->config.model.planner_model, purpose, chat, history, tools, &failure);
+        items = co_await call_model(r, r->model, r->config.model.model, purpose, chat, history, tools, &failure);
         if (items) {
-            r->planner_failures = 0;
-        } else if (!r->planner_fallbacks.empty() && (failure.status == 429 || ++r->planner_failures >= 2)) {
-            r->planner_down_until = r->now() + k_planner_rest_seconds;
-            r->planner_failures = 1; // after the rest, one more failure is enough
-            log::warn("planner {} is resting for {} min; the fallbacks answer meanwhile", r->config.model.planner_model,
-                      k_planner_rest_seconds / 60);
+            r->model_failures = 0;
+        } else if (!r->fallbacks.empty() && (failure.status == 429 || ++r->model_failures >= 2)) {
+            r->model_down_until = r->now() + k_model_rest_seconds;
+            r->model_failures = 1; // after the rest, one more failure is enough
+            log::warn("model {} is resting for {} min; the fallbacks answer meanwhile", r->config.model.model, k_model_rest_seconds / 60);
         }
     }
-    for (auto &fallback : r->planner_fallbacks) {
+    for (auto &fallback : r->fallbacks) {
         if (items) break;
-        log::warn("planner fallback for {}: {}", describe(chat), fallback.model);
+        log::warn("model fallback for {}: {}", describe(chat), fallback.model);
         items = co_await call_model(r, fallback.provider, fallback.model, purpose, chat, history, tools);
     }
     co_return items;
-}
-
-Task<std::optional<std::vector<provider::OutputItem>>> call_selector(Responder *r, const store::ChatKey &chat,
-                                                                     const provider::History &history,
-                                                                     const std::vector<provider::ToolDefinition> &tools) {
-    if (r->selector && r->now() >= r->planner_down_until) {
-        if (auto items = co_await call_model(r, *r->selector, r->config.model.planner_model, "select", chat, history, tools))
-            co_return items;
-    }
-    co_return co_await call_planner(r, "select", chat, history, tools);
 }
 
 std::optional<provider::History> warm_prefix(provider::History prompt) {

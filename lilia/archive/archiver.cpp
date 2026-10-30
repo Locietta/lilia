@@ -208,7 +208,7 @@ Task<std::string> archive_one(Archiver &archiver, const std::shared_ptr<onebot::
         }
         record.source = std::move(fetched->source);
         // A sticker the collection has learned reads as its description; a
-        // picture, or a sticker not learned yet, goes to the planner as itself.
+        // picture, or a sticker not learned yet, goes to the model as itself.
         if (ref.kind == MediaKind::STICKER) {
             if (auto known = archiver.store.sticker_by_hash(record.sha1); known.has_value() && *known)
                 record.description = (*known)->description;

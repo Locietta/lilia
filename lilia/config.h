@@ -1,6 +1,5 @@
 #pragma once
 
-#include <algorithm>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -21,8 +20,7 @@ struct OneBotConfig {
     std::string access_token; ///< secret; usually "$LILIA_ONEBOT_TOKEN"
 };
 
-/// Another writer to try when the previous one fails or returns nothing.
-/// A backup model for the writer or the planner, tried when the main one fails.
+/// A backup endpoint tried when the primary model fails.
 struct ModelFallback {
     std::string model;
     std::string base_url; ///< empty means ModelConfig::base_url
@@ -39,94 +37,31 @@ struct ModelFallback {
 
 struct ModelConfig {
     std::string base_url = "https://api.deepseek.com/anthropic";
-    /// What `base_url` serves: "anthropic", an Anthropic-compatible Messages
-    /// API, or "opencode", OpenCode Go with `base_url` its API root
-    /// ("https://opencode.ai/inference/go"), which needs a conversation id
-    /// on every call. The planner, the writer and the fallbacks with an
-    /// endpoint of their own say it for theirs.
     std::string provider = "anthropic";
+    std::string api_key; ///< secret
     std::string model = "deepseek-flash";
-    std::string api_key; ///< secret; usually "$DEEPSEEK_API_KEY"
     u32 max_tokens = 2048;
-    /// Adaptive thinking with this effort ("low", "medium", "high") for every
-    /// model; unset: thinking is off (see `thinking`). The planner and the
-    /// writer may each have their own.
     std::optional<std::string> reasoning_effort;
-    std::optional<std::string> planner_reasoning_effort;
-    std::optional<std::string> writer_reasoning_effort;
-    /// Decides whether and how lilia speaks; small and fast is enough.
-    std::string planner_model = "deepseek-flash";
-    u32 planner_max_tokens = 400;
-    /// The planner writes her replies itself (reply's `text`), as one model
-    /// with tools: no writer or expression selector call, and its token limit
-    /// is at least `max_tokens`. The writer then only answers replay's forced
-    /// reply. Off: the planner gives an intent and the writer writes.
-    bool planner_writes = true;
-    /// Learning, memory summaries and search, on `base_url`; empty means
-    /// `planner_model`. Set it when the planner has its own endpoint.
+    /// Optional chat endpoint overrides; empty strings inherit the base endpoint.
+    std::string chat_base_url;
+    std::string chat_provider;
+    std::string chat_api_key;
+    bool chat_bearer = false;
+    std::string chat_thinking_off;
+    std::optional<std::string> chat_reasoning_effort;
+    std::vector<ModelFallback> fallbacks;
     std::string helper_model;
-    /// Tried in order when a call on `base_url` fails (learning, judging,
-    /// summaries, facts, pictures, the search digest); each entry's model
-    /// stands in for the role's.
     std::vector<ModelFallback> helper_fallbacks;
-    /// Let the model think before answering (slower; off by default).
     bool thinking = false;
-    /// Optional separate endpoint for the writer (`model`), e.g. MiniMax for
-    /// style while the planner stays on `base_url`. Empty means the same.
-    std::string writer_base_url;
-    std::string writer_provider = "anthropic"; ///< like `provider`, for `writer_base_url`
-    std::string writer_api_key;                ///< secret; e.g. "$MINIMAX_API_KEY"
-    /// Send the writer key as "Authorization: Bearer" instead of x-api-key
-    /// (some gateways want that).
-    bool writer_bearer = false;
-    /// What "thinking off" is sent as; empty means "disabled". Newer Claude
-    /// models (e.g. claude-sonnet-5-5) reject that and want "between_tools".
-    std::string writer_thinking_off;
-    /// Optional separate endpoint for the planner (`planner_model`); empty
-    /// means `base_url`. Search, vision and learning stay on `base_url`
-    /// (see helper_model).
-    std::string planner_base_url;
-    std::string planner_provider = "anthropic"; ///< like `provider`, for `planner_base_url`
-    std::string planner_api_key;                ///< secret
-    bool planner_bearer = false;
-    std::string planner_thinking_off; ///< like writer_thinking_off
-    /// Force a tool call with tool_choice "any". Off by default: the planner
-    /// writes a short analysis before its tool call (MaiBot's), which forcing
-    /// would prevent; an answer without a call counts as staying silent.
-    bool planner_force_tool = false;
-    /// Tried in order when a planner call fails (outage, rate limit, a used-up
-    /// subscription window). They get the planner's tool forcing and limits.
-    std::vector<ModelFallback> planner_fallbacks;
-    /// Deadlines (seconds) for one model call, retries included. Past them a
-    /// call counts as failed, so a hung request cannot leave her silent.
     u32 timeout_seconds = 30;
-    u32 writer_timeout_seconds = 40;
     u32 search_timeout_seconds = 90;
-    /// Tried in order when the writer call fails (outage, rate limit) or
-    /// comes back empty.
-    std::vector<ModelFallback> writer_fallbacks;
-    /// Show the writer the picture it answers (it always gets the planner's
-    /// description of it). Every current writer reads images.
-    bool writer_vision = true;
-    /// Writer sampling temperature; unset uses the provider default.
-    std::optional<double> writer_temperature;
-    /// Describes images and stickers (on `base_url`); empty disables it.
     std::string vision_model = "deepseek-flash";
-    /// A Claude planner's cache lives 5 minutes. While a chat stays quiet its
-    /// last planner prompt is sent again every 4 minutes (one output token,
-    /// read from the cache at a tenth of a write) for this long; 0: never.
-    /// 20 cost the least on the friend group's gaps between turns
-    /// (2026-10-14: 30% below none, 40 or 60 a little more than 20).
     u32 cache_keepalive_minutes = 20;
-    /// Let the planner look things up online (search_web; see SearchConfig).
     bool web_search = true;
 
-    const std::string &helper() const { return helper_model.empty() ? planner_model : helper_model; }
-    /// The planner's output limit: room for her replies when it writes them.
-    u32 planner_tokens() const { return planner_writes ? std::max(planner_max_tokens, max_tokens) : planner_max_tokens; }
+    const std::string &helper() const { return helper_model.empty() ? model : helper_model; }
 };
 
-/// Homophone typos in casual replies (MaiBot's chinese_typo, same defaults).
 struct TypoConfig {
     bool enabled = true;
     /// Chance a single-character word is mistyped; inside an n-character
@@ -164,7 +99,7 @@ struct ChatConfig {
     /// called (an @, a quote of hers, her name, a private message).
     u32 debounce_seconds = 3;
     /// Typing speed: a casual reply's first message waits until it could have
-    /// been typed since the planner decided, each later one for its own
+    /// been typed since the model decided, each later one for its own
     /// typing; 0 sends immediately.
     double typing_speed = 1.0;
     TypoConfig typos;
@@ -174,7 +109,7 @@ struct ChatConfig {
     /// (calls made for them; learning has its own budget).
     u64 daily_token_budget = 2'000'000;
     usize max_reply_bytes = 1'500;
-    /// Safety limits (characters) per planner style, about twice what the
+    /// Safety limits (characters) per model style, about twice what the
     /// prompt asks for: cutting a reply short leaves her mid-thought, so
     /// these only catch runaways. Whole sentences are kept where possible.
     usize short_reply_chars = 40;
@@ -209,26 +144,19 @@ struct LearningConfig {
     /// Patterns beyond this are dropped (lowest count first); 0 keeps all.
     /// A pattern is a short row, so the pool is allowed to grow.
     usize max_expressions = 0;
-    /// Candidates the selector sees per reply: retrieved by embedding against
-    /// the planner's intent (with MMR for variety), or a weighted sample when
-    /// there are no embeddings.
-    usize candidates = 30;
-    /// Patterns the selector may pick for one reply (MaiBot's is 5;
-    /// prompts/select.md asks for at most 3).
-    usize max_selected = 3;
     /// Use only patterns a person has checked (`lilia expressions --check`).
     bool checked_only = false;
     /// Chats that share learned patterns: each inner list is a sharing group,
     /// 0 stands for every chat. Empty: everything is shared.
     std::vector<std::vector<i64>> expression_groups;
     /// Slang learning (MaiBot's jargon): extract terms, infer meanings at
-    /// count thresholds, show them to the planner when they come up.
+    /// count thresholds, show them to the model when they come up.
     bool jargon = true;
     /// Sharing groups for slang, as for expressions.
     std::vector<std::vector<i64>> jargon_groups;
     /// Evidence snippets kept per term (speakers anonymised).
     usize jargon_evidence = 10;
-    /// Terms shown to the planner per turn.
+    /// Terms shown to the model per turn.
     usize jargon_matches = 10;
     /// Tokens per rolling 24 hours for background work (learning batches and
     /// sticker tagging count). Past it new learning batches wait; replies are
@@ -258,7 +186,7 @@ struct MemoryConfig {
     /// Chunks returned per search, and the least similarity that counts.
     usize search_results = 5;
     double min_score = 0.35;
-    /// Searches the planner may run before deciding.
+    /// Searches the model may run before deciding.
     usize max_searches = 2;
     /// Learn facts about the person she answers (from their own words).
     bool facts = true;
@@ -296,11 +224,11 @@ struct StickerConfig {
     usize descriptions_per_hour = 10;
     usize downloads_per_hour = 200;
     u64 max_bytes = 2ull * 1024 * 1024;
-    /// Stickers find_sticker shows the planner, and the pause between hers.
+    /// Stickers find_sticker shows the model, and the pause between hers.
     usize candidates = 8;
     i64 cooldown_seconds = 60;
     /// Learn what stickers are used for from the lines around them (searched
-    /// and shown to the planner): snippets kept per sticker, lines on each
+    /// and shown to the model): snippets kept per sticker, lines on each
     /// side, how long to wait for the lines after, inference calls per hour.
     bool usage = true;
     usize usage_evidence = 12;
@@ -313,7 +241,7 @@ struct FeedbackConfig {
     /// Judge her chats in hindsight (helper model): whom each line was said
     /// to, how her messages went down; learn an addressee prior from it.
     bool enabled = false;
-    /// Show the planner the addressee prior for new lines that name no one:
+    /// Show the model the addressee prior for new lines that name no one:
     /// the fitted model once there is one, the hand-set weights before (no
     /// model calls either way). Off, it is only logged (planner_turns).
     bool hint = true;

@@ -11,7 +11,6 @@
 #include <lighter/async/io/watcher.h>
 
 #include <xmake/bin2obj/persona_md.hpp>
-#include <xmake/bin2obj/writer_md.hpp>
 #include <xmake/version/lilia.hpp>
 
 #include <lilia/chat/detail/responder.h>
@@ -32,7 +31,7 @@ constexpr i64 k_max_debounce_seconds = 15;
 constexpr usize k_catch_up_messages = 100;
 constexpr i64 k_late_answer_seconds = 1800;
 
-/// At a trim of the log window, the planner's analyses of this many latest
+/// At a trim of the log window, the model's analyses of this many latest
 /// turns stay; older turns keep only their tool calls and results.
 constexpr usize k_kept_analyses = 6;
 
@@ -60,7 +59,7 @@ Task<> debounce(Responder *r, const store::ChatKey &chat) {
     const i64 started = r->now();
     for (;;) {
         const auto &flow = r->chats[chat].flow;
-        // Called, she looks at once; what follows reaches the planner's next round.
+        // Called, she looks at once; what follows reaches the model's next round.
         if (flow.addressed || flow.named) co_return;
         const i64 wait = flow.last_arrival + r->config.chat.debounce_seconds - r->now();
         if (wait <= 0 || r->now() - started >= k_max_debounce_seconds) co_return;
@@ -225,11 +224,10 @@ Task<> handle_admin(Responder *r, store::StoredMessage command, std::string argu
         const i64 day = local_day_start(r->now(), r->config.chat.utc_offset_minutes);
         auto used = r->store.tokens_since(day, store::TokenScope::CHATS);
         auto background = r->store.tokens_since(r->now() - 86'400, store::TokenScope::BACKGROUND);
-        reply = std::format("lilia {} ({}{})\n模型：{} / 规划 {}\n今日聊天 token：{} / {}\n24 小时学习 token：{} / {}\n已允许群：{} 个",
+        reply = std::format("lilia {} ({}{})\n模型：{}\n今日聊天 token：{} / {}\n24 小时学习 token：{} / {}\n已允许群：{} 个",
                             xmake::version::version, xmake::version::commit.substr(0, 8), xmake::version::dirty ? "-dirty" : "",
-                            r->config.model.model, r->config.model.planner_model, used.has_value() ? *used : 0,
-                            r->config.chat.daily_token_budget, background.has_value() ? *background : 0,
-                            r->config.learning.daily_token_budget, r->config.chat.groups.size());
+                            r->config.model.model, used.has_value() ? *used : 0, r->config.chat.daily_token_budget,
+                            background.has_value() ? *background : 0, r->config.learning.daily_token_budget, r->config.chat.groups.size());
     } else if (arguments == "reload") {
         auto reloaded = r->reload_persona();
         reply = reloaded.has_value() ? "人设已重新加载。" : "重新加载失败：" + reloaded.error().message();
@@ -246,12 +244,11 @@ Task<> handle_admin(Responder *r, store::StoredMessage command, std::string argu
 
 std::string_view default_persona() { return embedded(xmake::persona_md); }
 
-Responder::Responder(const Config &config, store::Store &store, provider::Provider planner, provider::Provider searcher,
-                     provider::Provider writer, std::filesystem::path persona_path, Spawn spawn)
+Responder::Responder(const Config &config, store::Store &store, provider::Provider model, provider::Provider searcher,
+                     std::filesystem::path persona_path, Spawn spawn)
     : now([] { return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }),
-      config(config), store(store), planner(std::move(planner)), searcher(std::move(searcher)), writer(std::move(writer)),
-      persona_path(std::move(persona_path)), persona(default_persona()), writer_rules(embedded(xmake::writer_md)), spawn(std::move(spawn)) {
-}
+      config(config), store(store), model(std::move(model)), searcher(std::move(searcher)), persona_path(std::move(persona_path)),
+      persona(default_persona()), spawn(std::move(spawn)) {}
 
 void Responder::attach(std::shared_ptr<onebot::Session> live, onebot::LoginInfo login) {
     session = std::move(live);
@@ -283,7 +280,7 @@ std::vector<store::StoredMessage> Responder::log_window(const store::ChatKey &ch
     };
     const bool summarizing = memory && memory->summarizer;
     const auto move_anchor = [&](i64 anchor) {
-        // The planner's rounds about lines no longer shown go with them; older
+        // The model's rounds about lines no longer shown go with them; older
         // turns keep their calls and results but lose their analyses.
         trim_records(state.records, anchor, k_kept_analyses);
         state.log_anchor = anchor;
@@ -373,6 +370,13 @@ std::optional<store::ChatKey> Responder::ingest(const onebot::MessageEvent &mess
 
     bool replies_to_self = false;
     auto stored = record_event(this, message, replies_to_self);
+    const auto command_text = onebot::text_only(message.message);
+    std::string_view arguments;
+    const bool command = parse_admin_command(command_text, arguments);
+    if (command && !std::ranges::contains(config.chat.admins, message.user_id)) {
+        log::info("ignored /lilia command from non-admin {}", message.user_id);
+        return std::nullopt;
+    }
     if (!chat_allowed(message, config.chat)) return std::nullopt;
     // Earlier windows may be due for judging now that the chat moved on.
     if (feedback) feedback->observe(stored.chat, self.user_id);
@@ -383,8 +387,7 @@ std::optional<store::ChatKey> Responder::ingest(const onebot::MessageEvent &mess
         state.name = stored.sender_name;
     }
 
-    std::string_view arguments;
-    if (std::ranges::contains(config.chat.admins, message.user_id) && parse_admin_command(onebot::text_only(message.message), arguments)) {
+    if (command) {
         spawn(handle_admin(this, std::move(stored), std::string(arguments)));
         return std::nullopt;
     }
@@ -399,7 +402,7 @@ std::optional<store::ChatKey> Responder::ingest(const onebot::MessageEvent &mess
     const auto reason = classify(message, self.user_id, replies_to_self, config.chat);
     if (reason != TriggerReason::NONE) {
         log::info("{} from {} in {}", to_string(reason), stored.sender_id, describe(stored.chat));
-        // Her name alone may be talk about her; the planner decides.
+        // Her name alone may be talk about her; the model decides.
         (reason == TriggerReason::ALIAS ? state.flow.named : state.flow.addressed) = stored.message_id;
     }
     const auto chat = stored.chat;

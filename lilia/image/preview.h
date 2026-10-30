@@ -11,7 +11,7 @@ namespace lilia::image {
 using namespace lighter::types;
 
 // Pictures for vision models. A model reads a picture as at most ~1.5k pixels
-// a side anyway, and the planner's window sends its pictures with every
+// a side anyway, and the model's window sends its pictures with every
 // round, so large ones go smaller.
 
 struct Picture {

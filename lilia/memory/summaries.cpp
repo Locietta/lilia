@@ -218,7 +218,7 @@ std::string Memory::earlier(const store::ChatKey &chat, usize count) {
 Task<std::string> Memory::recall(store::ChatKey chat, std::vector<store::StoredMessage> log) {
     if (log.empty() || config.recall_messages == 0) co_return std::string();
     // MaiBot's mid-term recall: among the window summaries that scrolled out
-    // of view, except the newest few the planner sees anyway (earlier()).
+    // of view, except the newest few the model sees anyway (earlier()).
     auto summaries = window_summaries(chat);
     const i64 first_visible = log.front().row_id;
     std::erase_if(summaries, [&](const store::ChatSummary &summary) { return first_visible > 0 && summary.last_row >= first_visible; });

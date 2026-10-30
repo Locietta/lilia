@@ -74,7 +74,7 @@ struct Archiver {
     /// Archives every media segment of one stored message (when archiving is
     /// enabled). Never fails: each outcome, including errors, becomes a row in
     /// the media table. A sticker the collection has learned is described by
-    /// it; pictures are not described (the planner sees them, chat/pictures.h).
+    /// it; pictures are not described (the model sees them, chat/pictures.h).
     /// Forwards sent without their nodes are fetched with get_forward_msg. The
     /// stored text is then re-rendered with the descriptions after `prefix`
     /// (the quote it was stored with); a message recalled meanwhile stays

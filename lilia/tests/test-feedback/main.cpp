@@ -139,7 +139,7 @@ lighter::Task<> test_judging() {
     judge.observe(chat, k_self);
     require(spawned.empty() && db->feedback_progress(chat).value() == 1, "live judging starts from the newest line");
     for (usize i = 1; i < rows.size(); ++i) require(db->add_message(rows[i]).has_value(), "store");
-    // Planner log: her message answered #3.
+    // model log: her message answered #3.
     std::ignore = db->add_planner_turn(
         {.time = 965, .chat = chat, .tool = "reply", .target_message_id = 30, .to_her = "called", .sent_message_ids = "40"});
     judge.observe(chat, k_self);

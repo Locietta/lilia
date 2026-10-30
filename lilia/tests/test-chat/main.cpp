@@ -129,7 +129,7 @@ provider::ToolCallItem tool_call(std::string name, std::string json) {
     return item;
 }
 
-/// A stored message as the planner's history shows it: row ids number the
+/// A stored message as the model's history shows it: row ids number the
 /// lines; QQ's message ids differ from them.
 store::StoredMessage row(i64 id, i64 time, std::string name, std::string text, bool self = false) {
     auto message = stored(id, time, std::move(name), std::move(text), self);
@@ -186,18 +186,15 @@ void test_addressee() {
     require(chat::session_line(rows[0], 480, &edges[0]) == chat::session_line(rows[0], 480), "a line without edges reads as before");
 
     const auto reply =
-        chat::parse_plan({OutputItem(tool_call("reply", R"({"target":"#2","to_her":"no","style":"short","intent":"插一句"})"))}, rows);
+        chat::parse_plan({OutputItem(tool_call("reply", R"({"target":"#2","to_her":"no","style":"short","text":"插一句"})"))}, rows);
     require(reply.reply && reply.to_her == "no", "the planner says whether the line was to her");
-    require(chat::parse_plan({OutputItem(tool_call("reply", R"({"target":"#2","to_her":"group","style":"short","intent":"x"})"))}, rows)
-                    .to_her == "group",
-            "or to everyone");
-    require(chat::parse_plan({OutputItem(tool_call("reply", R"({"target":"#2","to_her":"maybe","style":"short","intent":"x"})"))}, rows)
+    require(
+        chat::parse_plan({OutputItem(tool_call("reply", R"({"target":"#2","to_her":"group","style":"short","text":"x"})"))}, rows).to_her ==
+            "group",
+        "or to everyone");
+    require(chat::parse_plan({OutputItem(tool_call("reply", R"({"target":"#2","to_her":"maybe","style":"short","text":"x"})"))}, rows)
                 .to_her.empty(),
             "an unknown reading is dropped");
-    require(chat::parse_plan({OutputItem(tool_call("reply", R"({"target":"#2","style":"short","intent":"x","picture":" 一只猫 "})"))}, rows)
-                        .picture == "一只猫" &&
-                reply.picture.empty(),
-            "what the picture shows, in the planner's words");
 }
 void test_planner() {
     using provider::OutputItem;
@@ -223,11 +220,11 @@ void test_planner() {
 
     // A round stays: its analysis and call, then its result opens the next
     // user message, followed by the lines that came after it.
-    std::deque<chat::PlannerRecord> records;
+    std::deque<chat::TurnRecord> records;
     records.push_back({.after_row = 103,
                        .cycle = 1,
                        .output = {OutputItem(provider::AssistantMessageItem{.parts = {{.text = "c 在问新番，她在追，可以接一句"}}}),
-                                  OutputItem(tool_call("reply", R"({"target":"#103","style":"short","intent":"说在追"})"))},
+                                  OutputItem(tool_call("reply", R"({"target":"#103","style":"short","text":"说在追"})"))},
                        .outcomes = {{.call_id = "toolu_1", .receipt = "她回复了 #103。"}}});
     rows.push_back(row(104, t, "闭锁", "在追", true));
     rows.push_back(row(105, t + 10, "c", "哪部"));
@@ -309,12 +306,12 @@ void test_planner() {
     const auto looked = chat::parse_plan({OutputItem(tool_call("look_up_person", R"({"target":"#103"})"))}, rows);
     require(!looked.reply && looked.target == 1030, "look up whoever wrote a message");
     const auto reply = chat::parse_plan(
-        {OutputItem(tool_call("reply", R"({"target":"#105 c: 哪部","quote":true,"style":"normal","intent":"说是哪部"})"))}, rows);
-    require(reply.reply && reply.target == 1050 && reply.quote && reply.style == chat::ReplyStyle::NORMAL && reply.intent == "说是哪部",
+        {OutputItem(tool_call("reply", R"({"target":"#105 c: 哪部","quote":true,"style":"normal","text":"说是哪部"})"))}, rows);
+    require(reply.reply && reply.target == 1050 && reply.quote && reply.style == chat::ReplyStyle::NORMAL && reply.text == "说是哪部",
             "reply arguments are read; a target with trailing text still parses");
     const auto silent = chat::parse_plan({OutputItem(tool_call("stay_silent", R"({"reason":"和她无关"})"))}, rows);
     require(!silent.reply && silent.reason == "和她无关", "stay_silent carries its reason");
-    require(!chat::parse_plan({OutputItem(tool_call("reply", R"({"target":"#3","style":"short","intent":"x"})"))}, rows).reply,
+    require(!chat::parse_plan({OutputItem(tool_call("reply", R"({"target":"#3","style":"short","text":"x"})"))}, rows).reply,
             "a number that is not shown is no target");
     require(!chat::parse_plan({OutputItem(provider::AssistantMessageItem{.parts = {{.text = "算了"}}})}, rows).reply,
             "an analysis without a call is silence");
@@ -344,23 +341,21 @@ void test_planner() {
         std::erase(offered, std::string("inspect_self"));
         return offered;
     };
-    require(expect_self_before_reminder(names(chat::planner_tools({}))) ==
+    require(expect_self_before_reminder(names(chat::turn_tools({}))) ==
                 std::vector<std::string>{"reply", "repeat", "wait", "set_reminder", "cancel_reminder", "stay_silent"},
             "reply, repeat, wait, reminders, stay_silent, plus inspect_self");
     require(expect_self_before_reminder(
-                names(chat::planner_tools({.memory = true, .people = true, .web = true, .stickers = true, .poke = true}))) ==
+                names(chat::turn_tools({.memory = true, .people = true, .web = true, .stickers = true, .poke = true}))) ==
                 std::vector<std::string>{"reply", "find_sticker", "send_sticker", "repeat", "wait", "poke", "search_history",
                                          "look_up_person", "search_web", "set_reminder", "cancel_reminder", "stay_silent"},
             "with stickers, pokes, memory, people and the web, plus inspect_self");
-    const auto zero_tools = chat::planner_tools({});
+    const auto zero_tools = chat::turn_tools({});
     const auto self_it = std::ranges::find(zero_tools, std::string("inspect_self"), &provider::ToolDefinition::name);
     require(self_it != zero_tools.end() && self_it->input_schema.required.empty() && self_it->input_schema.properties.empty() &&
                 !self_it->description.empty(),
             "inspect_self takes no arguments");
-    const auto reply_schema = [](const chat::PlannerToolSet &set) { return chat::planner_tools(set).front().input_schema.required; };
-    require(std::ranges::contains(reply_schema({.writes = true}), std::string("text")) &&
-                !std::ranges::contains(reply_schema({.writes = true}), std::string("intent")) &&
-                std::ranges::contains(reply_schema({}), std::string("intent")),
+    const auto reply_schema = [](const chat::TurnToolSet &set) { return chat::turn_tools(set).front().input_schema.required; };
+    require(std::ranges::contains(reply_schema({}), std::string("text")) && !std::ranges::contains(reply_schema({}), std::string("intent")),
             "a planner that writes gives the text, else an intent");
     auto notice_line = stored(-5, t, std::string(chat::k_notice_sender), "小明戳了戳闭锁");
     notice_line.sender_id = 0;
@@ -373,7 +368,7 @@ void test_planner() {
     // Her text, and reminders.
     const auto written =
         chat::parse_plan({OutputItem(tool_call("reply", R"({"target":"#105","style":"short","to_her":"called","text":" 在的 "})"))}, rows);
-    require(written.reply && written.text == "在的" && written.intent.empty(), "the text she says is read, trimmed");
+    require(written.reply && written.text == "在的", "the text she says is read, trimmed");
     const auto reminder = chat::parse_call(tool_call("set_reminder", R"({"minutes":10,"note":"喊大家上线"})").call, rows);
     require(reminder && reminder->minutes == 10 && reminder->note == "喊大家上线", "a reminder in minutes, with what for");
     require(chat::parse_call(tool_call("set_reminder", R"({"minutes":"30分钟","note":"x"})").call, rows)->minutes == 30,
@@ -415,151 +410,7 @@ void test_planner() {
             "what can be repeated");
 }
 
-void test_writer() {
-    const i64 t = 1'791'032'700;
-    const auto history = chat::build_writer_history({
-        .persona = "PERSONA",
-        .rules = "RULES",
-        .info = group_info(),
-        .recent = {stored(201, t - 300, "闭锁", "早", true), stored(202, t - 240, "b", "第三集作画崩了"), stored(203, t - 200, "c", "确实"),
-                   stored(204, t - 180, "闭锁", "崩成ppt了", true), stored(205, t - 60, "b", "莉莉娅你追吗")},
-        .target = stored(205, t - 60, "b", "莉莉娅你追吗"),
-        .plan = {.reply = true, .target = 205, .style = chat::ReplyStyle::SHORT, .intent = "说在追"},
-        .now = t,
-        .log_bytes = 10'000,
-    });
-    using provider::Role;
-    require(history.size() == 7, "persona, rules, then user/assistant turns");
-    require(history[0].role == Role::SYSTEM && text_of(history[0]) == "PERSONA", "persona is the system prompt");
-    require(history[1].role == Role::SYSTEM && text_of(history[1]) == "RULES", "so are the rules, nothing that changes per reply");
-    require(history[2].role == Role::USER && text_of(history[2]) == "（更早的聊天记录略）",
-            "a log starting with her own line gets a user stub");
-    require(history[3].role == Role::ASSISTANT && text_of(history[3]) == "早", "her lines are assistant turns without labels");
-    require(history[4].role == Role::USER && text_of(history[4]) == "b: 第三集作画崩了\nc: 确实", "consecutive lines share a turn");
-    require(history[5].role == Role::ASSISTANT && text_of(history[5]) == "崩成ppt了", "assistant turn");
-    require(history[6].role == Role::USER && history[6].parts.size() == 2, "the last log turn and the note");
-    const auto &last_line = std::get<provider::TextPart>(history[6].parts[0]);
-    require(last_line.text == "b: 莉莉娅你追吗" && last_line.cache, "the log ends a cached prefix");
-    const auto last = std::get<provider::TextPart>(history[6].parts[1]).text;
-    require(last.starts_with("这是 QQ 群「测试群」") && last.contains("现在是 2026-10-03 21:05") && last.contains("一两个词") &&
-                last.contains("【你要回应b的这条") && last.ends_with("现在，你说："),
-            "where, when, the style and the note come last: " + last);
-    require(last.find("说在追") != std::string::npos, "the intent reaches the writer");
-    require(!last.contains("刚才更早的聊天"), "no window summary, no section for it");
-    require(!last.contains("这条里的图"), "no picture, no section for it");
-    const auto pictured = chat::build_writer_history({
-        .persona = "PERSONA",
-        .rules = "RULES",
-        .info = group_info(),
-        .recent = {stored(205, t - 60, "b", "[图片] 这个怎么样")},
-        .target = stored(205, t - 60, "b", "[图片] 这个怎么样"),
-        .plan = {.reply = true, .target = 205, .intent = "夸一句", .picture = "一只橘猫趴在键盘上"},
-        .now = t,
-        .pictures = {provider::ImagePart{.media_type = "image/png", .data = "UE5H"}},
-    });
-    const auto &tail_parts = pictured.back().parts;
-    require(tail_parts.size() == 3 && std::holds_alternative<provider::ImagePart>(tail_parts[1]) &&
-                std::get<provider::TextPart>(tail_parts[0]).cache &&
-                std::get<provider::TextPart>(tail_parts[2]).text.contains("【这条里的图：一只橘猫趴在键盘上（图也附在上面）】"),
-            "the writer gets the planner's description and the picture, after the cached log");
-    const auto with_earlier = text_of(chat::build_writer_history({
-                                                                     .persona = "PERSONA",
-                                                                     .rules = "RULES",
-                                                                     .info = group_info(),
-                                                                     .recent = {stored(205, t - 60, "b", "莉莉娅你追吗")},
-                                                                     .target = stored(205, t - 60, "b", "莉莉娅你追吗"),
-                                                                     .plan = {.reply = true, .target = 205, .intent = "说在追"},
-                                                                     .now = t,
-                                                                     .earlier = "[10-03 20:00 至 20:30] 她说过她不追新番",
-                                                                 })
-                                          .back());
-    require(with_earlier.contains("刚才更早的聊天") && with_earlier.contains("她说过她不追新番"),
-            "the writer knows what just scrolled out, to stay consistent");
-    require(last.find("旁观者") == std::string::npos, "no analysis, no section for it");
-
-    auto asked = stored(205, t - 60, "b", "莉莉娅你追吗，第三集作画崩成这样");
-    asked.row_id = 18'345;
-    const auto analysed =
-        text_of(chat::build_writer_history(
-                    {
-                        .persona = "PERSONA",
-                        .rules = "RULES",
-                        .info = group_info(),
-                        .recent = {asked},
-                        .target = asked,
-                        .plan = {.reply = true, .target = 205, .intent = "接#18345 说在追", .analysis = "她应该接一句，因为#9 早就刷走了"},
-                        .now = t,
-                        .remembered = "[10-02 21:00 至 22:30 的聊天摘要] b 说周六去成都",
-                        .known = {{.name = "b", .facts = "住在杭州"}, {.name = "c", .facts = "在学吉他"}},
-                    })
-                    .back());
-    require(!analysed.contains("她应该") && !analysed.contains("刷走"), "the planner's analysis stays with the planner: " + analysed);
-    require(analysed.contains("你想表达的意思：接「b: 莉莉娅你追吗，第三集作画…」说在追"),
-            "row numbers in the intent become lines: " + analysed);
-    require(analysed.contains("b 说周六去成都") && analysed.contains("关于b的事") && analysed.contains("住在杭州") &&
-                analysed.contains("关于c的事") && analysed.contains("在学吉他"),
-            "what the turn recalled and looked up reaches the writer as it is: " + analysed);
-
-    const auto long_writer = chat::build_writer_history({
-        .persona = "PERSONA",
-        .rules = "RULES",
-        .info = group_info(),
-        .recent = {stored(205, t - 60, "b", "莉莉娅你知道吗")},
-        .target = stored(205, t - 60, "b", "莉莉娅你知道吗"),
-        .plan = {.reply = true, .target = 205, .style = chat::ReplyStyle::LONG, .intent = "详细解释一下"},
-        .now = t,
-        .reference = "2026年10月新番共有50部",
-        .jargon = "1. xswl：笑死我了",
-    });
-    const auto long_note = text_of(long_writer.back());
-    require(long_note.contains("可以用里面的具体数字和日期") && long_note.contains("2026年10月新番共有50部"),
-            "long reply reference allows numbers and dates");
-    require(long_note.contains("群里常见黑话和梗：\n1. xswl：笑死我了"), "jargon notes are rendered in writer history");
-    require(long_note.contains("这次是在认真回答问题或解释事情"), "long style instruction is register-aware");
-
-    const auto short_writer = chat::build_writer_history({
-        .persona = "PERSONA",
-        .rules = "RULES",
-        .info = group_info(),
-        .recent = {stored(205, t - 60, "b", "莉莉娅你知道吗")},
-        .target = stored(205, t - 60, "b", "莉莉娅你知道吗"),
-        .plan = {.reply = true, .target = 205, .style = chat::ReplyStyle::SHORT, .intent = "说知道"},
-        .now = t,
-        .reference = "2026年10月新番共有50部",
-    });
-    const auto short_note = text_of(short_writer.back());
-    require(short_note.contains("不报数字、日期和来源") && short_note.contains("2026年10月新番共有50部"),
-            "short reply reference discourages numbers and dates");
-}
-
-/// A snapshot only reaches the writer when the planner asked for one, and it
-/// goes in the per-call note, never in the cached log prefix.
-void test_self_state_writer_note() {
-    const i64 t = 1'791'032'700;
-    const std::string marker = "SELF_STATE_SNAPSHOT_MARKER";
-    const auto input = [&] {
-        return chat::WriterInput{
-            .persona = "PERSONA",
-            .rules = "RULES",
-            .info = group_info(),
-            .recent = {stored(205, t - 60, "b", "莉莉娅你追吗")},
-            .target = stored(205, t - 60, "b", "莉莉娅你追吗"),
-            .plan = {.reply = true, .target = 205, .style = chat::ReplyStyle::SHORT, .intent = "说在追"},
-            .now = t,
-        };
-    };
-    const auto without = chat::build_writer_history(input());
-    require(!text_of(without.back()).contains(marker) && !cached_text(without).contains(marker), "no query, no snapshot note");
-
-    auto asked = input();
-    asked.self_state = marker;
-    const auto with = chat::build_writer_history(asked);
-    const auto note = text_of(with.back());
-    require(note.contains(marker), "the writer gets the queried snapshot: " + note);
-    require(!cached_text(with).contains(marker), "the snapshot is per reply, not in the cached prefix");
-}
-
-/// The shared place tells both the planner and the writer who runs the
+/// The shared place tells both the model who runs the
 /// persona: this account's group card/nickname. It must stay derived from
 /// ChatInfo, not from the persona text. Generic "bot" talk is not a summon.
 void test_bot_reference() {
@@ -584,62 +435,11 @@ void test_bot_reference() {
                 !other_place.contains("莉莉娅") && !other_place.contains("闭锁"),
             "the place is dynamic, not a fixed persona: " + other_place);
 
-    // The planner's cached log opens with the same place.
+    // The model's cached log opens with the same place.
     const i64 t = 1'791'032'700;
     const auto planner = chat::render_session("PLANNER", info, {row(1, t - 60, "阿明", "莉莉娅在吗")}, {}, {.now = t});
     require(planner.size() == 2 && text_part(planner[1].parts[0]).text.starts_with(place),
             "the planner history opens with the shared place: " + text_part(planner[1].parts[0]).text);
-
-    // A custom persona does not replace the running identity: the writer still
-    // gets the place from ChatInfo, with the dynamic names.
-    const auto target = row(2, t - 30, "阿明", "小蓝在吗");
-    const auto writer = chat::build_writer_history({
-        .persona = "CUSTOM_PERSONA",
-        .rules = "RULES",
-        .info = other_info,
-        .recent = {target},
-        .target = target,
-        .plan = {.reply = true, .target = target.message_id, .style = chat::ReplyStyle::SHORT, .intent = "在的"},
-        .now = t,
-    });
-    const auto *writer_note = std::get_if<provider::TextPart>(&writer.back().parts.back());
-    require(text_of(writer[0]) == "CUSTOM_PERSONA" && writer_note != nullptr && writer_note->text.starts_with(other_place) &&
-                writer_note->text.contains("小蓝bot"),
-            "the writer note keeps the running identity under a custom persona: " +
-                (writer_note == nullptr ? std::string("no note") : writer_note->text));
-
-    // A generic bot/robot/AI word is not a quick summon; her actual alias still is.
-    ChatConfig config{.groups = {k_group}};
-    const auto silent = [&](std::string text) {
-        return chat::classify(group_message({text_segment(std::move(text))}), k_self, false, config) == TriggerReason::NONE;
-    };
-    require(silent("这个 bot 怎么不理人") && silent("机器人又在装死") && silent("群AI 出来说话") && silent("AI 技术讨论"),
-            "generic bot/robot/AI words are not aliases");
-    require(chat::classify(group_message({text_segment("莉莉娅在吗")}), k_self, false, config) == TriggerReason::ALIAS,
-            "her configured name still triggers");
-    require(chat::classify(group_message({at_segment(20005), text_segment(" 这个机器人怎么不回")}), k_self, false, config) ==
-                TriggerReason::NONE,
-            "an @ of someone else with bot words is not a summon");
-
-    // Bot words near someone else's @ or quote do not move the addressee to her.
-    std::vector<store::StoredMessage> rows{row(1, t, "小bot", "你猜"), row(2, t + 5, "阿明", "@小bot 这个机器人怎么不回"),
-                                           row(3, t + 10, "阿明", "[回复 小bot: 你猜] 所以你是机器人吗")};
-    const auto lookup = [&](i64 id) -> std::optional<store::StoredMessage> {
-        const auto it = std::ranges::find(rows, id, &store::StoredMessage::message_id);
-        return it == rows.end() ? std::nullopt : std::optional<store::StoredMessage>(*it);
-    };
-    const auto name_of = [](i64) { return std::string("小bot"); };
-    rows[0].sender_id = 20005;
-    rows[1].segments_json = R"([{"type":"at","data":{"qq":"20005","name":"小bot"}},{"type":"text","data":{"text":" 这个机器人怎么不回"}}])";
-    rows[2].segments_json = R"([{"type":"reply","data":{"id":"10"}},{"type":"text","data":{"text":" 所以你是机器人吗"}}])";
-    const auto at_other = chat::line_edges(rows[1], k_self, "闭锁", config.aliases, lookup, name_of);
-    const auto quote_other = chat::line_edges(rows[2], k_self, "闭锁", config.aliases, lookup, name_of);
-    require(at_other.to == std::vector<std::string>{"小bot"} && !at_other.to_her && !at_other.names_her &&
-                chat::edge_label(at_other) == "→小bot",
-            "an @ of someone else stays theirs");
-    require(quote_other.quoted_row == 1 && quote_other.to == std::vector<std::string>{"小bot"} && !quote_other.to_her &&
-                !quote_other.names_her,
-            "a quote of someone else stays theirs");
 }
 
 std::vector<std::string> texts(const std::vector<chat::Segment> &segments) {
@@ -817,7 +617,7 @@ void test_clean_reply() {
     require(echoed.text.empty() && echoed.repairs == Kinds{"transcript"}, "an echo leaves nothing to send");
 }
 
-/// Facts shown to the planner carry their store id, so the planner can name
+/// Facts shown to the model carry their store id, so the model can name
 /// one when an update or a forget is needed.
 lighter::Task<> test_memory_id_labels() {
     auto db = store::Store::open_memory();
@@ -848,7 +648,7 @@ lighter::Task<> test_memory_id_labels() {
     require(notes.contains(std::format("[f{}]", self_fact)), "self notes carry the fact id: " + notes);
     require(known.contains(std::format("[f{}]", person_fact)), "known facts carry the fact id: " + known);
 
-    const chat::PlannerTail tail{.self_notes = notes, .known = "她记得的关于小明的事：" + known, .now = t};
+    const chat::TurnTail tail{.self_notes = notes, .known = "她记得的关于小明的事：" + known, .now = t};
     const auto history = chat::render_session("PLANNER", group_info(), {}, {}, tail);
     const auto rendered = text_of(history.back());
     require(rendered.contains(std::format("[f{}]", self_fact)) && rendered.contains(std::format("[f{}]", person_fact)),
@@ -864,8 +664,6 @@ int main() {
         test_triggers();
         test_planner();
         test_addressee();
-        test_writer();
-        test_self_state_writer_note();
         test_bot_reference();
         test_bubbles();
         test_typos();

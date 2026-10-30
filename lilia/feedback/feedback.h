@@ -25,7 +25,7 @@ namespace lilia::feedback {
 // (or once enough lines have piled up), the helper model reads the window
 // with what came after it and says whom each line was said to, and how her
 // messages went down. The addressee labels train a per-group prior
-// (logistic.h) that the planner sees as a hint, never a gate; the reactions
+// (logistic.h) that the model sees as a hint, never a gate; the reactions
 // to her stickers weight them in search. Only chats she answers in, whose
 // lines are stored anyway; labels keep features, not text.
 
@@ -47,7 +47,7 @@ struct Hindsight {
     std::vector<ReplyVerdict> replies;
 };
 
-/// The judge call (tool record_hindsight): the window as the planner sees it,
+/// The judge call (tool record_hindsight): the window as the model sees it,
 /// the rows to label, and her messages with the row each answered.
 learn::LearnerRequest build_hindsight_request(std::string_view prompt, std::string_view lines, std::string_view targets,
                                               std::string_view own);
@@ -117,7 +117,7 @@ struct Feedback {
     bool fitted(const store::ChatKey &chat) const;
 
     struct Hint {
-        std::string shown;  ///< for the planner's tail; empty when hints are off
+        std::string shown;  ///< for the model's tail; empty when hints are off
         std::string logged; ///< "#12 0.23, #13 0.71" for planner_turns
     };
     /// The prior for new lines (from `first_new_row`) that point at no one

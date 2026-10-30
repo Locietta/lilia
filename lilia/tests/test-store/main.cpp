@@ -170,15 +170,15 @@ void test_config() {
     require(parsed->chat.groups.size() == 1 && parsed->chat.groups[0] == 123456789012, "large group ids are exact");
     require(parsed->model.base_url == "https://api.deepseek.com/anthropic", "default base url");
 
+    require(parse_config(R"({"model":{"planner_writes":false}})").has_error(), "removed model key is rejected");
     auto typo = parse_config(R"({"chat": {"grups": []}})");
     require(typo.has_error(), "unknown keys must be rejected");
 
-    require(parsed->model.provider == "anthropic" && parsed->model.writer_provider == "anthropic", "endpoints are Anthropic by default");
-    auto opencode = parse_config(R"({"model": {"writer_base_url": "https://opencode.ai/inference/go", "writer_provider": "opencode",
-                                     "planner_fallbacks": [{"model": "deepseek-v4.1-flash", "base_url": "https://opencode.ai/inference/go",
+    require(parsed->model.provider == "anthropic" && parsed->model.chat_provider.empty(), "endpoints are Anthropic by default");
+    auto opencode = parse_config(R"({"model": {"chat_base_url": "https://opencode.ai/inference/go", "chat_provider": "opencode",
+                                     "fallbacks": [{"model": "deepseek-v4.1-flash", "base_url": "https://opencode.ai/inference/go",
                                                             "provider": "opencode"}]}})");
-    require(opencode.has_value() && opencode->model.writer_provider == "opencode" &&
-                opencode->model.planner_fallbacks[0].provider == "opencode",
+    require(opencode.has_value() && opencode->model.chat_provider == "opencode" && opencode->model.fallbacks[0].provider == "opencode",
             "an endpoint may be OpenCode");
     require(parse_config(R"({"model": {"provider": "openai"}})").has_error(), "an unknown provider is refused");
     require(parsed->search.engines.empty() && parsed->search.hosted_fallback, "by default only the hosted search");
@@ -189,12 +189,7 @@ void test_config() {
                 search->model.helper_fallbacks.size() == 1,
             "engines, hosted search and helper fallbacks parse");
     require(parse_config(R"({"search": {"engines": [{"kind": "bing"}]}})").has_error(), "an unknown engine is refused");
-    auto writes = parse_config(R"({"model": {"planner_writes": true, "planner_max_tokens": 400, "max_tokens": 2048}})");
-    auto separate = parse_config(R"({"model": {"planner_writes": false, "planner_max_tokens": 400, "max_tokens": 2048}})");
-    require(writes.has_value() && writes->model.planner_tokens() == 2048 && separate->model.planner_tokens() == 400 &&
-                parsed->model.planner_writes,
-            "a planner that writes gets the writer's room");
-    require(parse_config(R"({"model": {"writer_fallbacks": [{"model": "m", "provider": "x"}]}})").has_error(), "a fallback's too");
+    require(parse_config(R"({"model": {"fallbacks": [{"model": "m", "provider": "x"}]}})").has_error(), "a fallback's too");
 
     set_env("LILIA_TEST_KEY", "sk-test");
     auto resolved = resolve_secret("$LILIA_TEST_KEY", "model.api_key");

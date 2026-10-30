@@ -495,7 +495,7 @@ bool shares(const std::vector<std::vector<i64>> &groups, i64 a, i64 b) {
 namespace {
 
 /// A meaning up to its first full stop or line break: older inferences ran
-/// to whole paragraphs, and the reference is sent with every planner round.
+/// to whole paragraphs, and the reference is sent with every model round.
 std::string_view first_sentence(std::string_view meaning) {
     constexpr std::string_view k_stop = "。";
     const auto stop = std::min(meaning.find(k_stop), meaning.find('\n'));
@@ -562,21 +562,6 @@ std::string jargon_reference(const std::vector<store::Jargon> &terms, const std:
         text += std::format("{}. {}：{}{}\n", i + 1, matches[i].term->content, first_sentence(matches[i].term->meaning),
                             matches[i].frequent ? "，同时命中高频词" : "");
     return text;
-}
-
-LearnerRequest build_selection_request(std::string_view prompt, const SelectionInput &input) {
-    LearnerRequest request;
-    provider::append_system(request.history, std::string(prompt));
-    std::string user = "最近的聊天：\n";
-    for (const auto &line : input.recent) user += line + "\n";
-    user += std::format("\n她这次要回应：{}\n", input.target);
-    if (!input.intent.empty()) user += std::format("她想表达的意思：{}\n", input.intent);
-    user += "\n候选的表达方式：\n";
-    for (usize i = 0; i < input.candidates.size(); ++i) user += std::format("{}. {}\n", i + 1, input.candidates[i]);
-    provider::append_user(request.history, std::move(user));
-    request.tools.push_back(pick_tool("select_expressions", "提交这次可以参考的表达方式编号", "ids",
-                                      std::format("选中的编号，0 到 {} 个，可以为空", input.max_picks)));
-    return request;
 }
 
 std::vector<usize> parse_picks(const std::vector<provider::OutputItem> &items, std::string_view tool, std::string_view field_name,

@@ -28,7 +28,7 @@ schedule another timer. Distinguish fulfilling a request from autonomous activit
 silence after a message is not reliable negative feedback.
 
 The current group prompt prohibits new topics. Each batch of incoming messages
-can wake the planner, and reminders create internal notice lines that also wake
+can wake the model, and reminders create internal notice lines that also wake
 it. There is no separate idle-topic scheduler. Removing the prompt prohibition
 alone therefore does not implement autonomous idle activity.
 
@@ -58,7 +58,7 @@ to her, another service, or a general technology. A display name containing
 Keep who is being discussed separate from who is being addressed. Friends can
 discuss her without inviting a reply. A complaint about her not responding must
 not become an unrelated request for technical help. Later clarification can
-correct earlier planner interpretations. Generic bot references should not be
+correct earlier model interpretations. Generic bot references should not be
 added to the fast-call aliases. The synthetic `tests/replay/bot-reference.jsonl`
 cases cover these distinctions; review reply meaning separately from speaking
 decisions. Silence alone cannot demonstrate correct reference resolution.
@@ -76,7 +76,7 @@ turn replies into diagnostic logs.
 limited to once per turn. It reports a timestamped snapshot of the current
 transport, recent received and own-message records, queued messages, pending
 reminder count and next due time, and a bounded set of retained action receipts.
-Only requested snapshots reach the writer. The query is not a monitor that wakes
+Requested snapshots return as model tool receipts. The query is not a monitor that wakes
 her up, and it does not add permission to speak. Message timestamps are not
 process-receipt timestamps; the current queue excludes messages already taken
 into the active turn. Missing records, database errors and restored analysis
@@ -152,14 +152,9 @@ Raw private samples and traces remain in the deployment's private evaluation
 area. Reports use scenario IDs and aggregate metrics. Synthetic public fixtures
 must not imply that their invented source IDs refer to real logs.
 
-## Planner and writer experiment
+## Speaking policy experiment
 
-Keep the existing `model.planner_writes` comparison as an explicit experimental
-axis. Both modes can use the same base model; the difference is the pipeline.
-Direct planning-and-writing also changes expression selection and available
-context, so a result cannot be attributed to model quality alone.
-
-Compare current versus candidate speaking policy within each pipeline on the
+The two-stage flow was removed on 2026-10-30. Compare current versus candidate speaking policy in the single-model loop on the
 same scenarios and initial state. Report optional-comment errors, addressed
 misses, content preference, continuity, and latency separately. Include the
 union of reply and silence decisions; evaluating only cases where both variants
@@ -169,7 +164,7 @@ remain useful evidence, but do not replace the continuous tests above.
 
 ### Running the speaking-policy pilot
 
-`scripts/eval_speaking_policy.py` runs these four combinations against
+`scripts/eval_speaking_policy.py` runs these two prompts against
 `tests/replay/speaking-policy.jsonl`. The fixture currently contains four
 addressed-response cases, six clear silence cases, and nine optional-response
 cases. The candidate stays in
@@ -182,7 +177,7 @@ process's deadline. Run API-backed evaluations where the credentials already
 live; the script receives the environment rather than loading a secrets file.
 
 Each process gets one scenario, a fresh replay store, and an explicit full
-planner template with either group policy inserted. Model identities and
+model template with either group policy inserted. Model identities and
 endpoints stay as configured; fallbacks and cache keepalive are disabled. No
 live habits or sticker database is imported. This isolates a single decision,
 not learned-memory behaviour, timers, or a continuous conversation.
@@ -190,7 +185,7 @@ not learned-memory behaviour, timers, or a continuous conversation.
 The output directory contains input hashes and execution order in a manifest,
 structured results, aggregate denominators, and raw logs for review. Model-call
 failures, missing output, and timeouts are invalid runs, never successful silence.
-Any invalid run makes the command fail after saving its report. Compare four-way
+Any invalid run makes the command fail after saving its report. Compare paired
 complete results, or explicitly match the common valid scenarios before drawing
 conclusions. Optional reply counts remain descriptive until their content is
 reviewed.

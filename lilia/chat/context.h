@@ -24,7 +24,7 @@ enum struct ReplyStyle {
     LONG,
 };
 
-/// The planner's decision for one turn.
+/// The model's decision for one turn.
 struct Plan {
     bool reply = false;
     i64 target = 0; ///< message id lilia answers
@@ -36,13 +36,7 @@ struct Plan {
     /// Whether to @ the sender of target when replying (reply tool).
     bool at = false;
     ReplyStyle style = ReplyStyle::SHORT;
-    std::string intent;
-    /// What she says, when the planner writes it (`model.planner_writes`);
-    /// empty: the writer writes from `intent`.
-    std::string text;
-    /// What the picture in the target shows, in the planner's words; the
-    /// writer always gets it (it may not see, or see well).
-    std::string picture;
+    std::string text; ///< What she says.
     /// The send_sticker tool: the sticker to send ("s12").
     std::string sticker;
     /// The wait tool: seconds to wait before looking again (0: not waiting).
@@ -59,8 +53,8 @@ struct Plan {
     i64 minutes = 0;
     std::string note;
     std::string reason; ///< why she stays silent or waits
-    /// What the planner wrote before its tool calls (its view of the chat);
-    /// logged, never shown to the writer.
+    /// What the model wrote before its tool calls (its view of the chat);
+    /// retained with the tool calls in the session history.
     std::string analysis;
 };
 
@@ -71,60 +65,15 @@ std::string chat_place(const ChatInfo &info);
 /// "现在是 2026-10-03 21:05（UTC+8）。": changes every call, so it goes last.
 std::string clock_line(i64 now, i32 utc_offset_minutes);
 
-/// The planner.md rules about search_history and look_up_person; empty when
+/// The model.md rules about search_history and look_up_person; empty when
 /// both are off.
 std::string memory_rule(bool history, bool people);
 
-/// The planner.md rule about web_search; empty when it is off.
+/// The model.md rule about web_search; empty when it is off.
 std::string_view search_rule(bool enabled);
 
-/// The planner.md rule about stickers; empty when she has none to send.
+/// The model.md rule about stickers; empty when she has none to send.
 std::string_view sticker_rule(bool enabled);
-
-/// What she knows about one person, for the writer.
-struct KnownPerson {
-    std::string name;
-    std::string facts; ///< "对芒果过敏；住在杭州"
-};
-
-struct WriterInput {
-    std::string persona;
-    std::string rules; ///< writer.md, its situation filled in
-    ChatInfo info;
-    std::vector<store::StoredMessage> recent;
-    store::StoredMessage target;
-    /// Its intent reaches the writer, "#row" numbers replaced by
-    /// the lines they stand for. Its analysis does not: that is decision talk
-    /// (MaiBot stopped passing it on, 908dfa6e).
-    Plan plan;
-    i64 now = 0;
-    i32 utc_offset_minutes = 480;
-    usize log_bytes = 12'000;
-    /// Facts from the search step; the writer picks one point from them.
-    std::string reference;
-    /// Slang meanings for terms in recent lines.
-    std::string jargon;
-    /// Learned patterns the selector picked for this reply, "当X时，可以Y".
-    std::vector<std::string> habits;
-    /// Older chat this turn brought back: the recalled summary and what
-    /// search_history found.
-    std::string remembered;
-    /// The newest window summary: what just scrolled out of the log above.
-    std::string earlier;
-    /// The person she answers, then anyone the planner looked up this turn.
-    std::vector<KnownPerson> known;
-    /// What she has said about herself before ("- [MM-DD] 她……"), to stay
-    /// consistent with.
-    std::string self_notes;
-    /// Why she is only now answering (just woke up, was busy); empty usually.
-    std::string presence;
-    /// Dynamic runtime state snapshot from inspect_self, empty when not queried.
-    std::string self_state;
-    /// What she already said to this same target, when she answers it again.
-    std::string previous_reply;
-    /// The target's pictures, for a writer that can see (model.writer_vision).
-    std::vector<provider::ImagePart> pictures;
-};
 
 /// search_web when no engine found anything: one call with only the
 /// provider-hosted web_search tool, asked to summarise what it finds about
@@ -135,14 +84,8 @@ provider::History build_search_history(std::string_view query, i64 now, i32 utc_
 /// their site and date, to be summed up in a few sentences.
 provider::History build_digest_history(std::string_view query, const std::vector<search::Hit> &hits, i64 now, i32 utc_offset_minutes);
 
-/// SYSTEM persona and rules; then the chat log as alternating turns (lilia's
-/// own lines are assistant turns; the last one ends a cached prefix); then a
-/// final user part with where and when, the style and notes, ending with a
-/// note that it is her turn to answer `target`.
-provider::History build_writer_history(const WriterInput &input);
-
 /// "[HH:MM] name(qq): text", with "(她自己)" marking lilia's own lines (the
-/// planner is told it is not her); notices as "[HH:MM] （群通知）text".
+/// model is told it is not her); notices as "[HH:MM] （群通知）text".
 std::string render_line(const store::StoredMessage &message, i32 utc_offset_minutes);
 
 /// The sender's name as stored (card or nickname), else the QQ number.
@@ -186,7 +129,7 @@ std::string strip_asides(std::string_view text);
 /// model may copy from the log format, strips Markdown and bounds the length.
 std::string clean_reply(std::string_view text, const ChatInfo &info, const std::vector<std::string> &aliases, usize max_bytes);
 
-/// The writer sometimes continues the transcript ("昵称: 内容") instead of
+/// The model sometimes continues the transcript ("昵称: 内容") instead of
 /// answering. Strips other speakers' labels and a bare "12345:" from reply
 /// lines, and drops lines that only repeat a message in `recent`.
 std::string strip_transcript(std::string_view text, const std::vector<store::StoredMessage> &recent);
@@ -200,14 +143,14 @@ struct ReplyLimits {
     bool keep_asides = false;
 };
 
-/// A writer answer made fit to send, and what had to change: "transcript",
+/// A model answer made fit to send, and what had to change: "transcript",
 /// "label", "mention", "markdown", "aside", "bytes", "length", "emoji".
 struct Repaired {
     std::string text;
     std::vector<std::string_view> repairs;
 };
 
-/// Every fix a writer answer gets before it is sent, in order:
+/// Every fix a model answer gets before it is sent, in order:
 /// strip_transcript, a leading speaker label and typed mention, Markdown,
 /// asides, then the byte, length and emoji bounds. Trimming alone is no repair.
 Repaired repair_reply(std::string_view raw, const std::vector<store::StoredMessage> &recent, const ChatInfo &info,

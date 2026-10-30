@@ -6,7 +6,7 @@
 #include <lilia/log.h>
 #include <lilia/net/codec.h>
 
-// Stickers the planner sends itself: find_sticker shows it the closest few
+// Stickers the model sends itself: find_sticker shows it the closest few
 // from her pool, send_sticker sends the one it picks.
 
 namespace lilia::chat {

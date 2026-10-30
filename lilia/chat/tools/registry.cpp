@@ -36,7 +36,7 @@ namespace {
 /// She pokes the same person at most once in this many seconds.
 constexpr i64 k_poke_gap_seconds = 60;
 
-/// Limits for planner tool calls per turn.
+/// Limits for model tool calls per turn.
 constexpr usize k_max_waits = 3;
 constexpr usize k_max_replies = 3;
 constexpr usize k_max_web_searches = 2;
@@ -190,9 +190,9 @@ std::optional<i64> parse_reminder(std::string_view text) {
     return id;
 }
 
-std::vector<provider::ToolDefinition> planner_tools(const PlannerToolSet &set) {
+std::vector<provider::ToolDefinition> turn_tools(const TurnToolSet &set) {
     std::vector<provider::ToolDefinition> tools;
-    if (set.writes) {
+    {
         tools.push_back({
             .name = "reply",
             .description = "让她说话，回应其中一条消息：text 是她要发的话",
@@ -203,22 +203,6 @@ std::vector<provider::ToolDefinition> planner_tools(const PlannerToolSet &set) {
                                             {"style", property("string", "short | normal | long")},
                                             {"text", property("string", "她要发的话，原样发出去")}},
                              .required = {"target", "to_her", "style", "text"}},
-        });
-    } else {
-        tools.push_back({
-            .name = "reply",
-            .description = "让她说话，回应其中一条消息",
-            .input_schema = {.properties = {{"target", property("string", "要回应的消息编号，例如 \"#18345\"")},
-                                            {"to_her", property("string", "那条消息是不是在对她说：called | likely | group | unsure | no")},
-                                            {"quote", property("boolean", "是否引用那条消息")},
-                                            {"at", property("boolean", "是否 @ 对方（群聊中有效）")},
-                                            {"style", property("string", "short | normal | long")},
-                                            {"intent", property("string", "一句话描述她想表达的意思，不是台词")},
-                                            {"picture",
-                                             property(
-                                                 "string",
-                                                 "那条消息带图（或者没认识的表情包）时，一两句话说图上是什么、写了什么字；没有图就不填")}},
-                             .required = {"target", "to_her", "style", "intent"}},
         });
     }
     if (set.expressions) {
@@ -265,7 +249,7 @@ std::vector<provider::ToolDefinition> planner_tools(const PlannerToolSet &set) {
     }
     if (set.stickers) {
         // Tools of their own, like MaiBot's send_emoji: buried in reply, a
-        // sticker was never picked. The planner sees the candidates and
+        // sticker was never picked. The model sees the candidates and
         // chooses itself.
         tools.push_back({
             .name = "find_sticker",
@@ -404,7 +388,7 @@ std::expected<Plan, std::string> parse_call(const provider::ToolCall &call, cons
     if (call.name == "send_sticker") return Plan{.sticker = string_field(input, "sticker")};
     if (call.name == "wait") {
         // A number, or a string that starts with one ("5秒"). MaiBot waits 30
-        // seconds without one; the planner is told instead.
+        // seconds without one; the model is told instead.
         std::optional<i64> seconds;
         if (const auto *value = field(input, "seconds"); value && value->is_number()) {
             seconds = static_cast<i64>(std::clamp(value->get_number(), 1.0, 60.0));
@@ -444,9 +428,7 @@ std::expected<Plan, std::string> parse_call(const provider::ToolCall &call, cons
         .style = style == "long"   ? ReplyStyle::LONG :
                  style == "normal" ? ReplyStyle::NORMAL :
                                      ReplyStyle::SHORT,
-        .intent = string_field(input, "intent"),
         .text = std::string(trim(string_field(input, "text"))),
-        .picture = std::string(trim(string_field(input, "picture"))),
     };
 }
 
@@ -460,17 +442,15 @@ Plan parse_plan(const std::vector<provider::OutputItem> &items, const std::vecto
     return {.reason = "no tool call"};
 }
 
-std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const PlannerToolSet &offered) {
+std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet &offered) {
     std::vector<ToolHandler> handlers;
     handlers.reserve(20);
 
     handlers.push_back(ToolHandler{
         .name = "reply",
         .run = [&ctx](const provider::ToolCall &, Plan plan, i64 turn_id) -> Task<Step> {
-            // When it writes, the planner says what she says; a call without
-            // it is not sent to the writer behind its back.
-            if (ctx.writes && plan.text.empty()) co_return Step{.receipt = "没有发：text 是空的，把她要说的话写进 text。"};
-            if (!ctx.writes) plan.text.clear();
+            // A reply must contain the text to send.
+            if (plan.text.empty()) co_return Step{.receipt = "没有发：text 是空的，把她要说的话写进 text。"};
             const auto delivered = co_await ctx.reply_to(plan);
             if (!delivered.refused.empty()) co_return Step{.receipt = delivered.refused};
             if (!delivered.sent) co_return Step{.receipt = "没发出去。", .next = Next::END, .ended = "the reply failed"};
@@ -484,7 +464,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const PlannerTool
     });
 
     handlers.push_back(ToolHandler{
-        // Stickers she could send: the planner picks one (or none) next round.
+        // Stickers she could send: the model picks one (or none) next round.
         .name = "find_sticker",
         .available = offered.stickers,
         .limit = k_max_sticker_finds,
@@ -609,15 +589,14 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const PlannerTool
     });
 
     handlers.push_back(ToolHandler{
-        // A look into the history: its result goes back to the planner,
-        // and to the writer if she replies.
+        // A look into the history: its result goes back to the model,
+
         .name = "search_history",
         .available = offered.memory,
         .limit = ctx.responder->config.memory.max_searches,
         .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
             const auto hits = co_await ctx.responder->memory->search(ctx.chat, string_field(call.input, "query"));
             const auto rendered = memory::render_hits(hits);
-            if (!hits.empty()) ctx.found.remembered += rendered;
             co_return Step{.receipt = rendered};
         },
     });
@@ -639,8 +618,6 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const PlannerTool
             const auto rendered = co_await ctx.responder->memory->person_notes(user, ctx.chat, std::move(context),
                                                                                ctx.responder->config.memory.facts_per_person);
             if (rendered.empty()) co_return Step{.receipt = std::format("她对{}还没记下什么。", name)};
-            if (!std::ranges::contains(ctx.found.people, user, &std::pair<i64, KnownPerson>::first))
-                ctx.found.people.push_back({user, {.name = name, .facts = rendered}});
             co_return Step{.receipt = std::format("她记得的关于{}的事：{}", name, rendered)};
         },
     });
@@ -739,7 +716,6 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const PlannerTool
         .limit = k_max_web_searches,
         .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
             const auto online = co_await search_web(ctx.responder, ctx.chat, ctx.info, string_field(call.input, "query"));
-            if (!online.empty()) ctx.found.online += (ctx.found.online.empty() ? "" : "\n") + online;
             co_return Step{.receipt = online.empty() ? std::string("没查到。") : "查到的：" + online};
         },
     });
@@ -748,8 +724,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const PlannerTool
         .name = "inspect_self",
         .limit = 1,
         .run = [&ctx](const provider::ToolCall &, Plan, i64) -> Task<Step> {
-            auto state_text = detail::self_state(ctx.responder, ctx.chat, ctx.found.presence);
-            ctx.found.self_state = state_text;
+            auto state_text = detail::self_state(ctx.responder, ctx.chat, ctx.presence);
             co_return Step{.receipt = std::move(state_text)};
         },
     });
@@ -941,9 +916,6 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const PlannerTool
                 co_return Step{.receipt = *res};
             }
             const auto summary = onebot::summarize_action_result(entry->name, data);
-            if (!summary.empty()) {
-                ctx.found.online += (ctx.found.online.empty() ? "" : "\n") + summary;
-            }
             co_return Step{.receipt = summary};
         },
     });

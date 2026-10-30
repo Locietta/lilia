@@ -41,7 +41,7 @@ std::string text_of(const provider::Item &item) {
     return out;
 }
 
-/// True when the planner's last call has its result and nobody else has
+/// True when the model's last call has its result and nobody else has
 /// said anything since (only her own lines may follow it).
 bool after_tool_result(const provider::History &history) {
     if (history.empty() || history.back().parts.empty() || !std::holds_alternative<ToolOutcome>(history.back().parts.front())) return false;
@@ -59,7 +59,7 @@ bool after_tool_result(const provider::History &history) {
     return true;
 }
 
-/// "#n" of the first line of the planner's log containing `needle`.
+/// "#n" of the first line of the model's log containing `needle`.
 std::string line_number(const provider::History &history, std::string_view needle) {
     for (const auto &item : history) {
         const auto text = text_of(item);
@@ -83,11 +83,11 @@ bool shows_time(std::string_view text, i64 when) {
     return text.contains(chat::format_local_time(when, 480).substr(11)) || text.contains(std::to_string(when));
 }
 
-/// One completed planner round: the call, its receipt in `outcomes` (the
+/// One completed model round: the call, its receipt in `outcomes` (the
 /// fields inspect_self reads).
-chat::PlannerRecord recorded(std::string tool, std::string input, std::string call_id, std::string receipt, std::string analysis = {},
-                             ToolOutcomeKind kind = ToolOutcomeKind::SUCCEEDED) {
-    chat::PlannerRecord record{.after_row = 1, .cycle = 1};
+chat::TurnRecord recorded(std::string tool, std::string input, std::string call_id, std::string receipt, std::string analysis = {},
+                          ToolOutcomeKind kind = ToolOutcomeKind::SUCCEEDED) {
+    chat::TurnRecord record{.after_row = 1, .cycle = 1};
     if (!analysis.empty()) record.output.push_back(test::text_answer(std::move(analysis)));
     record.output.push_back(test::tool_call(tool, input, call_id));
     record.outcomes.push_back({.call_id = call_id, .kind = kind, .receipt = std::move(receipt)});
@@ -98,8 +98,8 @@ chat::PlannerRecord recorded(std::string tool, std::string input, std::string ca
 struct Harness {
     Config config;
     store::Store store;
-    std::shared_ptr<test::FakeProvider::State> planner = std::make_shared<test::FakeProvider::State>();
-    std::shared_ptr<test::FakeProvider::State> writer = std::make_shared<test::FakeProvider::State>();
+    std::shared_ptr<test::FakeProvider::State> model = std::make_shared<test::FakeProvider::State>();
+    std::shared_ptr<test::FakeProvider::State> helper = std::make_shared<test::FakeProvider::State>();
     std::vector<std::string> sent;
     std::vector<onebot::Message> outgoing;
     i64 clock = 1'791'032'700;
@@ -112,7 +112,6 @@ struct Harness {
         config.chat.typos.enabled = false;
         config.learning.enabled = false;
         config.model.web_search = false;
-        config.model.planner_writes = false;
         restart(tasks);
     }
 
@@ -120,9 +119,8 @@ struct Harness {
     void restart(lighter::TaskGroup<> &tasks) {
         // Kept: tasks it spawned may still refer to it.
         if (responder) retired.push_back(std::move(responder));
-        responder = std::make_unique<chat::Responder>(config, store, test::fake_provider(planner), test::fake_provider(writer),
-                                                      test::fake_provider(writer), "missing-persona.md",
-                                                      [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
+        responder = std::make_unique<chat::Responder>(config, store, test::fake_provider(model), test::fake_provider(helper),
+                                                      "missing-persona.md", [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
         responder->realtime = false;
         // Replies split into bubbles at random; tests see the same split every run.
         responder->rng.seed(1);
@@ -165,6 +163,19 @@ struct Harness {
     }
 };
 
+Task<> test_non_admin_command() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    h.config.chat.admins = {20002};
+    require(!h.say(1, 20001, "小明", {onebot::text_segment("/lilia status")}), "non-admin command does not wake her");
+    co_await h.responder->run_turn(k_chat);
+    const auto saved = h.store.message(k_chat, 1);
+    require(saved.has_value() && *saved && (*saved)->text == "/lilia status", "command remains in history");
+    require(h.sent.empty() && h.model->requests.empty() && h.store.planner_turns(k_chat, 0)->empty(),
+            "non-admin command produces no reply or turn");
+    co_await tasks.join();
+}
+
 Task<> test_quotes_and_recalls() {
     lighter::TaskGroup tasks(lighter::EventLoop::current());
     Harness h(tasks);
@@ -182,16 +193,16 @@ Task<> test_quotes_and_recalls() {
     require(!flow.addressed && std::ranges::none_of(flow.unseen, [](const auto &m) { return m.message_id == 4; }),
             "nor does it call her any more");
 
-    // The planner still tries to answer it; the receipt says why not.
+    // The model still tries to answer it; the receipt says why not.
     std::ignore = h.say(5, 20002, "小红", {onebot::text_segment("嗯")});
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"算了"})")};
         const auto target = line_number(history, onebot::k_recalled_text);
-        return std::vector{test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","intent":"回一句"})")};
+        return std::vector{test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","text":"回一句"})")};
     };
     co_await h.responder->run_turn(k_chat);
-    require(h.sent.empty() && h.writer->requests.empty(), "nothing was written for a recalled message");
-    require(h.planner->requests.size() == 2 && text_of(h.planner->requests[1].back()).contains("撤回"), "the planner learns why");
+    require(h.sent.empty() && h.helper->requests.empty(), "nothing was written for a recalled message");
+    require(h.model->requests.size() == 2 && text_of(h.model->requests[1].back()).contains("撤回"), "the planner learns why");
     co_await tasks.join();
 }
 
@@ -210,17 +221,15 @@ Task<> test_mutes_and_notices() {
     require(!h.say(3, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 在吗")}).has_value(), "muted, she is not asked");
     require(h.responder->chats[k_chat].flow.unseen.empty() && !h.responder->chats[k_chat].flow.addressed, "nothing waits for later");
     co_await h.responder->run_turn(k_chat);
-    require(h.planner->requests.empty(), "no model calls while muted");
+    require(h.model->requests.empty(), "no model calls while muted");
 
     h.responder->notice({.notice_type = "group_ban", .sub_type = "lift_ban", .group_id = k_group, .user_id = k_self, .operator_id = 20004});
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"说完了"})")};
         const auto target = line_number(history, "还在吗");
-        return std::vector{test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","intent":"说在"})")};
+        return std::vector{test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","text":"在的"})")};
     };
-    h.writer->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
-        return std::vector{test::text_answer("在的")};
-    };
+
     require(h.say(4, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 还在吗")}).has_value(), "unmuted, she is asked");
     co_await h.responder->run_turn(k_chat);
     require(h.sent == std::vector<std::string>{"在的"}, "and answers");
@@ -259,7 +268,7 @@ Task<> test_mutes_and_notices() {
     co_await tasks.join();
 }
 
-/// The planner's analysis plus a call, as a model answer.
+/// The model's analysis plus a call, as a model answer.
 std::vector<provider::OutputItem> analysed(std::string analysis, provider::OutputItem call) {
     return {test::text_answer(std::move(analysis)), std::move(call)};
 }
@@ -267,72 +276,68 @@ std::vector<provider::OutputItem> analysed(std::string analysis, provider::Outpu
 Task<> test_the_planner_decides() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
-    h.planner->answer = [](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         return analysed("只是在说她，不用接", test::tool_call("stay_silent", R"({"reason":"只是在说她"})"));
     };
-    // Named, or even @-ed: the planner looks at once, and its silence stands.
+    // Named, or even @-ed: the model looks at once, and its silence stands.
     require(h.say(1, 20001, "小明", {onebot::text_segment("莉莉娅好像又坏了")}).has_value(), "her name opens the gate");
     co_await h.responder->run_turn(k_chat);
-    require(text_of(h.planner->requests[0].back()).contains("提到了她的名字"), "a fact, not an instruction");
+    require(text_of(h.model->requests[0].back()).contains("提到了她的名字"), "a fact, not an instruction");
     require(h.say(2, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 你坏了吗")}).has_value(), "an @");
     co_await h.responder->run_turn(k_chat);
-    require(text_of(h.planner->requests[1].back()).contains("→她: ") && !text_of(h.planner->requests[1].back()).contains("是对她说的"),
+    require(text_of(h.model->requests[1].back()).contains("→她: ") && !text_of(h.model->requests[1].back()).contains("是对她说的"),
             "the @ is pointed out on the line, not again in the facts");
-    require(h.sent.empty() && h.writer->requests.empty(), "no reply is forced on the planner");
+    require(h.sent.empty() && h.helper->requests.empty(), "no reply is forced on the planner");
     co_await tasks.join();
 }
 
 Task<> test_planner_rests() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
-    // The planner model is down (its subscription window is used up, say).
+    // The chat model is down (its subscription window is used up, say).
     auto fallback = std::make_shared<test::FakeProvider::State>();
     fallback->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"说完了"})")};
         return std::vector{
-            test::tool_call("reply", R"({"target":")" + line_number(history, "小明(") + R"(","style":"short","intent":"在"})")};
+            test::tool_call("reply", R"({"target":")" + line_number(history, "小明(") + R"(","style":"short","text":"在"})")};
     };
-    h.responder->planner_fallbacks.push_back({.model = "fallback", .provider = test::fake_provider(fallback)});
-    h.writer->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
-        return std::vector{test::text_answer("在")};
-    };
+    h.responder->fallbacks.push_back({.model = "fallback", .provider = test::fake_provider(fallback)});
+
     std::ignore = h.say(1, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 在吗")});
     co_await h.responder->run_turn(k_chat);
     require(h.sent == std::vector<std::string>{"在"}, "the fallback answered");
-    require(h.planner->requests.size() == 2 && h.responder->planner_down_until > h.clock, "two failures in a row: it rests");
+    require(h.model->requests.size() == 2 && h.responder->model_down_until > h.clock, "two failures in a row: it rests");
     std::ignore = h.say(2, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 好")});
     co_await h.responder->run_turn(k_chat);
-    require(h.planner->requests.size() == 2 && fallback->requests.size() == 4, "while it rests, the fallback is asked directly");
-    h.clock = h.responder->planner_down_until;
+    require(h.model->requests.size() == 2 && fallback->requests.size() == 4, "while it rests, the fallback is asked directly");
+    h.clock = h.responder->model_down_until;
     std::ignore = h.say(3, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" ？")});
     co_await h.responder->run_turn(k_chat);
-    require(h.planner->requests.size() == 3, "after the rest it is tried again");
+    require(h.model->requests.size() == 3, "after the rest it is tried again");
     co_await tasks.join();
 }
 
 Task<> test_conversations_go_on() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return analysed("答完了，等他接话", test::tool_call("stay_silent", R"({"reason":"说完了"})"));
         const auto target = line_number(history, "小明(");
         return analysed("小明在问她内存，接着聊",
-                        test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","intent":"答一句"})"));
+                        test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","text":"不好说"})"));
     };
-    h.writer->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
-        return std::vector{test::text_answer("不好说")};
-    };
+
     require(h.say(1, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 内存会跌吗")}).has_value(), "asked");
     co_await h.responder->run_turn(k_chat);
     require(h.sent == std::vector<std::string>{"不好说"}, "answered");
 
-    // Seven minutes later, no @, no name: every batch reaches the planner, and
+    // Seven minutes later, no @, no name: every batch reaches the model, and
     // it sees what it thought and did before.
     h.clock += 420;
     require(h.say(2, 20001, "小明", {onebot::text_segment("那显卡呢")}).has_value(), "a plain follow-up gets a cycle");
-    const auto before = h.planner->requests.size();
+    const auto before = h.model->requests.size();
     co_await h.responder->run_turn(k_chat);
-    const auto &request = h.planner->requests[before];
+    const auto &request = h.model->requests[before];
     std::string seen;
     for (const auto &item : request) seen += text_of(item) + "\n";
     require(seen.contains("小明在问她内存，接着聊") && seen.contains("答完了，等他接话") && seen.contains("她回复了 #"),
@@ -358,7 +363,7 @@ std::string stable_text(const provider::History &history) {
     return out;
 }
 
-/// The cached text part of a writer request.
+/// The cached text part of a helper request.
 std::string cached_part(const provider::History &history) {
     for (const auto &item : history) {
         for (const auto &part : item.parts) {
@@ -372,16 +377,14 @@ Task<> test_cacheable_prompts() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
     h.responder->must_speak = true; // so a round is refused and retried
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         const bool refused = after_tool_result(history) && text_of(history.back()).contains("用 reply");
         if (after_tool_result(history) && !refused) return std::vector{test::tool_call("stay_silent", R"({"reason":"说完了"})")};
         if (!refused) return std::vector{test::tool_call("stay_silent", R"({"reason":"不想说"})")};
         return std::vector{
-            test::tool_call("reply", R"({"target":")" + line_number(history, "新番") + R"(","style":"short","intent":"接一句"})")};
+            test::tool_call("reply", R"({"target":")" + line_number(history, "新番") + R"(","style":"short","text":"确实"})")};
     };
-    h.writer->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
-        return std::vector{test::text_answer("确实")};
-    };
+
     std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("新番好看吗")});
     co_await h.responder->run_turn(k_chat);
     require(
@@ -393,18 +396,16 @@ Task<> test_cacheable_prompts() {
     std::ignore = h.say(2, 20002, "小红", {onebot::text_segment("还行")});
     co_await h.responder->run_turn(k_chat);
 
-    const auto &requests = h.planner->requests;
+    const auto &requests = h.model->requests;
     require(requests.size() >= 4, "two turns of rounds");
-    for (const auto &tools : h.planner->tools) {
-        require(tools.size() == h.planner->tools.front().size(), "the same tools every round");
+    for (const auto &tools : h.model->tools) {
+        require(tools.size() == h.model->tools.front().size(), "the same tools every round");
     }
     for (usize i = 1; i < requests.size(); ++i) {
         const auto earlier = stable_text(requests[i - 1]);
         require(stable_text(requests[i]).starts_with(earlier), "each request extends the one before: the cached prefix holds");
         require(!earlier.contains("现在是"), "the time is never in the stable part");
     }
-    const auto writer_log = cached_part(h.writer->requests.front());
-    require(writer_log == "小明: 新番好看吗", "the writer's log part is cached too: " + writer_log);
     co_await tasks.join();
 }
 
@@ -412,20 +413,20 @@ Task<> test_the_planner_searches() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
     h.config.model.web_search = true;
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         std::string seen;
         for (const auto &item : history) seen += text_of(item);
         if (seen.contains("她回复了")) return analysed("答完了", test::tool_call("stay_silent", R"({"reason":"说完了"})"));
         if (seen.contains("查到的：")) {
             const auto target = line_number(history, "西湖区");
             return analysed("查到了，告诉他",
-                            test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","intent":"说有小雨"})"));
+                            test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","text":"下午有点小雨"})"));
         }
         return analysed("她不知道，先查", test::tool_call("search_web", R"({"query":"杭州西湖区今天下雨吗"})"));
     };
     // One fake answers both the search call (offered only the hosted search
-    // tool) and the writer.
-    h.writer->answer = [](const auto &,
+    // tool) and the helper.
+    h.helper->answer = [](const auto &,
                           const std::vector<provider::ToolDefinition> &tools) -> std::optional<std::vector<provider::OutputItem>> {
         if (!tools.empty() && tools.front().kind == provider::ToolKind::WEB_SEARCH)
             return std::vector{test::text_answer("西湖区今天下午有小雨")};
@@ -433,15 +434,12 @@ Task<> test_the_planner_searches() {
     };
     std::ignore = h.say(1, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 西湖区今天下雨吗")});
     co_await h.responder->run_turn(k_chat);
-    require(std::ranges::contains(h.planner->tools.front(), std::string("search_web"), &provider::ToolDefinition::name),
+    require(std::ranges::contains(h.model->tools.front(), std::string("search_web"), &provider::ToolDefinition::name),
             "the planner can search the web");
     std::string second;
-    for (const auto &item : h.planner->requests[1]) second += text_of(item);
+    for (const auto &item : h.model->requests[1]) second += text_of(item);
     require(second.contains("查到的：西湖区今天下午有小雨"), "it sees what it found before deciding");
     require(h.sent == std::vector<std::string>{"下午有点小雨"}, "then replies");
-    const auto &writer = h.writer->requests.back();
-    require(text_of(writer.back()).contains("下面是刚查到的资料") && text_of(writer.back()).contains("西湖区今天下午有小雨"),
-            "the writer knows what was found");
     co_await tasks.join();
 }
 
@@ -475,17 +473,17 @@ Task<> test_the_planner_searches_engines() {
         return std::vector{test::text_answer("西湖区今天午后有小雨")};
     };
     h.responder->digester = test::fake_provider(digester);
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         std::string seen;
         for (const auto &item : history) seen += text_of(item);
         if (seen.contains("她回复了")) return analysed("答完了", test::tool_call("stay_silent", R"({"reason":"说完了"})"));
         if (seen.contains("查到的：")) {
             const auto target = line_number(history, "西湖区");
-            return analysed("查到了", test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","intent":"说有小雨"})"));
+            return analysed("查到了", test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","text":"下午有点小雨"})"));
         }
         return analysed("先查", test::tool_call("search_web", R"({"query":"杭州西湖区今天下雨吗"})"));
     };
-    h.writer->answer = [](const auto &,
+    h.helper->answer = [](const auto &,
                           const std::vector<provider::ToolDefinition> &tools) -> std::optional<std::vector<provider::OutputItem>> {
         if (!tools.empty()) return std::nullopt; // the hosted search must not run
         return std::vector{test::text_answer("下午有点小雨")};
@@ -495,10 +493,9 @@ Task<> test_the_planner_searches_engines() {
     require(*queries == std::vector<std::string>{"杭州西湖区今天下雨吗"}, "the engine gets the planner's query");
     require(digester->requests.size() == 1, "what it found is summed up once");
     std::string second;
-    for (const auto &item : h.planner->requests[1]) second += text_of(item);
+    for (const auto &item : h.model->requests[1]) second += text_of(item);
     require(second.contains("查到的：西湖区今天午后有小雨"), "the planner sees the summary");
-    require(text_of(h.writer->requests.back().back()).contains("西湖区今天午后有小雨"), "and so does the writer");
-    require(std::ranges::none_of(h.writer->tools, [](const auto &tools) { return !tools.empty(); }), "no hosted search");
+    require(std::ranges::none_of(h.helper->tools, [](const auto &tools) { return !tools.empty(); }), "no hosted search");
     co_await tasks.join();
 }
 
@@ -510,15 +507,15 @@ Task<> test_search_falls_back() {
     web.engines.push_back({.kind = "deepseek", .engine = pro::make_proxy<search::EngineFacade, FakeEngine>(FakeEngine{})});
     h.responder->web = &web;
     std::vector<std::string> receipts;
-    h.planner->answer = [&receipts](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [&receipts](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) {
             receipts.push_back(text_of(history.back()));
             return analysed("算了", test::tool_call("stay_silent", R"({"reason":"查不到"})"));
         }
         return analysed("先查", test::tool_call("search_web", R"({"query":"今天的新闻"})"));
     };
-    // The engine is down: the hosted search answers (the writer fake plays it).
-    h.writer->answer = [](const auto &,
+    // The engine is down: the hosted search answers (the helper fake plays it).
+    h.helper->answer = [](const auto &,
                           const std::vector<provider::ToolDefinition> &tools) -> std::optional<std::vector<provider::OutputItem>> {
         if (!tools.empty() && tools.front().kind == provider::ToolKind::WEB_SEARCH) return std::vector{test::text_answer("托管搜到的")};
         return std::nullopt;
@@ -539,7 +536,7 @@ Task<> test_search_falls_back() {
 Task<> test_pokes_and_repeats() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         std::string seen;
         for (const auto &item : history) seen += text_of(item);
         if (after_tool_result(history)) return analysed("好了", test::tool_call("stay_silent", R"({"reason":"好了"})"));
@@ -548,21 +545,21 @@ Task<> test_pokes_and_repeats() {
         }
         return analysed("在复读，不跟", test::tool_call("stay_silent", R"({"reason":"不跟"})"));
     };
-    // People repeating: a fact for the planner, nothing is sent on its own.
+    // People repeating: a fact for the model, nothing is sent on its own.
     std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("6")});
     std::ignore = h.say(2, 20002, "小红", {onebot::text_segment("6")});
     co_await h.responder->run_turn(k_chat);
-    require(text_of(h.planner->requests.back().back()).contains("最后 2 个人在复读「6」") && h.sent.empty(),
+    require(text_of(h.model->requests.back().back()).contains("最后 2 个人在复读「6」") && h.sent.empty(),
             "a 复读 chain is pointed out; she only joins if the planner says so");
 
-    // Poked: the planner looks at once and decides to poke back.
+    // Poked: the model looks at once and decides to poke back.
     h.responder->notice(
         {.time = h.clock, .notice_type = "notify", .sub_type = "poke", .group_id = k_group, .user_id = 20001, .target_id = k_self});
     auto &flow = h.responder->chats[k_chat].flow;
     require(flow.addressed && flow.unseen.size() == 1, "a poke on her makes the planner look");
     co_await h.responder->run_turn(k_chat);
     std::string last;
-    for (const auto &item : h.planner->requests.back()) last += text_of(item);
+    for (const auto &item : h.model->requests.back()) last += text_of(item);
     require(last.contains("没戳成"), "it tried to poke back (no live session here): " + last);
     co_await tasks.join();
 }
@@ -585,8 +582,8 @@ Task<> test_stickers() {
     std::ignore = add("h1", "一只猫开心地转圈", "开心、好耶");
     const auto speechless = add("h2", "一只猫瞪大眼睛，配字\"啊？\"", "无语、震惊");
 
-    // The planner looks for a sticker, sees the candidates and sends one.
-    h.planner->answer = [speechless](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    // The model looks for a sticker, sees the candidates and sends one.
+    h.model->answer = [speechless](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         const auto last = text_of(history.back());
         if (last.contains("她发了表情包")) return analysed("发完了", test::tool_call("stay_silent", R"({"reason":"发完了"})"));
         if (last.contains("找到这些")) {
@@ -596,7 +593,7 @@ Task<> test_stickers() {
     };
     std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("我把作业落在地铁上了")});
     co_await h.responder->run_turn(k_chat);
-    const auto &requests = h.planner->requests;
+    const auto &requests = h.model->requests;
     require(requests.size() == 3 && text_of(requests[1].back()).starts_with(std::format("找到这些：\ns{} 标签：无语、震惊", speechless)),
             "find_sticker shows the closest stickers first: " + text_of(requests[1].back()));
     require(h.outgoing.size() == 1 && h.outgoing[0].front().type == "image" &&
@@ -611,7 +608,7 @@ Task<> test_stickers() {
     cat.data["summary"] = "[动画表情]";
     h.clock += 120;
     std::ignore = h.say(2, 20002, "小红", {cat});
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return analysed("好了", test::tool_call("stay_silent", R"({"reason":"好了"})"));
         return analysed("跟一张", test::tool_call("repeat", R"({"target":")" + line_number(history, "小红") + R"("})"));
     };
@@ -624,16 +621,16 @@ Task<> test_stickers() {
     std::filesystem::remove_all(dir, ec);
 }
 
-/// A text 复读: the planner repeats one line of a two-person chain, it goes out
+/// A text 复读: the model repeats one line of a two-person chain, it goes out
 /// once as it is and is stored as hers, and the next round sees the receipt.
-/// Both planner modes, and a text long enough to live on the heap (the
+/// Both model modes, and a text long enough to live on the heap (the
 /// repeatable limit is 20 code points).
 Task<> test_text_repeat() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
     std::string needle;
     std::string target;
-    h.planner->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"复读完了"})")};
         target = line_number(history, needle);
         return std::vector{test::tool_call("repeat", R"({"target":")" + target + R"("})")};
@@ -644,17 +641,17 @@ Task<> test_text_repeat() {
         const auto stored = h.store.message(k_chat, h.next_sent);
         require(stored.has_value() && *stored && (*stored)->from_self && (*stored)->text == text,
                 "the repeat is stored as her own line: " + h.stored_text(h.next_sent));
-        require(h.planner->requests.size() == calls_before + 2 &&
-                    text_of(h.planner->requests.back().back()).contains("她复读了 " + target + "。"),
-                "the planner sees the repeat went out: " + text_of(h.planner->requests.back().back()));
+        require(h.model->requests.size() == calls_before + 2 &&
+                    text_of(h.model->requests.back().back()).contains("她复读了 " + target + "。"),
+                "the planner sees the repeat went out: " + text_of(h.model->requests.back().back()));
         h.sent.clear();
     };
 
-    // The default: the writer writes her replies, repeat is the planner's own.
+    // The default: the helper writes her replies, repeat is the model's own.
     needle = "小明(";
     std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("+1")});
     std::ignore = h.say(2, 20002, "小红", {onebot::text_segment("+1")});
-    auto before = h.planner->requests.size();
+    auto before = h.model->requests.size();
     co_await h.responder->run_turn(k_chat);
     require_one_repeat("+1", before);
 
@@ -663,17 +660,16 @@ Task<> test_text_repeat() {
     needle = long_text;
     std::ignore = h.say(3, 20001, "小明", {onebot::text_segment(long_text)});
     std::ignore = h.say(4, 20002, "小红", {onebot::text_segment(long_text)});
-    before = h.planner->requests.size();
+    before = h.model->requests.size();
     co_await h.responder->run_turn(k_chat);
     require_one_repeat(long_text, before);
 
-    // The planner writes her replies: the repeat path is the same.
-    h.config.model.planner_writes = true;
+    // The model writes her replies: the repeat path is the same.
     h.restart(tasks);
     needle = "阿明(";
     std::ignore = h.say(5, 20003, "阿明", {onebot::text_segment("+1")});
     std::ignore = h.say(6, 20004, "阿红", {onebot::text_segment("+1")});
-    before = h.planner->requests.size();
+    before = h.model->requests.size();
     co_await h.responder->run_turn(k_chat);
     require_one_repeat("+1", before);
     co_await tasks.join();
@@ -682,34 +678,32 @@ Task<> test_text_repeat() {
 Task<> test_several_calls_a_round() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
-    h.writer->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
-        return std::vector{test::text_answer("在追")};
-    };
+
     // A reply and the end of the turn in one answer: both run, in order.
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         const auto target = line_number(history, "新番");
         return std::vector{test::text_answer("小明在问她，答一句就够了"),
-                           test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","intent":"说在追"})", "toolu_1"),
+                           test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","text":"在追"})", "toolu_1"),
                            test::tool_call("stay_silent", R"({"reason":"说完了"})", "toolu_2")};
     };
     std::ignore = h.say(1, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 新番追了吗")});
     co_await h.responder->run_turn(k_chat);
-    require(h.sent == std::vector<std::string>{"在追"} && h.planner->requests.size() == 1, "one round: she replied, then stopped");
+    require(h.sent == std::vector<std::string>{"在追"} && h.model->requests.size() == 1, "one round: she replied, then stopped");
     const auto &record = h.responder->chats[k_chat].records.back();
     require(record.outcomes.size() == 2 && record.outcomes[0].receipt.starts_with("她回复了") && record.outcomes[1].receipt == "好。",
             "each call has its result");
 
-    // Calls after a wait are not run: the planner looks again first.
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    // Calls after a wait are not run: the model looks again first.
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"算了"})")};
         const auto target = line_number(history, "那你");
         return std::vector{test::tool_call("wait", R"({"seconds":5})", "toolu_3"),
-                           test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","intent":"再答"})", "toolu_4")};
+                           test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","text":"在追"})", "toolu_4")};
     };
     std::ignore = h.say(2, 20001, "小明", {onebot::text_segment("那你看第几集了")});
     co_await h.responder->run_turn(k_chat);
     require(h.sent.size() == 1, "the reply after the wait was not sent");
-    const auto &second = h.planner->requests.back();
+    const auto &second = h.model->requests.back();
     require(text_of(second.back()).contains("等了") && text_of(second.back()).contains("没有执行"), "the planner is told which ran");
     co_await tasks.join();
 }
@@ -717,13 +711,11 @@ Task<> test_several_calls_a_round() {
 Task<> test_planner_mistakes() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
-    h.writer->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
-        return std::vector{test::text_answer("在追")};
-    };
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"说完了"})")};
         return std::vector{
-            test::tool_call("reply", R"({"target":")" + line_number(history, "新番") + R"(","style":"short","intent":"说在追"})")};
+            test::tool_call("reply", R"({"target":")" + line_number(history, "新番") + R"(","style":"short","text":"在追"})")};
     };
     std::ignore = h.say(1, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 新番追了吗")});
     co_await h.responder->run_turn(k_chat);
@@ -732,18 +724,18 @@ Task<> test_planner_mistakes() {
     // A tool that does not exist, one that is off here, a wait without
     // seconds, her own line as a target: each gets a receipt, and the round
     // goes on.
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"算了"})")};
         return std::vector{test::tool_call("dance", "{}", "toolu_1"), test::tool_call("search_web", R"({"query":"新番"})", "toolu_2"),
                            test::tool_call("wait", R"({"reason":"等他说完"})", "toolu_3"),
                            test::tool_call("reply",
-                                           R"({"target":")" + line_number(history, "(她自己)") + R"(","style":"short","intent":"再说"})",
+                                           R"({"target":")" + line_number(history, "(她自己)") + R"(","style":"short","text":"在追"})",
                                            "toolu_4")};
     };
     std::ignore = h.say(2, 20001, "小明", {onebot::text_segment("第几集了")});
-    const auto before = h.planner->requests.size();
+    const auto before = h.model->requests.size();
     co_await h.responder->run_turn(k_chat);
-    require(h.planner->requests.size() == before + 2, "the turn went on to another round");
+    require(h.model->requests.size() == before + 2, "the turn went on to another round");
     const auto &records = h.responder->chats[k_chat].records;
     const auto &outcomes = records[records.size() - 2].outcomes;
     std::string receipts;
@@ -751,7 +743,7 @@ Task<> test_planner_mistakes() {
     require(outcomes.size() == 4 && outcomes[0].receipt == "没有 dance 这个工具。" && outcomes[1].receipt == "现在用不了 search_web。" &&
                 outcomes[2].receipt.starts_with("没说等多少秒") && outcomes[3].receipt.ends_with(" 是她自己说的，选别人的一条。"),
             "each mistake has its receipt: " + receipts);
-    require(h.sent.size() == 1 && h.writer->requests.size() == 1, "nothing more was sent");
+    require(h.sent.size() == 1 && h.helper->requests.empty(), "nothing more was sent");
     co_await tasks.join();
 }
 
@@ -759,24 +751,22 @@ Task<> test_tool_limits() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
     h.config.model.web_search = true;
-    // The planner keeps searching, a round at a time, until it is told to stop.
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    // The model keeps searching, a round at a time, until it is told to stop.
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (text_of(history.back()).contains("这次已经用过")) return std::vector{test::tool_call("stay_silent", R"({"reason":"查不到"})")};
         return std::vector{test::tool_call("search_web", R"({"query":"今天的新闻"})")};
     };
-    h.writer->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
-        return std::vector{test::text_answer("没什么大新闻")};
-    };
+
     std::ignore = h.say(1, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 今天有什么新闻")});
     co_await h.responder->run_turn(k_chat);
-    const auto &requests = h.planner->requests;
-    require(requests.size() == 4 && h.writer->requests.size() == 2, "two searches a turn, then a receipt and silence");
+    const auto &requests = h.model->requests;
+    require(requests.size() == 4 && h.helper->requests.size() == 2, "two searches a turn, then a receipt and silence");
     require(text_of(requests[3].back()).contains("这次已经用过 2 次 search_web 了"), "the receipt counts the turn's searches");
 
     // The count is per turn.
     std::ignore = h.say(2, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 再查查")});
     co_await h.responder->run_turn(k_chat);
-    require(requests.size() == 8 && h.writer->requests.size() == 4, "a new turn searches again");
+    require(requests.size() == 8 && h.helper->requests.size() == 4, "a new turn searches again");
     co_await tasks.join();
 }
 
@@ -795,7 +785,7 @@ Task<> test_private_chats() {
                                     .sender = {.user_id = 20001, .nickname = "小明"},
                                     .message = {onebot::text_segment(std::move(text))}});
     };
-    // The planner waits; the friend writes again, which ends the wait.
+    // The model waits; the friend writes again, which ends the wait.
     h.responder->realtime = true;
     h.responder->observer = [&](const store::ChatKey &, const chat::Plan &plan, const auto &) {
         if (plan.wait > 0) {
@@ -805,7 +795,7 @@ Task<> test_private_chats() {
             }(&say));
         }
     };
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (text_of(history.back()).contains("等了")) return std::vector{test::tool_call("stay_silent", R"({"reason":"等他说完"})")};
         return std::vector{test::tool_call("wait", R"({"seconds":60})")};
     };
@@ -813,7 +803,7 @@ Task<> test_private_chats() {
     const auto started = std::chrono::steady_clock::now();
     co_await h.responder->run_turn(friend_chat);
     require(std::chrono::steady_clock::now() - started < std::chrono::seconds(30), "the new message ended the wait");
-    const auto &requests = h.planner->requests;
+    const auto &requests = h.model->requests;
     require(requests.size() == 2 && text_of(requests[1].back()).contains("对方发来了新消息") &&
                 text_of(requests[1].back()).contains("我是说今天"),
             "and the planner sees it");
@@ -836,13 +826,13 @@ Task<> test_no_pokes_in_private() {
                                        .sender = {.user_id = 20001, .nickname = "小明"},
                                        .message = {onebot::text_segment("戳你一下")}});
     // poke is not offered in a private chat; a call anyway is not run.
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"好了"})")};
         return std::vector{test::tool_call("poke", R"({"target":")" + line_number(history, "戳你") + R"("})")};
     };
     co_await h.responder->run_turn(friend_chat);
-    const auto &requests = h.planner->requests;
-    require(!std::ranges::contains(h.planner->tools.front(), std::string("poke"), &provider::ToolDefinition::name), "no poke offered");
+    const auto &requests = h.model->requests;
+    require(!std::ranges::contains(h.model->tools.front(), std::string("poke"), &provider::ToolDefinition::name), "no poke offered");
     require(requests.size() == 2 && text_of(requests[1].back()).contains("现在用不了 poke。") &&
                 !text_of(requests[1].back()).contains("没戳成"),
             "the call gets a receipt and no poke is tried: " + text_of(requests[1].back()));
@@ -852,7 +842,7 @@ Task<> test_no_pokes_in_private() {
 Task<> test_history_survives_many_turns() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
-    h.planner->answer = [](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         return analysed("只是闲聊，不用接", test::tool_call("stay_silent", R"({"reason":"闲聊"})"));
     };
     // A fresh database: row ids start at 1, so the window's anchor is 0.
@@ -860,7 +850,7 @@ Task<> test_history_survives_many_turns() {
         std::ignore = h.say(id, 20001, "小明", {onebot::text_segment("第" + std::to_string(id) + "句")});
         co_await h.responder->run_turn(k_chat);
     }
-    const auto &requests = h.planner->requests;
+    const auto &requests = h.model->requests;
     require(requests.size() == 9, "a cycle per line");
     for (usize i = 1; i < requests.size(); ++i) {
         require(stable_text(requests[i]).starts_with(stable_text(requests[i - 1])),
@@ -884,20 +874,18 @@ Task<> test_history_survives_many_turns() {
 Task<> test_rounds_survive_a_restart() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         std::string seen;
         for (const auto &item : history) seen += text_of(item);
         if (seen.contains("她回复了")) return analysed("说过了，等他考完", test::tool_call("stay_silent", R"({"reason":"等他回"})"));
         if (seen.contains("考试")) {
             const auto target = line_number(history, "考试");
             return analysed("小明明天考试，祝他顺利，考完再问",
-                            test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","intent":"祝他顺利"})"));
+                            test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","text":"加油"})"));
         }
         return analysed("闲聊", test::tool_call("stay_silent", R"({"reason":"闲聊"})"));
     };
-    h.writer->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
-        return std::vector{test::text_answer("加油")};
-    };
+
     std::ignore = h.say(1, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 我明天考试")});
     co_await h.responder->run_turn(k_chat);
     require(h.sent == std::vector<std::string>{"加油"}, "she answers before the restart");
@@ -906,7 +894,7 @@ Task<> test_rounds_survive_a_restart() {
     std::ignore = h.say(2, 20002, "小红", {onebot::text_segment("今天好热")});
     co_await h.responder->run_turn(k_chat);
     std::string seen;
-    for (const auto &item : h.planner->requests.back()) seen += text_of(item);
+    for (const auto &item : h.model->requests.back()) seen += text_of(item);
     require(seen.contains("小明明天考试，祝他顺利，考完再问") && seen.contains("重启前的记录") && seen.contains("等他考完"),
             "what she thought and did before the restart is in her history:\n" + seen);
     co_await tasks.join();
@@ -971,14 +959,13 @@ Task<> test_window_waits_for_its_summary() {
     co_await tasks.join();
 }
 
-/// The planner owns long-term memory: remember her own facts and a person's,
+/// The model owns long-term memory: remember her own facts and a person's,
 /// then correct and forget them by the ids the tail shows.
 Task<> test_memory_tools() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
     h.config.memory.enabled = true;
     h.config.memory.facts = true;
-    h.config.model.planner_writes = true;
     h.responder->self = {.user_id = 30003, .nickname = "lilia"};
 
     retrieval::Retriever retriever(h.config.memory, h.store);
@@ -1008,9 +995,9 @@ Task<> test_memory_tools() {
         return std::move(*facts);
     };
 
-    // 1. remember target=self writes a fact about her; the planner then ends
+    // 1. remember target=self writes a fact about her; the model then ends
     // the turn.
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"记完了"})", "call_silent_1")};
         return analysed("记下她自己的事",
                         test::tool_call("remember", R"({"target":"self","fact":"她喜欢深夜写代码"})", "call_remember_self"));
@@ -1024,7 +1011,7 @@ Task<> test_memory_tools() {
             "an unrelated self fact to keep");
 
     // 2. remember target=10001 writes a fact about that real user.
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"记完了"})", "call_silent_2")};
         return analysed("再记下阿明的事",
                         test::tool_call("remember", R"({"target":"10001","fact":"10001住在杭州"})", "call_remember_user"));
@@ -1039,18 +1026,18 @@ Task<> test_memory_tools() {
 
     // 3. Next turn: both facts are shown with their store ids, and the tail
     // says how an outdated one can be corrected.
-    h.planner->answer = [](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         return std::vector{test::tool_call("stay_silent", R"({"reason":"看看记忆"})", "call_silent_3")};
     };
     std::ignore = h.say(3, 10001, "小明", {onebot::at_segment(30003), onebot::text_segment(" 你还记得我吗")}, 30003);
     co_await h.responder->run_turn(k_chat);
-    const auto shown = text_of(h.planner->requests.back().back());
+    const auto shown = text_of(h.model->requests.back().back());
     require(shown.contains(std::format("[f{}]", self_fact)), "self notes show the fact id: " + shown);
     require(shown.contains(std::format("[f{}]", person_fact)), "known facts show the fact id: " + shown);
     require(shown.contains("update_fact") && shown.contains("forget_fact"), "the tail says an outdated fact can be corrected: " + shown);
 
     // 4. update_fact changes what that record says.
-    h.planner->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"改完了"})", "call_silent_4")};
         return analysed(
             "改掉旧说法",
@@ -1065,7 +1052,7 @@ Task<> test_memory_tools() {
     require(own.size() == 2 && rewritten && old_gone && cat_kept, "update_fact rewrites only the record named by fact_id");
 
     // 5. forget_fact deletes the record named by fact_id.
-    h.planner->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"忘完了"})", "call_silent_5")};
         return analysed("忘掉这条", test::tool_call("forget_fact", std::format(R"({{"fact_id":{}}})", person_fact), "call_forget"));
     };
@@ -1077,146 +1064,12 @@ Task<> test_memory_tools() {
     co_await tasks.join();
 }
 
-Task<> test_expressions_picked_while_planning() {
+Task<> test_direct_reply() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
-    h.config.learning.enabled = true;
-    // Merged by style, so six styles.
-    for (i64 i = 0; i < 6; ++i) std::ignore = h.store.learn_expression(k_chat, std::format("情景{}", i), std::format("说“草{}”", i), 1);
-    auto selector = std::make_shared<test::FakeProvider::State>();
-    selector->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
-        return std::vector{test::tool_call("select_expressions", R"({"ids":[1]})")};
-    };
-    h.responder->selector = test::fake_provider(selector);
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
-        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"说完了"})")};
-        const auto newest = line_number(history, "离谱");
-        const auto target = newest != "#0" ? newest : line_number(history, "你看这个");
-        return std::vector{test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","intent":"接一句"})")};
-    };
-    h.writer->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
-        return std::vector{test::text_answer("草")};
-    };
-
-    // Called: picked once, beside the planner (without its intent), and used.
-    std::ignore = h.say(1, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 你看这个")});
-    co_await h.responder->run_turn(k_chat);
-    require(h.sent == std::vector<std::string>{"草"}, "she replies");
-    require(selector->requests.size() == 1 && !text_of(selector->requests[0].back()).contains("她想表达的意思"),
-            "the expressions were picked once, without the planner's intent");
-    require(text_of(h.writer->requests.back().back()).contains("，可以说“草"), "and reach the writer");
-    require(h.planner->requests.size() == 2, "the selector has its own client");
-
-    // Not called: picked after the planner, with its intent.
-    h.clock += 600;
-    std::ignore = h.say(2, 20001, "小明", {onebot::text_segment("真的离谱")});
-    co_await h.responder->run_turn(k_chat);
-    require(h.sent.size() == 2 && selector->requests.size() == 2 &&
-                text_of(selector->requests[1].back()).contains("她想表达的意思：接一句"),
-            "a reply nobody asked for picks after the planner decides");
-    co_await tasks.join();
-}
-
-Task<> test_reply_style_long_and_jargon() {
-    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
-    Harness h(tasks);
-    h.config.learning.enabled = true;
-    h.config.learning.jargon = true;
-    for (i64 i = 0; i < 6; ++i) std::ignore = h.store.learn_expression(k_chat, std::format("情景{}", i), std::format("说“草{}”", i), 1);
-    std::ignore = h.store.set_jargon_manual("T0", "最强一档", h.clock);
-
-    auto selector = std::make_shared<test::FakeProvider::State>();
-    selector->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
-        return std::vector{test::tool_call("select_expressions", R"({"ids":[1]})")};
-    };
-    h.responder->selector = test::fake_provider(selector);
-
-    learn::Learner learner(h.config.learning, h.config.chat.name, h.config.chat.aliases, h.store, test::fake_provider(selector),
-                           [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
-    h.responder->learner = &learner;
-
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
-        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"说完了"})")};
-        const auto target = line_number(history, "详细讲讲");
-        return std::vector{test::tool_call("reply", R"({"target":")" + target + R"(","style":"long","intent":"详细解释背景"})")};
-    };
-    h.writer->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
-        return std::vector{test::text_answer("\n\n事情是这样的（这是背景说明），需要注意两点。\n\n第一点是……\n\n第二点是……。\n\n")};
-    };
-
-    std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("T0 是什么意思，详细讲讲")});
-    co_await h.responder->run_turn(k_chat);
-    require(h.sent == std::vector<std::string>{"事情是这样的（这是背景说明），需要注意两点。\n第一点是……\n第二点是……。"},
-            "long reply keeps CJK asides in parenthetical explanation, trims blank lines, and keeps trailing punctuation");
-    require(selector->requests.empty(), "select_habits was skipped for ReplyStyle::LONG");
-    require(!h.writer->requests.empty() && text_of(h.writer->requests.back().back()).contains("群里常见黑话和梗：\n"),
-            "jargon notes reached writer history");
-    require(text_of(h.writer->requests.back().back()).contains("T0：最强一档"), "specific jargon term reached writer history");
-    co_await tasks.join();
-}
-
-Task<> test_cross_group_frequent_terms() {
-    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
-    Harness h(tasks);
-    const store::ChatKey other_chat{.type = "group", .id = 9999};
-    h.config.learning.enabled = true;
-    h.config.learning.jargon = true;
-    h.config.learning.expression_groups = {{k_chat.id}};
-    h.config.learning.jargon_groups = {{k_chat.id}};
-
-    // Learn expressions in other_chat (not shared with k_chat by default)
-    for (i64 i = 0; i < 6; ++i) {
-        std::ignore = h.store.learn_expression(other_chat, std::format("情景{}", i), std::format("用“热词{}”", i), 1);
-    }
-    // But k_chat has "热词0" through "热词5" in frequent_terms
-    std::vector<store::TermTally> tallies;
-    for (i64 i = 0; i < 6; ++i) {
-        tallies.push_back({.term = std::format("热词{}", i), .count = 10, .message_count = 10});
-    }
-    std::ignore = h.store.merge_frequent_terms(k_chat, tallies, h.clock, 100);
-
-    // Also jargon in other_chat
-    auto jargon = h.store.add_jargon_hit("T0", other_chat, "这个T0太强了", h.clock, 5);
-    require(jargon.has_value(), "add jargon hit");
-    std::ignore = h.store.set_jargon_inference(jargon->id, "最强一档", 1, 4, false);
-    // And k_chat has lowercase "t0" in frequent_terms
-    std::ignore = h.store.merge_frequent_terms(k_chat, {{.term = "t0", .count = 10, .message_count = 10}}, h.clock, 100);
-
-    auto selector = std::make_shared<test::FakeProvider::State>();
-    selector->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
-        return std::vector{test::tool_call("select_expressions", R"({"ids":[1]})")};
-    };
-    h.responder->selector = test::fake_provider(selector);
-
-    learn::Learner learner(h.config.learning, h.config.chat.name, h.config.chat.aliases, h.store, test::fake_provider(selector),
-                           [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
-    h.responder->learner = &learner;
-
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
-        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"说完了"})")};
-        const auto target = line_number(history, "你看这个");
-        return std::vector{test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","intent":"接一句"})")};
-    };
-    h.writer->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
-        return std::vector{test::text_answer("确实")};
-    };
-
-    std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("T0 真的很强，你看这个")});
-    co_await h.responder->run_turn(k_chat);
-    require(!selector->requests.empty(), "expressions were selected because frequent_terms bridged the groups");
-    require(text_of(selector->requests.front().back()).contains("用“热词"), "frequent terms allowed expressions from other group");
-    require(!h.writer->requests.empty() && text_of(h.writer->requests.back().back()).contains("T0：最强一档"),
-            "cross-group jargon with lowercase frequent term was retained");
-    co_await tasks.join();
-}
-
-Task<> test_the_planner_writes() {
-    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
-    Harness h(tasks);
-    h.config.model.planner_writes = true;
     // First a text with nothing left after repair, then one without text,
     // then one to send.
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         const auto last = text_of(history.back());
         if (last.contains("她回复了")) return std::vector{test::tool_call("stay_silent", R"({"reason":"说完了"})")};
         const auto target = line_number(history, "在吗");
@@ -1230,14 +1083,14 @@ Task<> test_the_planner_writes() {
     };
     std::ignore = h.say(1, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 在吗")});
     co_await h.responder->run_turn(k_chat);
-    const auto &requests = h.planner->requests;
-    require(h.sent == std::vector<std::string>{"在的"} && h.writer->requests.empty(), "what the planner wrote goes out; no writer call");
+    const auto &requests = h.model->requests;
+    require(h.sent == std::vector<std::string>{"在的"} && h.helper->requests.empty(), "what the planner wrote goes out; no helper call");
     require(requests.size() == 4, "a text with nothing left and a missing one are sent back: " + std::to_string(requests.size()));
     const auto system = text_of(requests.front().front());
     require(system.contains("就是莉莉娅") && system.contains("- text：") && system.contains("贴吧的回复风格") &&
                 !system.contains("不要替她写台词") && !system.contains("intent"),
-            "it speaks as her, with the writer's voice");
-    const auto &tools = h.planner->tools.front();
+            "it speaks as her, with the helper's voice");
+    const auto &tools = h.model->tools.front();
     require(std::ranges::contains(tools.front().input_schema.required, std::string("text")), "reply asks for the text");
     co_await tasks.join();
 }
@@ -1245,11 +1098,11 @@ Task<> test_the_planner_writes() {
 Task<> test_reminders() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         const auto last = text_of(history.back());
         if (last.contains("提醒到了") && !last.contains("她回复了")) {
             return std::vector{test::tool_call("reply", R"({"target":")" + line_number(history, "提醒到了") +
-                                                            R"(","style":"short","to_her":"called","intent":"喊人"})")};
+                                                            R"(","style":"short","to_her":"called","text":"小明上线了"})")};
         }
         if (last.contains("定好了：r1"))
             return std::vector{test::tool_call("set_reminder", R"({"minutes":30,"note":"不用了的"})"),
@@ -1258,15 +1111,13 @@ Task<> test_reminders() {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"好了"})")};
         return std::vector{test::tool_call("set_reminder", R"({"minutes":10,"note":"喊小明上线"})")};
     };
-    h.writer->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
-        return std::vector{test::text_answer("小明上线了")};
-    };
+
     std::ignore = h.say(1, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 十分钟后叫我")});
     co_await h.responder->run_turn(k_chat);
     const auto pending = *h.store.pending_reminders(k_chat);
     require(pending.size() == 1 && pending[0].note == "喊小明上线" && pending[0].due == h.clock + 600,
             "set for ten minutes; the second was cancelled");
-    require(text_of(h.planner->requests[1].back()).contains("r1 ") && text_of(h.planner->requests[1].back()).contains("喊小明上线"),
+    require(text_of(h.model->requests[1].back()).contains("r1 ") && text_of(h.model->requests[1].back()).contains("喊小明上线"),
             "pending reminders are listed for the planner");
     const auto &outcomes = h.responder->chats[k_chat].records.back().outcomes;
     require(outcomes.size() == 3 && outcomes[1].receipt == "r2 取消了。", "a reminder can be cancelled");
@@ -1277,10 +1128,10 @@ Task<> test_reminders() {
     h.clock += 301;
     require(h.responder->fire_reminders() == std::vector<store::ChatKey>{k_chat}, "due: it calls her");
     require(h.notices().back().contains("定的提醒到了：喊小明上线"), "as a line of the chat: " + h.notices().back());
-    const auto before = h.planner->requests.size();
+    const auto before = h.model->requests.size();
     co_await h.responder->run_turn(k_chat);
-    require(h.planner->requests.size() > before, "a turn");
-    const auto tail = text_of(h.planner->requests[before].back());
+    require(h.model->requests.size() > before, "a turn");
+    const auto tail = text_of(h.model->requests[before].back());
     require(tail.contains("（提醒）") && tail.contains("是她自己定的提醒，到时间了"), "the planner sees why it was woken: " + tail);
     require(h.sent == std::vector<std::string>{"小明上线了"}, "and acts on it");
     require(h.store.pending_reminders(k_chat)->empty() && h.responder->fire_reminders().empty(), "a reminder fires once");
@@ -1316,9 +1167,9 @@ Task<> test_self_state_snapshot() {
     // snapshot that trusted `kind` would get the last one wrong.
     state.records.push_back(recorded("stay_silent", R"({"reason":"不想插话"})", "call_silent", "好。", "先看看"));
     state.records.push_back(recorded("wait", R"({"seconds":3,"reason":"等他说完"})", "call_wait", "等了 3 秒。"));
-    state.records.push_back(recorded("reply", R"({"target":"#1","style":"short","intent":"回一句"})", "call_failed", "没发出去。"));
+    state.records.push_back(recorded("reply", R"({"target":"#1","style":"short","text":"回一句"})", "call_failed", "没发出去。"));
     state.records.push_back(
-        recorded("reply", R"({"target":"#2","style":"short","intent":"回一句"})", "call_sent", "她回复了 #2，说的话在上面的聊天记录里。"));
+        recorded("reply", R"({"target":"#2","style":"short","text":"回一句"})", "call_sent", "她回复了 #2，说的话在上面的聊天记录里。"));
     const store::StoredMessage unseen{.chat = k_chat, .message_id = 503, .sender_id = 20002, .text = "UNSEEN_BODY"};
     state.flow.unseen = {unseen, unseen};
     // The records are this turn's past; the snapshot may exclude the cycle
@@ -1375,7 +1226,7 @@ Task<> test_self_state_unknowns_and_limits() {
 
     // After a restart only the logged analysis and call summary survive; no
     // receipt. The snapshot must not turn that into "she replied".
-    chat::PlannerRecord restored_record{.after_row = 3, .cycle = 1};
+    chat::TurnRecord restored_record{.after_row = 3, .cycle = 1};
     restored_record.output.push_back(test::text_answer("当时：reply #12（看起来成功了）"));
     fresh_state.records.push_back(std::move(restored_record));
     fresh_state.cycles = 2;
@@ -1386,7 +1237,7 @@ Task<> test_self_state_unknowns_and_limits() {
     // A default SUCCEEDED outcome with a failure receipt is still a failure.
     const store::ChatKey failed{.type = "group", .id = 8802};
     h.responder->chats[failed].records.push_back(
-        recorded("reply", R"({"target":"#1","style":"short","intent":"回"})", "call_failed", "没发出去。"));
+        recorded("reply", R"({"target":"#1","style":"short","text":"回"})", "call_failed", "没发出去。"));
     h.responder->chats[failed].cycles = 2;
     const auto failure = chat::detail::self_state(h.responder.get(), failed, "");
     require(failure.contains("没发出去。"), "the real failure receipt is kept: " + failure);
@@ -1448,17 +1299,14 @@ Task<> test_self_state_is_per_chat() {
     co_return;
 }
 
-/// The real tool: its receipt goes back to the planner, and only a queried
-/// turn passes the snapshot to the writer.
-Task<> test_inspect_self_reaches_the_writer() {
+/// The real tool: its receipt goes back to the model, and only a queried
+/// turn passes the snapshot to the helper.
+Task<> test_inspect_self_receipt() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
-    chat::detail::Findings findings;
-    findings.self_state = "probe";
-    require(findings.self_state == "probe", "Findings carries the snapshot");
 
     const std::string marker = "PREVIOUS_STAY_SILENT_REASON";
-    h.planner->answer = [&](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [&](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         return std::vector{test::tool_call("stay_silent", std::format(R"({{"reason":"{}"}})", marker))};
     };
     std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("先说一句")});
@@ -1467,54 +1315,43 @@ Task<> test_inspect_self_reaches_the_writer() {
 
     std::string receipt;
     bool replied = false;
-    h.planner->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) {
             if (!replied) {
                 replied = true;
                 receipt = text_of(history.back());
                 return std::vector{test::tool_call(
-                    "reply", R"({"target":")" + line_number(history, "在吗") + R"(","style":"short","intent":"说在"})", "toolu_reply")};
+                    "reply", R"({"target":")" + line_number(history, "在吗") + R"(","style":"short","text":"在的"})", "toolu_reply")};
             }
             return std::vector{test::tool_call("stay_silent", R"({"reason":"说完了"})")};
         }
         return std::vector{test::tool_call("inspect_self", "{}", "toolu_self")};
     };
-    h.writer->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
-        return std::vector{test::text_answer("在的")};
-    };
+
     std::ignore = h.say(2, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 在吗")});
     co_await h.responder->run_turn(k_chat);
 
     require(h.sent == std::vector<std::string>{"在的"}, "the queried turn still replies");
-    require(std::ranges::contains(h.planner->tools.front(), std::string("inspect_self"), &provider::ToolDefinition::name),
+    require(std::ranges::contains(h.model->tools.front(), std::string("inspect_self"), &provider::ToolDefinition::name),
             "inspect_self is offered to the planner");
     require(receipt.contains(marker), "the receipt to the planner has the previous behavior: " + receipt);
     require(contains_any(receipt, {"simulated", "模拟", "outbox"}), "the receipt says how sending happens now: " + receipt);
-    require(h.writer->requests.size() == 1, "one writer call");
-    const auto writer_note = text_of(h.writer->requests.front().back());
-    require(writer_note.contains(marker), "the writer gets the same non-empty self_state: " + writer_note);
     require(h.outgoing.size() == 1 && h.store.pending_reminders(k_chat)->empty(), "inspect_self sent nothing and created no reminder");
 
-    // A turn that did not ask: the writer gets no snapshot.
-    h.planner->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    // A turn that did not ask: the helper gets no snapshot.
+    h.model->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"说完了"})")};
-        return std::vector{test::tool_call(
-            "reply", R"({"target":")" + line_number(history, "再问") + R"(","style":"short","intent":"说在"})", "toolu_reply")};
+        return std::vector{test::tool_call("reply", R"({"target":")" + line_number(history, "再问") + R"(","style":"short","text":"在的"})",
+                                           "toolu_reply")};
     };
-    h.writer->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
-        return std::vector{test::text_answer("嗯")};
-    };
+
     std::ignore = h.say(3, 20002, "小红", {onebot::text_segment("再问一句")});
     co_await h.responder->run_turn(k_chat);
-    require(h.writer->requests.size() == 2, "the second reply goes through the writer");
-    const auto plain_note = text_of(h.writer->requests.back().back());
-    require(!plain_note.contains(marker), "without a query the writer gets no self_state: " + plain_note);
 
-    // The planner-writes pipeline: the receipt alone is enough for the reply.
-    h.config.model.planner_writes = true;
+    // The single-model loop: the receipt alone is enough for the reply.
     h.restart(tasks);
     std::string writes_receipt;
-    h.planner->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) {
             if (writes_receipt.empty()) {
                 writes_receipt = text_of(history.back());
@@ -1526,13 +1363,13 @@ Task<> test_inspect_self_reaches_the_writer() {
         }
         return std::vector{test::tool_call("inspect_self", "{}", "toolu_self")};
     };
-    const auto writer_calls = h.writer->requests.size();
+    const auto helper_calls = h.helper->requests.size();
     const auto sent_before = h.sent.size();
     std::ignore = h.say(4, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 在吗")});
     co_await h.responder->run_turn(k_chat);
     require(h.sent.size() == sent_before + 1 && h.sent.back() == "好", "the planner wrote her reply");
     require(contains_any(writes_receipt, {"simulated", "模拟", "outbox"}), "the planner-writes receipt is the snapshot: " + writes_receipt);
-    require(h.writer->requests.size() == writer_calls, "planner_writes: the writer is not called");
+    require(h.helper->requests.size() == helper_calls, "reply uses only the chat model");
     co_return;
 }
 
@@ -1541,7 +1378,7 @@ Task<> test_inspect_self_reaches_the_writer() {
 Task<> test_inspect_self_limit() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) {
             if (text_of(history.back()).contains("这次已经用过"))
                 return std::vector{test::tool_call("stay_silent", R"({"reason":"看过了"})")};
@@ -1553,7 +1390,7 @@ Task<> test_inspect_self_limit() {
     const auto before = h.store.recent_messages(k_chat, 50)->size();
     co_await h.responder->run_turn(k_chat);
 
-    const auto &requests = h.planner->requests;
+    const auto &requests = h.model->requests;
     require(requests.size() == 3, "inspect_self, the refused second call, then silence: " + std::to_string(requests.size()));
     require(contains_any(text_of(requests[1].back()), {"simulated", "模拟", "outbox"}), "the first call returned a snapshot");
     const auto refused = text_of(requests[2].back());
@@ -1618,7 +1455,6 @@ Task<> test_extended_tools() {
     lighter::TaskGroup tasks(lighter::EventLoop::current());
     Harness h(tasks);
     h.config.learning.enabled = true;
-    h.config.model.planner_writes = true;
     h.restart(tasks);
 
     // Seed 5 expressions into store so expression_candidates has >= k_min_candidates (5)
@@ -1629,20 +1465,20 @@ Task<> test_extended_tools() {
     std::ignore = h.store.learn_expression(k_chat, "问吃了没", "说\"吃了吃了\"", 50);
 
     // 1. Test find_expressions tool
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"找到了表达"})")};
         return std::vector{test::tool_call("find_expressions", R"({"situation":"打游戏被坑"})")};
     };
     std::ignore = h.say(101, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 刚才那把太坑了")});
     co_await h.responder->run_turn(k_chat);
-    auto requests = std::exchange(h.planner->requests, {});
+    auto requests = std::exchange(h.model->requests, {});
     require(requests.size() == 2, "find_expressions ran and planner was recalled");
     auto receipt_text = text_of(requests[1].back());
     require(receipt_text.contains("可以借鉴这些说话方式") && receipt_text.contains("这把我的"),
             "find_expressions returned habit candidates: " + receipt_text);
 
     // 2. Test reply with at = true
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"说完了"})")};
         const auto target = line_number(history, "谁在吗");
         return std::vector{test::tool_call(
@@ -1650,93 +1486,93 @@ Task<> test_extended_tools() {
     };
     std::ignore = h.say(102, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 谁在吗")});
     co_await h.responder->run_turn(k_chat);
-    requests = std::exchange(h.planner->requests, {});
+    requests = std::exchange(h.model->requests, {});
     require(!h.outgoing.empty(), "reply sent");
     require(h.outgoing.back().size() >= 2 && h.outgoing.back()[0].type == "at", "at_segment prepended");
     auto at_id = onebot::data_integer(h.outgoing.back()[0], "qq");
     require(at_id.has_value() && *at_id == 20001, "at targets the sender of target message");
 
     // 3. Test react tool
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"回应过了"})")};
         const auto target = line_number(history, "点个赞");
         return std::vector{test::tool_call("react", std::format(R"({{"target":"{}","emoji":"👍"}})", target))};
     };
     std::ignore = h.say(103, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 点个赞")});
     co_await h.responder->run_turn(k_chat);
-    requests = std::exchange(h.planner->requests, {});
+    requests = std::exchange(h.model->requests, {});
     require(requests.size() == 2, "react call made");
     require(text_of(requests[1].back()).contains("回应失败"), "react tried to call action without live session");
 
     // Test react with unknown emoji
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"算了"})")};
         const auto target = line_number(history, "测未知表情");
         return std::vector{test::tool_call("react", std::format(R"({{"target":"{}","emoji":"非表情未知字符串xyz"}})", target))};
     };
     std::ignore = h.say(104, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 测未知表情")});
     co_await h.responder->run_turn(k_chat);
-    requests = std::exchange(h.planner->requests, {});
+    requests = std::exchange(h.model->requests, {});
     require(requests.size() == 2 && text_of(requests[1].back()).contains("不认识这个表情"), "react with unknown emoji rejected");
 
     // 4. Test recall_own_message
     // Target is someone else's message
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"撤不回别人的"})")};
         const auto target = line_number(history, "别人的消息");
         return std::vector{test::tool_call("recall_own_message", std::format(R"({{"target":"{}"}})", target))};
     };
     std::ignore = h.say(105, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 别人的消息")});
     co_await h.responder->run_turn(k_chat);
-    requests = std::exchange(h.planner->requests, {});
+    requests = std::exchange(h.model->requests, {});
     require(requests.size() == 2 && text_of(requests[1].back()).contains("只能撤回她自己发的消息"), "cannot recall someone else's message");
 
     // Target is her own message (from step 2)
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"撤回完了"})")};
         const auto target = line_number(history, "我在的");
         return std::vector{test::tool_call("recall_own_message", std::format(R"({{"target":"{}"}})", target))};
     };
     std::ignore = h.say(1051, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 测撤回自己")});
     co_await h.responder->run_turn(k_chat);
-    requests = std::exchange(h.planner->requests, {});
+    requests = std::exchange(h.model->requests, {});
     require(requests.size() == 2 && text_of(requests[1].back()).contains("撤回失败"),
             "tries to recall own message: " + text_of(requests[1].back()));
 
     // 5. Test search_onebot_actions
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"查完了"})")};
         return std::vector{test::tool_call("search_onebot_actions", R"({"query":"群成员"})")};
     };
     std::ignore = h.say(106, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 查查群成员接口")});
     co_await h.responder->run_turn(k_chat);
-    requests = std::exchange(h.planner->requests, {});
+    requests = std::exchange(h.model->requests, {});
     require(requests.size() == 2, "search_onebot_actions executed");
     auto catalog_receipt = text_of(requests[1].back());
     require(catalog_receipt.contains("get_group_member_info") && catalog_receipt.contains("get_group_member_list"),
             "search_onebot_actions returned matching actions");
 
     // 6. Test query_onebot_action with invalid action
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"动作不对"})")};
         return std::vector{test::tool_call("query_onebot_action", R"({"action":"delete_msg","params":"{}"})")};
     };
     std::ignore = h.say(107, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 调用危险动作")});
     co_await h.responder->run_turn(k_chat);
-    requests = std::exchange(h.planner->requests, {});
+    requests = std::exchange(h.model->requests, {});
     require(requests.size() == 2, "query_onebot_action executed");
     auto query_receipt = text_of(requests[1].back());
     require(query_receipt.contains("不支持动作") || query_receipt.contains("不是只读查询动作"),
             "non-readonly action is rejected: " + query_receipt);
 
     // Test query_onebot_action without live session
-    h.planner->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"没连上"})")};
         return std::vector{test::tool_call("query_onebot_action", R"({"action":"get_group_info","params":"{}"})")};
     };
     std::ignore = h.say(108, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 查询群信息")});
     co_await h.responder->run_turn(k_chat);
-    requests = std::exchange(h.planner->requests, {});
+    requests = std::exchange(h.model->requests, {});
     require(requests.size() == 2, "query_onebot_action executed");
     auto session_receipt = text_of(requests[1].back());
     require(session_receipt.contains("客户端未连接"), "query_onebot_action without session reports disconnected: " + session_receipt);
@@ -1749,7 +1585,6 @@ Task<> test_textual_tool_fallback() {
         std::string text;
         std::string tool;
         std::string argument;
-        bool writes = true;
         bool structured = false;
     };
     const std::vector<Case> cases{
@@ -1774,16 +1609,13 @@ Task<> test_textual_tool_fallback() {
         {.text = "reply(hello)\nstay_silent(done)"},
         {.text = "Some analysis\nreply(hello)\nstay_silent(done)"},
         {.text = "reply(hello); stay_silent(done)"},
-        {.text = "reply(你好)", .writes = false},
         {.text = "reply(你好)", .tool = "stay_silent", .argument = "structured", .structured = true},
     };
     for (const auto &test_case : cases) {
         lighter::TaskGroup tasks(lighter::EventLoop::current());
         Harness h(tasks);
-        h.config.model.planner_writes = test_case.writes;
         std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("在吗")});
-        h.planner->answer = [&test_case](const provider::History &history,
-                                         const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        h.model->answer = [&test_case](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
             if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"done"})")};
             std::vector<provider::OutputItem> items{test::text_answer(test_case.text)};
             if (test_case.structured) items.push_back(test::tool_call("stay_silent", R"({"reason":"structured"})"));
@@ -1795,7 +1627,7 @@ Task<> test_textual_tool_fallback() {
                 "textual call logged correctly: " + test_case.text);
         if (test_case.tool == "reply") {
             require(!h.sent.empty() && turns->front().argument == test_case.argument, "textual reply delivered: " + test_case.text);
-            require(h.planner->requests.size() == 2, "textual reply has a tool result in subsequent history");
+            require(h.model->requests.size() == 2, "textual reply has a tool result in subsequent history");
             const auto &record = h.responder->chats[k_chat].records.front();
             const auto &call = std::get<provider::ToolCallItem>(record.output.back()).call;
             require(!call.id.empty() && record.outcomes.size() == 1 && record.outcomes.front().call_id == call.id,
@@ -1805,7 +1637,7 @@ Task<> test_textual_tool_fallback() {
             require(turns->front().reason == (test_case.tool.empty() ? "no tool call" : test_case.argument),
                     "silence reason preserved: " + test_case.text);
         }
-        require(h.writer->requests.empty(), "textual fallback never calls the writer");
+        require(h.helper->requests.empty(), "textual fallback never calls the helper");
         co_await tasks.join();
     }
 }
@@ -1814,7 +1646,8 @@ Task<> test_textual_tool_fallback() {
 
 int main() {
     try {
-        for (auto *test : {&test_textual_tool_fallback,
+        for (auto *test : {&test_non_admin_command,
+                           &test_textual_tool_fallback,
                            &test_quotes_and_recalls,
                            &test_mutes_and_notices,
                            &test_the_planner_decides,
@@ -1836,15 +1669,12 @@ int main() {
                            &test_window_waits_for_its_summary,
                            &test_memory_tools,
                            &test_rounds_survive_a_restart,
-                           &test_expressions_picked_while_planning,
-                           &test_reply_style_long_and_jargon,
-                           &test_cross_group_frequent_terms,
-                           &test_the_planner_writes,
+                           &test_direct_reply,
                            &test_reminders,
                            &test_self_state_snapshot,
                            &test_self_state_unknowns_and_limits,
                            &test_self_state_is_per_chat,
-                           &test_inspect_self_reaches_the_writer,
+                           &test_inspect_self_receipt,
                            &test_inspect_self_limit,
                            &test_unallowed_and_ignored_group_persistence,
                            &test_extended_tools}) {

@@ -75,7 +75,7 @@ std::string sticker_hash(const store::StoredMessage &message) {
     return message.segments_json.substr(start, end == std::string::npos ? std::string::npos : end - start);
 }
 
-/// Whether a planner round's comma-separated message ids include `id`.
+/// Whether a model round's comma-separated message ids include `id`.
 bool sent_in(std::string_view sent, i64 id) {
     const auto wanted = std::to_string(id);
     while (!sent.empty()) {
@@ -300,7 +300,7 @@ Task<bool> Feedback::judge(store::ChatKey chat_key, i64 self_id, usize limit) {
     for (usize i = first; i < rows.size(); ++i) {
         if (!rows[i].from_self && !chat::is_notice(rows[i])) targets += std::format("{}#{}", targets.empty() ? "" : "、", rows[i].row_id);
     }
-    // Her messages, with the line each answered (from the planner's log).
+    // Her messages, with the line each answered (from the model's log).
     auto turns = store.planner_turns(chat_key, rows[first].time - 3600);
     const auto answered = [&](i64 message_id) -> i64 {
         if (!turns.has_value()) return 0;
