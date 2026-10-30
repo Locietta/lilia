@@ -325,7 +325,7 @@ Task<bool> Feedback::judge(store::ChatKey chat_key, i64 self_id, usize limit) {
     }
 
     const auto request = build_hindsight_request(prompt, lines, targets, own);
-    store::LlmCall call{.time = now(), .chat = {.type = "feedback", .id = chat_key.id}, .model = judge_model_name};
+    store::LlmCall call{.time = now(), .chat = {.type = "feedback", .id = chat_key.id}, .model = judge_model_name, .purpose = "hindsight"};
     const auto items = co_await call_recorded(judge_model, request.history, request.tools, k_call_deadline, store, call);
     if (items.has_error()) {
         log::warn("hindsight judging of {}:{} failed: {}", chat_key.type, chat_key.id, call.error);

@@ -646,7 +646,8 @@ namespace {
 /// One learning-side model call with a deadline, recorded as chat type "learn".
 Task<std::optional<std::vector<provider::OutputItem>>> run_call(Learner *learner, i64 group, const LearnerRequest &request,
                                                                 std::string_view purpose) {
-    store::LlmCall call{.time = learner->now(), .chat = {.type = "learn", .id = group}, .model = "learner"};
+    store::LlmCall call{
+        .time = learner->now(), .chat = {.type = "learn", .id = group}, .model = "learner", .purpose = std::string(purpose)};
     auto items = co_await call_recorded(learner->provider, request.history, request.tools, k_call_deadline, learner->store, call);
     if (items.has_error()) {
         log::warn("{} call failed: {}", purpose, call.error);
@@ -784,7 +785,7 @@ Task<> Learner::learn_jargon(i64 group, std::vector<Line> lines) {
 Task<> Learner::infer(store::Jargon term) {
     auto evidence = store.jargon_evidence(term.id, config.jargon_evidence);
     if (evidence.has_error() || evidence->empty()) co_return;
-    const auto first_items = co_await run_call(this, 0, build_inference_request(infer_prompt, term, *evidence, name), "jargon inference");
+    const auto first_items = co_await run_call(this, 0, build_inference_request(infer_prompt, term, *evidence, name), "jargon_inference");
     if (!first_items) co_return;
     const auto first = parse_meaning(*first_items);
     if (!first) co_return;
@@ -795,12 +796,12 @@ Task<> Learner::infer(store::Jargon term) {
         log::info("jargon: not enough context for \"{}\" yet", term.content);
         co_return;
     }
-    const auto word_items = co_await run_call(this, 0, build_word_inference_request(word_prompt, term.content), "jargon word inference");
+    const auto word_items = co_await run_call(this, 0, build_word_inference_request(word_prompt, term.content), "jargon_word_inference");
     if (!word_items) co_return;
     const auto alone = parse_meaning(*word_items);
     if (!alone) co_return;
     const auto compare_items =
-        co_await run_call(this, 0, build_compare_request(compare_prompt, first->meaning, alone->meaning), "jargon compare");
+        co_await run_call(this, 0, build_compare_request(compare_prompt, first->meaning, alone->meaning), "jargon_compare");
     if (!compare_items) co_return;
     const auto similar = parse_similar(*compare_items);
     if (!similar) co_return;

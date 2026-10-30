@@ -24,7 +24,7 @@ constexpr i64 k_model_rest_seconds = 600;
 /// Per-purpose deadline for one model call (including the client's retries).
 std::chrono::seconds call_deadline(const Responder *r, std::string_view purpose) {
     const auto &model = r->config.model;
-    return std::chrono::seconds(purpose == "search" ? model.search_timeout_seconds : model.timeout_seconds);
+    return std::chrono::seconds((purpose == "search" || purpose == "digest") ? model.search_timeout_seconds : model.timeout_seconds);
 }
 
 } // namespace
@@ -86,7 +86,7 @@ Task<std::optional<std::vector<provider::OutputItem>>> call_model(Responder *r, 
                                                                   std::string_view purpose, const store::ChatKey &chat,
                                                                   const provider::History &history,
                                                                   const std::vector<provider::ToolDefinition> &tools, Error *failure) {
-    store::LlmCall call{.time = r->now(), .chat = chat, .model = std::move(model)};
+    store::LlmCall call{.time = r->now(), .chat = chat, .model = std::move(model), .purpose = std::string(purpose)};
     const auto clock = std::chrono::steady_clock::now();
     // A request that never finishes must not leave her silent: past the
     // deadline it fails like any other error (and the model falls back).

@@ -257,8 +257,8 @@ Result<std::map<i64, StickerReward>> Store::sticker_rewards() {
 
 Result<void> Store::add_llm_call(const LlmCall &call) {
     auto statement = database.prepare("INSERT INTO llm_calls (time, chat_type, chat_id, model, input_tokens, output_tokens, "
-                                      "cache_read_tokens, cache_write_tokens, stop, request_id, error) "
-                                      "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)");
+                                      "cache_read_tokens, cache_write_tokens, stop, request_id, error, purpose) "
+                                      "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)");
     if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
     statement->bind(1, call.time);
     statement->bind(2, call.chat.type);
@@ -271,6 +271,7 @@ Result<void> Store::add_llm_call(const LlmCall &call) {
     statement->bind(9, call.stop);
     statement->bind(10, call.request_id);
     statement->bind(11, call.error);
+    statement->bind(12, call.purpose);
     return statement->run();
 }
 

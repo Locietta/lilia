@@ -59,6 +59,11 @@ void test_messages() {
 void test_llm_calls() {
     auto db = store::Store::open_memory();
     require(db.has_value(), "open");
+    require(db->add_llm_call({.model = "m", .purpose = "planner"}).has_value(), "record purpose");
+    {
+        auto query = db->database.prepare("SELECT purpose FROM llm_calls ORDER BY id LIMIT 1");
+        require(query.has_value() && *query->step() && query->column_text(0) == "planner", "call purpose persists");
+    }
     require(db->add_llm_call({.time = 10, .chat = {.type = "group", .id = 1}, .model = "m", .input_tokens = 100, .output_tokens = 20})
                 .has_value(),
             "call 1");
@@ -116,7 +121,7 @@ void test_file_store() {
     std::filesystem::remove_all(dir, ec);
 }
 
-/// A schema 19 database becomes 20; anything older is refused.
+/// Schema 19 and 20 databases become 21; anything older is refused.
 void test_migration() {
     const auto dir = std::filesystem::temp_directory_path() /
                      ("lilia-test-migrate-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -139,10 +144,20 @@ void test_migration() {
     {
         auto db = store::Store::open(path);
         require(db.has_value(), db ? std::string() : db.error().message());
-        require(count(db->database, "PRAGMA user_version") == 20 &&
+        require(count(db->database, "PRAGMA user_version") == 21 &&
                     count(db->database, "SELECT COUNT(*) FROM pragma_table_info('stickers') WHERE name = 'reward'") == 0 &&
                     *db->sticker_by_hash("s"),
                 "schema 20 drops stickers.reward and keeps the rows");
+        require(db->add_llm_call({.model = "old", .purpose = "planner"}).has_value(), "old call");
+        require(db->database.execute("ALTER TABLE llm_calls DROP COLUMN purpose; PRAGMA user_version = 20;").has_value(),
+                "back to schema 20");
+    }
+    {
+        auto db = store::Store::open(path);
+        require(db.has_value(), "migrate schema 20");
+        require(count(db->database, "PRAGMA user_version") == 21 &&
+                    count(db->database, "SELECT COUNT(*) FROM llm_calls WHERE purpose = ''") == 1,
+                "old calls keep empty purpose");
         require(db->database.execute("PRAGMA user_version = 11").has_value(), "pretend schema 11");
     }
     auto old = store::Store::open(path);

@@ -156,14 +156,15 @@ Task<std::string> search_web(Responder *r, store::ChatKey chat, ChatInfo info, s
                                                        .chat = chat,
                                                        .model = "search:" + attempt.kind,
                                                        .stop = std::format("{} results", attempt.hits),
-                                                       .error = attempt.error});
+                                                       .error = attempt.error,
+                                                       .purpose = "search"});
                 recorded.has_error())
                 log::error("cannot record a search call: {}", recorded.error().message());
         }
         if (!web.hits.empty()) {
             const auto digest = build_digest_history(query, web.hits, r->now(), config.chat.utc_offset_minutes);
             auto &digester = r->digester ? *r->digester : r->searcher;
-            if (const auto items = co_await detail::call_model(r, digester, config.model.helper(), "search", chat, digest, {}))
+            if (const auto items = co_await detail::call_model(r, digester, config.model.helper(), "digest", chat, digest, {}))
                 found = clean_reply(detail::final_text(*items), info, {}, 2'000);
         }
     }

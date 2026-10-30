@@ -27,7 +27,8 @@ struct LlmCall {
     u64 cache_write_tokens = 0;
     std::string stop;
     std::string request_id;
-    std::string error; ///< empty on success
+    std::string error;   ///< empty on success
+    std::string purpose; ///< stable call role; planner is the chat turn
 };
 
 /// One planner round: what it saw and did. `to_her` is its reading of the

@@ -23,7 +23,8 @@ namespace {
 // chat_summaries.kind (window summaries). 18: stickers.heat and heat_time
 // (decayed popularity). 19: addressee_labels.addressee (her, other, group,
 // self). 20: stickers.reward dropped (never written).
-constexpr int k_schema_version = 20;
+// 21: llm_calls.purpose.
+constexpr int k_schema_version = 21;
 /// Older databases are not migrated any more (the live one was at 19 when
 /// the steps up to it went, 2026-10-19).
 constexpr int k_oldest_schema_version = 19;
@@ -56,7 +57,8 @@ CREATE TABLE IF NOT EXISTS llm_calls (
     cache_write_tokens INTEGER NOT NULL,
     stop TEXT NOT NULL,
     request_id TEXT NOT NULL,
-    error TEXT NOT NULL
+    error TEXT NOT NULL,
+    purpose TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS llm_calls_by_time ON llm_calls (time);
 
@@ -366,6 +368,18 @@ Result<Store> initialize(Result<Database> opened, bool file_backed) {
         if (auto dropped = store.database.execute("ALTER TABLE stickers DROP COLUMN reward"); dropped.has_error()) {
             return lighter::outcome_error(std::move(dropped).error());
         }
+    }
+    bool has_purpose = false;
+    {
+        auto column = store.database.prepare("SELECT COUNT(*) FROM pragma_table_info('llm_calls') WHERE name = 'purpose'");
+        if (column.has_error()) return lighter::outcome_error(std::move(column).error());
+        auto row = column->step();
+        if (row.has_error()) return lighter::outcome_error(std::move(row).error());
+        has_purpose = *row && column->column_int(0) > 0;
+    }
+    if (!has_purpose) {
+        auto added = store.database.execute("ALTER TABLE llm_calls ADD COLUMN purpose TEXT NOT NULL DEFAULT ''");
+        if (added.has_error()) return lighter::outcome_error(std::move(added).error());
     }
     auto stamped = store.database.execute("PRAGMA user_version = " + std::to_string(k_schema_version));
     if (stamped.has_error()) return lighter::outcome_error(std::move(stamped).error());

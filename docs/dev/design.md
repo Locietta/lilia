@@ -202,7 +202,12 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     `model.model` names the chat model, `chat_*` optionally overrides its endpoint,
     `fallbacks` supplies backups, and `max_tokens` defaults to 2048.
     Helper settings remain separate. Old planner/writer config keys are rejected.
-    Database tables and the `llm_calls` role `planner` retain their historical names.
+    Database tables retain their historical names. Schema 21 records each call
+    in `llm_calls.purpose`; old rows keep an empty value. `planner` means a
+    chat turn, retained for continuity. Other purposes are `search`, `digest`,
+    `rolling_summary`, `window_summary`, `learning`, `review`, `jargon`,
+    `jargon_inference`, `jargon_word_inference`, `jargon_compare`,
+    `sticker_tagging`, `sticker_usage` and `hindsight`.
   - `delivery` sends replies the way MaiBot does (2026-10-10).
     - Casual replies are split at "，,。;", spaces and newlines, then
       neighbours merge at random. `typos` swaps in a homophone now and then

@@ -70,7 +70,8 @@ std::string_view prompt_override_or(const std::string &override, std::string_vie
 Task<std::optional<std::vector<provider::OutputItem>>>
 call_model(Collector &collector, provider::Provider &provider, const std::string &model, i64 sticker_id, const provider::History &history,
            const std::vector<provider::ToolDefinition> &tools, std::string_view purpose) {
-    store::LlmCall call{.time = collector.now(), .chat = {.type = "sticker", .id = sticker_id}, .model = model};
+    store::LlmCall call{
+        .time = collector.now(), .chat = {.type = "sticker", .id = sticker_id}, .model = model, .purpose = std::string(purpose)};
     auto items = co_await call_recorded(provider, history, tools, k_vision_deadline, collector.store, call);
     if (items.has_error()) {
         log::warn("sticker: {} failed: {}", purpose, call.error);
@@ -366,7 +367,7 @@ Task<> Collector::infer_usage(store::Sticker sticker) {
     std::set<i64> groups;
     for (const auto &snippet : *evidence) groups.insert(snippet.chat.id);
     const auto request = build_usage_request(usage_prompt, sticker, *evidence, groups.size(), self_name);
-    const auto items = co_await call_model(*this, *helper, helper_model, sticker.id, request.history, request.tools, "sticker usage");
+    const auto items = co_await call_model(*this, *helper, helper_model, sticker.id, request.history, request.tools, "sticker_usage");
     inferring.erase(sticker.id);
     if (!items) co_return;
     const auto usage = parse_usage(*items);
@@ -449,7 +450,7 @@ Task<std::optional<Tagged>> Collector::describe(const store::Sticker &sticker, c
     history.push_back({.role = provider::Role::USER,
                        .parts = {provider::ImagePart{.media_type = sticker.media_type, .data = net::base64_encode(bytes)},
                                  provider::TextPart{.text = text}}});
-    const auto items = co_await call_model(*this, *vision, vision_model, sticker.id, history, {}, "sticker tagging");
+    const auto items = co_await call_model(*this, *vision, vision_model, sticker.id, history, {}, "sticker_tagging");
     if (!items) co_return std::nullopt;
     const auto answer = answer_text(*items);
     auto tagged = parse_tagging(answer);

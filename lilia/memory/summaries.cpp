@@ -117,7 +117,7 @@ Task<bool> Memory::write_summary(store::ChatKey chat, std::string_view kind, std
     for (auto &[row, parts] : chat::pictures_of(store, data_dir, messages, pictures)) std::ranges::move(parts, std::back_inserter(shown));
     if (shown.size() > k_summary_pictures) shown.erase(shown.begin(), shown.end() - static_cast<std::ptrdiff_t>(k_summary_pictures));
     const auto request = build_summary_request(prompt, previous, display_text(messages, self_name, utc_offset_minutes), rounds, shown);
-    store::LlmCall call{.time = now(), .chat = chat, .model = summarizer_model};
+    store::LlmCall call{.time = now(), .chat = chat, .model = summarizer_model, .purpose = std::string(kind) + "_summary"};
     // Past the deadline the call counts as failed; a hang must not block indexing.
     const auto items = co_await call_recorded(*summarizer, request.history, request.tools, k_summary_deadline, store, call);
     if (items.has_error()) {
