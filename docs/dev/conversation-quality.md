@@ -178,7 +178,7 @@ live; the script receives the environment rather than loading a secrets file.
 
 Each process gets one scenario, a fresh replay store, and an explicit full
 model template with either group policy inserted. Model identities and
-endpoints stay as configured; fallbacks and cache keepalive are disabled. No
+endpoints stay as configured; fallbacks are disabled. No
 live habits or sticker database is imported. This isolates a single decision,
 not learned-memory behaviour, timers, or a continuous conversation.
 

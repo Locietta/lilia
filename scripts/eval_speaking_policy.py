@@ -310,7 +310,6 @@ def make_run_config(base: dict[str, Any], data_dir: Path) -> dict[str, Any]:
         raise ConfigError("config must contain a model object")
     model["fallbacks"] = []
     model["helper_fallbacks"] = []
-    model["cache_keepalive_minutes"] = 0
     config["data_dir"] = str(data_dir)
     return config
 

@@ -143,12 +143,6 @@ struct Responder {
         std::map<i64, LineEdges> edges;
         /// Set when a message comes in; ends a model wait in a private chat.
         std::shared_ptr<lighter::Event> arrival = std::make_shared<lighter::Event>();
-        /// The cached part of the last model prompt, which the warmer sends
-        /// again while the chat is quiet; a newer prompt bumps the
-        /// generation and ends the warming of the one before.
-        provider::History warm_prompt;
-        std::vector<provider::ToolDefinition> warm_tools;
-        u64 warm_generation = 0;
     };
 
     /// The chat log a turn shows, oldest first: everything after the chat's
@@ -180,9 +174,6 @@ struct Responder {
     };
     /// Tried in order when a `model` call fails.
     std::vector<NamedProvider> fallbacks;
-    /// The model with one output token, keeping its prompt cache warm
-    /// (`model.cache_keepalive_minutes`); unset: no keep-alives.
-    std::optional<provider::Provider> warmer;
     /// The chat model is skipped until then (unix seconds): it was rate
     /// limited or failed twice in a row. Consecutive failures so far.
     i64 model_down_until = 0;

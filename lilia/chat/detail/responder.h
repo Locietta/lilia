@@ -55,18 +55,6 @@ lighter::Task<std::optional<std::vector<provider::OutputItem>>> call_chat(Respon
                                                                           const store::ChatKey &chat, const provider::History &history,
                                                                           const std::vector<provider::ToolDefinition> &tools);
 
-/// A model prompt up to its cache breakpoint, without the per-round tail
-/// the next turn does not share; nullopt when no breakpoint comes right
-/// before the tail.
-std::optional<provider::History> warm_prefix(provider::History prompt);
-
-/// After a model call: while `chat` stays quiet, its prompt up to the cache
-/// breakpoint goes out again every 4 minutes on the warmer, for
-/// `model.cache_keepalive_minutes`, so the next turn reads Claude's cache
-/// instead of writing it again. No-op without a warmer or outside live runs.
-void keep_warm(Responder *r, const store::ChatKey &chat, const provider::History &prompt,
-               const std::vector<provider::ToolDefinition> &tools);
-
 /// Text after the last non-text item; earlier text is narration such as
 /// "let me search for that".
 std::string final_text(const std::vector<provider::OutputItem> &items);

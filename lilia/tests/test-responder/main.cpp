@@ -856,17 +856,6 @@ Task<> test_history_survives_many_turns() {
         require(stable_text(requests[i]).starts_with(stable_text(requests[i - 1])),
                 "nothing is folded while the window has not moved (turn " + std::to_string(i + 1) + ")");
     }
-    // A keep-alive sends a prompt up to its breakpoint: what the next turn
-    // starts with, without the tail.
-    for (usize i = 0; i + 1 < requests.size(); ++i) {
-        const auto warm = chat::detail::warm_prefix(requests[i]);
-        require(warm && !text_of(warm->back()).contains("现在是"), "a planner prompt has a breakpoint right before its tail");
-        std::string sent;
-        for (const auto &item : *warm) sent += text_of(item);
-        std::string next;
-        for (const auto &item : requests[i + 1]) next += text_of(item);
-        require(next.starts_with(sent), "and the next turn's prompt starts with what the keep-alive sends");
-    }
     co_await tasks.join();
 }
 

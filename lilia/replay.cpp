@@ -160,16 +160,6 @@ provider::Provider make_chat(const ModelConfig &model) {
                        model.chat_reasoning_effort);
 }
 
-provider::Provider make_warmer(const ModelConfig &model) {
-    // The model's request but one output token: max_tokens is not part of
-    // what the cache matches; tool_choice and thinking are, so they stay.
-    const bool own = !model.chat_base_url.empty();
-    return make_client(model, model.chat_provider.empty() ? model.provider : model.chat_provider,
-                       own ? model.chat_base_url : model.base_url, model.chat_api_key.empty() ? model.api_key : model.chat_api_key,
-                       model.model, 1, false, own && model.chat_bearer, own ? model.chat_thinking_off : std::string(), true,
-                       model.chat_reasoning_effort);
-}
-
 std::vector<chat::Responder::NamedProvider> make_fallbacks(const ModelConfig &model) {
     std::vector<chat::Responder::NamedProvider> fallbacks;
     for (const auto &fallback : model.fallbacks) {

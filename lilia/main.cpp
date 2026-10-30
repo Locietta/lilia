@@ -707,8 +707,6 @@ Task<int> run_app(const Config &config) {
     auto web = search::make_web(config.search);
     responder.web = &web;
     responder.digester = make_digester(config.model);
-    // Only Claude needs asking to cache, and only its cache needs keeping.
-    if (config.model.cache_keepalive_minutes > 0 && config.model.model.starts_with("claude")) responder.warmer = make_warmer(config.model);
     archive::Archiver archiver(config.archive, data_dir, *store);
     // Also with archiving off: forwards sent by id are still fetched.
     responder.archiver = &archiver;

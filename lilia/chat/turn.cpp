@@ -451,7 +451,6 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         // Keep the historical ledger role "planner" for continuity.
         auto planned = co_await call_chat(this, "planner", chat, rendered, tools);
         if (!planned) break;
-        keep_warm(this, chat, rendered, tools);
         seen_row = shown;
         addressed.reset();
         named.reset();

@@ -25,8 +25,6 @@ provider::Provider make_digester(const ModelConfig &model);
 /// Chat model backups with the same output limit, each on its
 /// own endpoint (empty: `base_url`).
 std::vector<chat::Responder::NamedProvider> make_fallbacks(const ModelConfig &model);
-/// Keeps the model's prompt cache warm: the model with one output token.
-provider::Provider make_warmer(const ModelConfig &model);
 /// Image and sticker descriptions (`vision_model` on `base_url`).
 provider::Provider make_vision(const ModelConfig &model);
 /// Expression learner: the helper model, must call record_expressions.

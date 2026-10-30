@@ -27,22 +27,6 @@ std::chrono::seconds call_deadline(const Responder *r, std::string_view purpose)
     return std::chrono::seconds(purpose == "search" ? model.search_timeout_seconds : model.timeout_seconds);
 }
 
-/// Claude's cache entry lives 5 minutes from the start of the call that last
-/// wrote or read it; a keep-alive goes out a minute before it would expire.
-constexpr u32 k_warm_minutes = 4;
-
-Task<> warm(Responder *r, store::ChatKey chat, u64 generation) {
-    for (u32 left = r->config.model.cache_keepalive_minutes; left >= k_warm_minutes; left -= k_warm_minutes) {
-        co_await lighter::sleep(std::chrono::minutes(k_warm_minutes));
-        const auto &state = r->chats[chat];
-        // A newer prompt took over, or the fallbacks answer: nothing to keep.
-        if (state.warm_generation != generation || r->now() < r->model_down_until) co_return;
-        const auto prompt = state.warm_prompt;
-        const auto tools = state.warm_tools;
-        std::ignore = co_await call_model(r, *r->warmer, r->config.model.model, "keep-warm", chat, prompt, tools);
-    }
-}
-
 } // namespace
 
 namespace detail {
@@ -140,26 +124,6 @@ Task<std::optional<std::vector<provider::OutputItem>>> call_chat(Responder *r, s
         items = co_await call_model(r, fallback.provider, fallback.model, purpose, chat, history, tools);
     }
     co_return items;
-}
-
-std::optional<provider::History> warm_prefix(provider::History prompt) {
-    if (prompt.empty() || prompt.back().parts.size() < 2) return std::nullopt;
-    auto &parts = prompt.back().parts;
-    const auto *stable = std::get_if<provider::TextPart>(&parts[parts.size() - 2]);
-    if (!stable || !stable->cache) return std::nullopt;
-    parts.pop_back();
-    return prompt;
-}
-
-void keep_warm(Responder *r, const store::ChatKey &chat, const provider::History &prompt,
-               const std::vector<provider::ToolDefinition> &tools) {
-    if (!r->warmer || !r->realtime) return;
-    auto part = warm_prefix(prompt);
-    if (!part) return;
-    auto &state = r->chats[chat];
-    state.warm_prompt = *std::move(part);
-    state.warm_tools = tools;
-    r->spawn(warm(r, chat, ++state.warm_generation));
 }
 
 std::string final_text(const std::vector<provider::OutputItem> &items) {

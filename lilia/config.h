@@ -57,7 +57,6 @@ struct ModelConfig {
     u32 timeout_seconds = 30;
     u32 search_timeout_seconds = 90;
     std::string vision_model = "deepseek-flash";
-    u32 cache_keepalive_minutes = 20;
     bool web_search = true;
 
     const std::string &helper() const { return helper_model.empty() ? model : helper_model; }

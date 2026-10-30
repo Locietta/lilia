@@ -295,7 +295,6 @@ def test_run_config_changes_only_the_four_knobs() -> None:
             "base_url": "https://example.invalid/anthropic",
             "chat_base_url": "https://chat.invalid/anthropic",
             "api_key": "$MODEL_KEY",
-            "cache_keepalive_minutes": 20,
             "fallbacks": [{"model": "p"}],
             "helper_fallbacks": [{"model": "h"}],
         },
@@ -310,7 +309,6 @@ def test_run_config_changes_only_the_four_knobs() -> None:
     assert config["model"] is not base["model"]
     assert config["model"]["fallbacks"] == []
     assert config["model"]["helper_fallbacks"] == []
-    assert config["model"]["cache_keepalive_minutes"] == 0
     assert config["data_dir"] == str(data_dir)
     assert config["model"]["model"] == "main-model"
     assert config["model"]["base_url"] == "https://example.invalid/anthropic"
@@ -440,7 +438,6 @@ def test_execute_run_uses_a_fresh_process_and_writes_artifacts(
             "api_key": "$MODEL_KEY",
             "fallbacks": [{"model": "p"}],
             "helper_fallbacks": [{"model": "h"}],
-            "cache_keepalive_minutes": 20,
         }
     }
     before = copy.deepcopy(base_config)
@@ -490,7 +487,6 @@ def test_execute_run_uses_a_fresh_process_and_writes_artifacts(
     config = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
     assert config["model"]["fallbacks"] == []
     assert config["model"]["helper_fallbacks"] == []
-    assert config["model"]["cache_keepalive_minutes"] == 0
     assert config["model"]["model"] == "main-model"
     assert Path(config["data_dir"]).is_dir()
     assert (out / result["stdout_path"]).is_file()

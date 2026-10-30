@@ -230,17 +230,6 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     the numbered log as one cached part, then a tail with what changes per
     turn, the time last. Tools never change between rounds; a tool she cannot use right now answers
     with a receipt instead.
-    - Claude's cache lives 5 minutes, and group turns are often 5–60
-      minutes apart, so nearly every turn wrote its whole log again (9–16k
-      tokens at 1.25×). While a chat is quiet, the model's last prompt up
-      to its breakpoint (without the tail) goes out again every 4 minutes
-      with one output token (`model.cache_keepalive_minutes`, 2026-10-14):
-      a read at 0.1× that restarts the 5 minutes. Through the gateway such a
-      call at 4 minutes kept a 13k-token entry alive past 8. On the friend
-      group's gaps, warming for 20 minutes costs least, about 30% below none;
-      longer costs a little more. The 1-hour TTL would do the same without
-      the calls, but cannot be relied on to be offered. A hit is no faster
-      than a miss through the gateway: this saves money, not time.
   - `lilia replay <chat.jsonl>` runs the same ingest and turn code on a
     recorded or synthetic log without a OneBot server and prints every decision;
     `scripts/replay-remote.sh` runs it on cachy with the live keys. A
