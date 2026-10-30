@@ -147,9 +147,8 @@ std::string_view voice_rules() {
 }
 
 Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vector<store::StoredMessage> log_lines,
-                        store::StoredMessage target, ChatInfo info) {
-    // Typing starts when the reply tool runs.
-    const auto decided = std::chrono::steady_clock::now();
+                        store::StoredMessage target, ChatInfo info, std::chrono::steady_clock::time_point model_started) {
+    const auto decided = model_started;
     const auto &settings = r->config.chat;
     // Emoji go unless people use them (they show up in learned expressions).
     auto styles = r->store.expression_styles();
@@ -215,8 +214,8 @@ Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vecto
         // the model decided, so a short one goes out as soon as it is
         // written; a deliberate long reply's first goes out at once.
         if (r->realtime && (i > 0 || plan.style != ReplyStyle::LONG)) {
-            auto typing = typing_delay(segments[i].text, settings.typing_speed);
-            if (i == 0) typing -= std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - decided);
+            const auto typing = typing_wait(segments[i].text, settings.typing_speed, i == 0 ? decided : std::chrono::steady_clock::now(),
+                                            std::chrono::steady_clock::now());
             if (typing.count() > 0) co_await lighter::sleep(typing);
         }
         onebot::Message message;

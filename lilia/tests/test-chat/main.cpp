@@ -450,6 +450,15 @@ std::vector<std::string> texts(const std::vector<chat::Segment> &segments) {
 
 /// Expected pieces come from MaiBot's _split_into_sentence_segments with
 /// merging switched off.
+void test_typing_clock() {
+    using namespace std::chrono;
+    auto clock = steady_clock::time_point{};
+    const auto started = clock;
+    clock += seconds(2);
+    require(chat::typing_wait("在", 1.0, started, clock) == milliseconds(0), "model time covers first typing wait");
+    require(chat::typing_wait(std::string(100, 'a'), 1.0, clock, clock) == seconds(6), "long bubble wait capped at six seconds");
+}
+
 void test_bubbles() {
     using chat::Segment;
     require(chat::split_pieces("好耶。\n我也在追") == std::vector<Segment>({{"好耶", "。"}, {"我也在追", ""}}),
@@ -665,6 +674,7 @@ int main() {
         test_planner();
         test_addressee();
         test_bot_reference();
+        test_typing_clock();
         test_bubbles();
         test_typos();
         test_clean_reply();

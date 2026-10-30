@@ -378,6 +378,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         }
         if (!arrived.empty()) newest = arrived.back().message_id;
     };
+    std::chrono::steady_clock::time_point model_started;
     const auto reply_to = [&](Plan plan) -> Task<Delivered> {
         const auto target = std::ranges::find(rows, plan.target, &store::StoredMessage::message_id);
         // She answers others, not herself: the model picks again.
@@ -395,7 +396,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         }
         log::info("{} replies to {} ({}, to her {}, quote {}): {}", describe(chat), plan.target, style_name(plan.style),
                   plan.to_her.empty() ? "?" : plan.to_her, plan.quote, plan.text);
-        co_return co_await deliver(this, chat, plan, rows, *target, info);
+        co_return co_await deliver(this, chat, plan, rows, *target, info, model_started);
     };
 
     usize waits = 0;
@@ -449,6 +450,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         const auto pictures = pictures_of(store, config.data_dir, rows, picture_cache);
         const auto rendered = render_session(prompt, info, rows, state.records, tail, edges, earlier, pictures);
         // Keep the historical ledger role "planner" for continuity.
+        model_started = std::chrono::steady_clock::now();
         auto planned = co_await call_chat(this, "planner", chat, rendered, tools);
         if (!planned) break;
         seen_row = shown;

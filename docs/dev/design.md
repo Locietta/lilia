@@ -214,7 +214,8 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       neighbours merge at random. `typos` swaps in a homophone now and then
       (jieba plus pypinyin), sometimes followed by the correction quoting it.
       Everything is packed into at most 3 messages.
-    - Messages wait for typing from the moment the reply tool runs.
+    - The first message counts typing from the round's model call; later
+      messages keep their own typing time. Each wait is capped at six seconds.
     - A deliberate long reply (`ReplyStyle::LONG`) goes out whole and
       untouched: it relaxes casual prose and punctuation rules, allows
       concrete facts/dates from `search_web`, preserves CJK parenthetical

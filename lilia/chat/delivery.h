@@ -78,4 +78,8 @@ std::vector<char32_t> emoji_in(const std::vector<std::string> &texts);
 /// speed 0.
 std::chrono::milliseconds typing_delay(std::string_view bubble, double speed);
 
+/// Remaining typing time, capped at six seconds; callers supply the clock.
+std::chrono::milliseconds typing_wait(std::string_view bubble, double speed, std::chrono::steady_clock::time_point started,
+                                      std::chrono::steady_clock::time_point now);
+
 } // namespace lilia::chat

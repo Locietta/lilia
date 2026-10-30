@@ -386,4 +386,10 @@ std::chrono::milliseconds typing_delay(std::string_view bubble, double speed) {
     return std::chrono::milliseconds(static_cast<i64>(seconds / speed * 1000));
 }
 
+std::chrono::milliseconds typing_wait(std::string_view bubble, double speed, std::chrono::steady_clock::time_point started,
+                                      std::chrono::steady_clock::time_point now) {
+    using namespace std::chrono;
+    return std::clamp(typing_delay(bubble, speed) - duration_cast<milliseconds>(now - started), milliseconds(0), milliseconds(6000));
+}
+
 } // namespace lilia::chat
