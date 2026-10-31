@@ -146,6 +146,14 @@ std::string expression_text(std::string_view situation, std::string_view style);
 /// Every pattern as embedded, for the startup backfill.
 std::vector<std::string> embedded_texts(store::Store &store);
 
+/// The first sentence of `meaning` (cut at "。" or newline, including "。").
+std::string_view first_sentence(std::string_view meaning);
+
+/// Slang (is_jargon, with a meaning) that occurs in others' messages of `log`,
+/// ranked as MaiBot does: by count and frequent-term boost, at most `limit`.
+std::vector<const store::Jargon *> jargon_matches(const std::vector<store::Jargon> &terms, const std::vector<store::StoredMessage> &log,
+                                                  const std::vector<store::FrequentTerm> &frequent, usize limit);
+
 /// "以下黑话来自…" lines for the slang (is_jargon, with a meaning) that occurs
 /// in others' messages of `log`, at most `limit`; empty when none occurs.
 /// Ranked as MaiBot does: by count, but slang that is also one of the chat's

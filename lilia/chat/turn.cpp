@@ -22,6 +22,7 @@
 #include <lilia/chat/tools/registry.h>
 #include <lilia/json.h>
 #include <lilia/learn/frequency.h>
+#include <lilia/learn/learner.h>
 #include <lilia/log.h>
 
 // A turn: the model's rounds and what each tool call does.
@@ -35,8 +36,6 @@ namespace {
 
 /// MaiBot's model loop: rounds per turn (its 16 since 074a8f41).
 constexpr usize k_max_rounds = 16;
-/// When the model writes her replies: learned expressions in its tail.
-constexpr usize k_spoken_habits = 5;
 
 constexpr std::string_view k_speaker_role = "你在 QQ 聊天里就是{name}（下面说的「她」就是你）：每次决定她接下来要不要说话、回应哪条消息；"
                                             "要说话，就由你写出她要发的话。";
@@ -60,34 +59,22 @@ std::string_view style_name(ReplyStyle style) {
     return "?";
 }
 
-/// Nothing to add, as a task (the other side of a when_all).
-Task<std::optional<memory::RecallCue>> no_recall() { co_return std::nullopt; }
-Task<std::vector<std::string>> no_lines() { co_return std::vector<std::string>(); }
-
-/// Slang meanings for the terms others use in `log` (MaiBot's jargon
-/// reference); empty when slang learning is off or nothing matches.
+/// Matched slang terms in others' messages of `log`; empty when slang
+/// learning is off or nothing matches.
 std::string jargon_notes(Responder *r, const store::ChatKey &chat, const std::vector<store::StoredMessage> &log) {
-    if (!r->learner || !r->config.learning.jargon) return {};
-    auto terms = r->store.jargon_terms();
-    if (terms.has_error()) return {};
+    auto terms = detail::visible_jargon_terms(r, chat);
+    if (terms.empty()) return {};
     auto frequent = r->store.frequent_terms(chat);
-    if (!r->config.learning.jargon_groups.empty()) {
-        std::erase_if(*terms, [&](const store::Jargon &term) {
-            if (term.created_by == "MANUAL") return false;
-            if (frequent.has_value()) {
-                const auto norm_term = learn::normalize_match_text(term.content);
-                if (std::ranges::any_of(*frequent,
-                                        [&](const store::FrequentTerm &ft) { return learn::normalize_match_text(ft.term) == norm_term; })) {
-                    return false;
-                }
-            }
-            auto chats = r->store.jargon_chats(term.id);
-            return chats.has_value() &&
-                   std::ranges::none_of(*chats, [&](i64 id) { return learn::shares(r->config.learning.jargon_groups, chat.id, id); });
-        });
+    auto matches = learn::jargon_matches(terms, log, frequent.has_value() ? *frequent : std::vector<store::FrequentTerm>{},
+                                         r->config.learning.jargon_matches);
+    if (matches.empty()) return {};
+    std::string text = "群里的黑话：";
+    for (usize i = 0; i < matches.size(); ++i) {
+        if (i > 0) text += "、";
+        text += matches[i]->content;
     }
-    return learn::jargon_reference(*terms, log, frequent.has_value() ? *frequent : std::vector<store::FrequentTerm>{},
-                                   r->config.learning.jargon_matches);
+    text += "（不确定意思用 look_up_term）。";
+    return text;
 }
 
 /// The model's analysis: the text it wrote before its tool calls.
@@ -241,7 +228,8 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                               .expressions = config.learning.enabled,
                               .react = chat.type == "group",
                               .onebot = true,
-                              .facts = knows_people};
+                              .facts = knows_people,
+                              .jargon = config.learning.enabled && config.learning.jargon};
     auto tools = turn_tools(offered);
     auto mcp_tools = mcp ? mcp->snapshot(chat.id) : std::vector<mcp::Tool>{};
     std::erase_if(mcp_tools, [&](const auto &tool) {
@@ -270,12 +258,12 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                     std::format("她记得 {} 条关于{}(#{})的事（look_up_person）。", count, display_name(*calling), calling->row_id);
         }
     }
-    // Recall and learned expressions may both need embeddings.
-    auto recall = memory ? memory->recall(chat, rows) : no_recall();
-    auto habits = config.learning.enabled ? spoken_habits(this, chat, rows, k_spoken_habits) : no_lines();
-    auto [recalled, picked] = co_await lighter::when_all(std::move(recall), std::move(habits));
-    if (recalled) notes.recall_hint = memory::render_recall_hint(*recalled, settings.utc_offset_minutes);
-    notes.habits = std::move(picked);
+    // Recall may need an embedding.
+    if (memory) {
+        if (auto recalled = co_await memory->recall(chat, rows)) {
+            notes.recall_hint = memory::render_recall_hint(*recalled, settings.utc_offset_minutes);
+        }
+    }
     log::info("{} ready for her turn in {} ms", describe(chat),
               std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - opened).count());
     const auto row_of = [&rows](i64 message_id) -> i64 {

@@ -710,6 +710,7 @@ def test_reply_and_reconnect(tmp_path):
         "repeat",
         "wait",
         "poke",
+        "look_up_term",
         "search_web",
         "inspect_self",
         "set_reminder",

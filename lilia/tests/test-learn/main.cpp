@@ -196,6 +196,13 @@ void test_jargon() {
     require(learn::jargon_reference(even, later, {}, 10).find("1. xswl：b\n2. T0：a\n") != std::string::npos,
             "equal counts: the term seen earlier first");
 
+    const auto matched = learn::jargon_matches(terms, log, {}, 10);
+    require(matched.size() == 2 && matched[0]->content == "xswl" && matched[1]->content == "T0",
+            "jargon_matches returns pointers to matched jargon sorted by count and order");
+    const auto matched_boosted = learn::jargon_matches(terms, log, {{.term = "t0", .occurrence_count = 3, .rank = 1}}, 10);
+    require(matched_boosted.size() == 2 && matched_boosted[0]->content == "T0" && matched_boosted[1]->content == "xswl",
+            "frequent term boost in jargon_matches");
+
     // ordinary_jargon_word: dictionary frequency >= 500 or all digits/punct/spaces
     require(learn::ordinary_jargon_word("系统"), "系统 is ordinary word");
     require(learn::ordinary_jargon_word("环境"), "环境 is ordinary word");

@@ -20,6 +20,8 @@
 #include <lilia/chat/responder.h>
 #include <lilia/chat/session.h>
 #include <lilia/json.h>
+#include <lilia/learn/frequency.h>
+#include <lilia/learn/learner.h>
 #include <lilia/log.h>
 #include <lilia/onebot/catalog.h>
 #include <lilia/onebot/message.h>
@@ -41,6 +43,7 @@ constexpr usize k_max_waits = 3;
 constexpr usize k_max_replies = 3;
 constexpr usize k_max_web_searches = 2;
 constexpr usize k_max_look_ups = 3;
+constexpr usize k_max_jargon_look_ups = 3;
 constexpr usize k_max_sticker_finds = 3;
 constexpr usize k_max_expression_finds = 3;
 constexpr usize k_max_reacts = 3;
@@ -302,6 +305,14 @@ std::vector<provider::ToolDefinition> turn_tools(const TurnToolSet &set) {
             .description = "想想她以前记下的自己或某个群友的事。结果会告诉你，然后你再决定下一步",
             .input_schema = {.properties = {{"target", property("string", "\"self\" 查自己，或填那人发的消息编号，例如 \"#18345\"")}},
                              .required = {"target"}},
+        });
+    }
+    if (set.jargon) {
+        tools.push_back({
+            .name = "look_up_term",
+            .description = "查询一个群里黑话/词语的意思。结果会告诉你，然后你再决定下一步",
+            .input_schema = {.properties = {{"term", property("string", "要查询的黑话/词语，例如 \"T0\" 或 \"xswl\"")}},
+                             .required = {"term"}},
         });
     }
     if (set.facts) {
@@ -631,6 +642,29 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                                                                                ctx.responder->config.memory.facts_per_person);
             if (rendered.empty()) co_return Step{.receipt = std::format("她对{}还没记下什么。", name)};
             co_return Step{.receipt = std::format("她记得的关于{}的事：{}", name, rendered)};
+        },
+    });
+
+    handlers.push_back(ToolHandler{
+        .name = "look_up_term",
+        .available = offered.jargon,
+        .limit = k_max_jargon_look_ups,
+        .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
+            const auto raw_term = string_field(call.input, "term");
+            const auto term_query = trim(raw_term);
+            if (term_query.empty()) co_return Step{.receipt = "她还没记下「」的意思。"};
+            const auto key = learn::normalize_match_text(term_query);
+            const auto terms = detail::visible_jargon_terms(ctx.responder, ctx.chat);
+            const auto it = std::ranges::find_if(terms, [&](const store::Jargon &term) {
+                if (term.is_jargon != 1 || term.meaning.empty()) return false;
+                if (term.created_by != "MANUAL" && learn::ordinary_jargon_word(term.content)) return false;
+                return learn::normalize_match_text(term.content) == key;
+            });
+            if (it == terms.end()) {
+                co_return Step{.receipt = std::format("她还没记下「{}」的意思。", term_query)};
+            }
+            log::info("{} looks up slang term {}: {}", detail::describe(ctx.chat), it->content, it->meaning);
+            co_return Step{.receipt = std::format("「{}」见过 {} 次：{}", it->content, it->count, learn::first_sentence(it->meaning))};
         },
     });
 

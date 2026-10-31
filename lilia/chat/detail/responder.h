@@ -87,10 +87,8 @@ struct Delivered {
     std::string refused;
 };
 
-/// When the model writes her replies: up to `count` learned expressions
-/// retrieved against the last lines of `log`, "当X时，可以Y"; no model call.
-lighter::Task<std::vector<std::string>> spoken_habits(Responder *r, store::ChatKey chat, std::vector<store::StoredMessage> log,
-                                                      usize count);
+/// Jargon terms visible to `chat`, filtered by sharing groups and frequent terms.
+std::vector<store::Jargon> visible_jargon_terms(Responder *r, const store::ChatKey &chat);
 
 /// Finds learned expressions fitting `situation` and marks them touched;
 /// empty when none found or learning is off.

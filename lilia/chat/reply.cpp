@@ -12,6 +12,7 @@
 #include <lilia/chat/delivery.h>
 #include <lilia/chat/typos.h>
 #include <lilia/learn/frequency.h>
+#include <lilia/learn/learner.h>
 #include <lilia/log.h>
 
 // One reply: send the model's text the way MaiBot sends it.
@@ -61,14 +62,6 @@ std::string_view quoted_phrase(std::string_view style) {
     return style;
 }
 
-/// The last `count` lines of `log` as "name: text".
-std::vector<std::string> recent_lines(const Responder *r, const std::vector<store::StoredMessage> &log, usize count) {
-    std::vector<std::string> recent;
-    for (usize i = log.size() > count ? log.size() - count : 0; i < log.size(); ++i)
-        recent.push_back(speaker(r, log[i]) + ": " + log[i].text);
-    return recent;
-}
-
 /// The learned expressions `chat` may use, retrieved against `query` by
 /// embedding (MMR for variety, at most `top_k`), or a weighted sample without
 /// embeddings; empty when too few are learned.
@@ -115,13 +108,27 @@ Task<std::vector<store::Expression>> expression_candidates(Responder *r, store::
 
 namespace detail {
 
-Task<std::vector<std::string>> spoken_habits(Responder *r, store::ChatKey chat, std::vector<store::StoredMessage> log, usize count) {
-    std::string query = "最近的聊天：\n";
-    for (const auto &line : recent_lines(r, log, 3)) query += line + "\n";
-    const auto candidates = co_await expression_candidates(r, chat, std::move(query), count);
-    std::vector<std::string> out;
-    for (const auto &row : candidates) out.push_back(std::format("当{}时，可以{}", row.situation, row.style));
-    co_return out;
+std::vector<store::Jargon> visible_jargon_terms(Responder *r, const store::ChatKey &chat) {
+    if (!r->config.learning.enabled || !r->config.learning.jargon) return {};
+    auto terms = r->store.jargon_terms();
+    if (terms.has_error()) return {};
+    auto frequent = r->store.frequent_terms(chat);
+    if (!r->config.learning.jargon_groups.empty()) {
+        std::erase_if(*terms, [&](const store::Jargon &term) {
+            if (term.created_by == "MANUAL") return false;
+            if (frequent.has_value()) {
+                const auto norm_term = learn::normalize_match_text(term.content);
+                if (std::ranges::any_of(*frequent,
+                                        [&](const store::FrequentTerm &ft) { return learn::normalize_match_text(ft.term) == norm_term; })) {
+                    return false;
+                }
+            }
+            auto chats = r->store.jargon_chats(term.id);
+            return chats.has_value() &&
+                   std::ranges::none_of(*chats, [&](i64 id) { return learn::shares(r->config.learning.jargon_groups, chat.id, id); });
+        });
+    }
+    return std::move(*terms);
 }
 
 Task<std::vector<std::string>> find_expressions_for(Responder *r, store::ChatKey chat, std::string situation, usize count) {

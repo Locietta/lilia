@@ -105,11 +105,12 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       and decides whether to join or poke back.
     - Per round only a tail changes: the first new line, facts about the new
       lines (a poke, her name in a line that does not @ or quote her, 复读),
-      presence, counts of visible facts about the caller and herself, slang
-      (MaiBot's matcher, first sentence of each meaning), a short recall cue,
-      and the time. Whom a line @s or quotes is on the line itself and is not
-      repeated. `look_up_person` reads the facts on request, including her own
-      with target `self`; `search_history` can follow a recall cue (2026-10-31).
+      presence, counts of visible facts about the caller and herself, matched
+      slang terms (without meanings), a short recall cue, and the time. Whom a line
+      @s or quotes is on the line itself and is not repeated. `look_up_person`
+      reads the facts on request, including her own with target `self`;
+      `look_up_term` explains slang terms on demand (limit 3 per turn);
+      `search_history` can follow a recall cue (2026-10-31).
       Each rendered request logs the tail's byte counts by section and in total,
       without logging its contents (2026-10-31).
     - `inspect_self` reads a timestamped snapshot of this chat's recent
@@ -170,8 +171,8 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       none of them, only the one recalled (a cue above 0.8 against the last
       12 lines); showing the newest is lilia's choice.
     - Limits: 16 rounds per turn, 3 waits in a row (MaiBot's), 3 replies per
-      turn (lilia's), waits of 1–60 s. Per turn, 2 web searches, 3 look-ups,
-      3 expression searches, 3 sticker searches, 3 reactions, 2 self-recalls,
+      turn (lilia's), waits of 1–60 s. Per turn, 2 web searches, 3 person look-ups,
+      3 slang term look-ups, 3 expression searches, 3 sticker searches, 3 reactions, 2 self-recalls,
       3 OneBot read-only queries and `memory.max_searches` history searches.
       Replay passes waits in simulated time.
     - Each tool is one entry of a table in `chat/tools/registry.*` (2026-10-13;
@@ -185,8 +186,9 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       the end of the turn.
   - One chat model runs the agent loop and writes `reply.text` itself.
     Its prompt includes `persona.md`, `voice.md` and `reply_text.md`.
-    The tail carries five retrieved expressions, jargon and hints to memory.
-    `find_expressions` retrieves more on demand; expression learning continues.
+    The tail carries matched slang terms and hints to memory. Per-turn expression
+    prefetch was removed; `find_expressions` retrieves learned expressions on demand,
+    and `look_up_term` explains slang terms on demand; expression learning continues (2026-10-31).
     Delivery cleanup and limits apply to tool text; an empty result gets a
     receipt asking her to write again. Replay's forced reply uses the same model.
     The two-stage writer and expression selector were removed on 2026-10-30.

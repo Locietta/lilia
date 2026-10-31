@@ -492,8 +492,6 @@ bool shares(const std::vector<std::vector<i64>> &groups, i64 a, i64 b) {
     });
 }
 
-namespace {
-
 /// A meaning up to its first full stop or line break: older inferences ran
 /// to whole paragraphs, and the reference is sent with every model round.
 std::string_view first_sentence(std::string_view meaning) {
@@ -503,10 +501,8 @@ std::string_view first_sentence(std::string_view meaning) {
     return meaning.substr(0, meaning.compare(stop, k_stop.size(), k_stop) == 0 ? stop + k_stop.size() : stop);
 }
 
-} // namespace
-
-std::string jargon_reference(const std::vector<store::Jargon> &terms, const std::vector<store::StoredMessage> &log,
-                             const std::vector<store::FrequentTerm> &frequent, usize limit) {
+std::vector<const store::Jargon *> jargon_matches(const std::vector<store::Jargon> &terms, const std::vector<store::StoredMessage> &log,
+                                                  const std::vector<store::FrequentTerm> &frequent, usize limit) {
     // MaiBot's maisaka/jargon_context_matcher.py: each slang term is placed
     // at the first of the others' messages it occurs in; slang that is also
     // one of the chat's frequent terms ranks above all the rest.
@@ -526,7 +522,6 @@ std::string jargon_reference(const std::vector<store::Jargon> &terms, const std:
         const store::Jargon *term;
         double score;
         usize first;
-        bool frequent;
     };
     std::vector<Match> matches;
     std::unordered_set<std::string> matched;
@@ -540,10 +535,8 @@ std::string jargon_reference(const std::vector<store::Jargon> &terms, const std:
                 bonus = 1000.0 + static_cast<double>(hit->second->occurrence_count) * 2.0;
                 if (hit->second->rank > 0) bonus += std::max(0.0, 100.0 - static_cast<double>(hit->second->rank));
             }
-            matches.push_back({.term = &term,
-                               .score = static_cast<double>(term.count) + bonus - static_cast<double>(index) * 0.01,
-                               .first = index,
-                               .frequent = hit != frequent_by_term.end()});
+            matches.push_back(
+                {.term = &term, .score = static_cast<double>(term.count) + bonus - static_cast<double>(index) * 0.01, .first = index});
             matched.insert(key);
         }
     }
@@ -557,10 +550,24 @@ std::string jargon_reference(const std::vector<store::Jargon> &terms, const std:
         return a.term->content < b.term->content;
     });
     if (matches.size() > limit) matches.resize(limit);
+    std::vector<const store::Jargon *> out;
+    out.reserve(matches.size());
+    for (const auto &m : matches) out.push_back(m.term);
+    return out;
+}
+
+std::string jargon_reference(const std::vector<store::Jargon> &terms, const std::vector<store::StoredMessage> &log,
+                             const std::vector<store::FrequentTerm> &frequent, usize limit) {
+    const auto matches = jargon_matches(terms, log, frequent, limit);
+    if (matches.empty()) return {};
+    std::unordered_set<std::string> frequent_keys;
+    for (const auto &term : frequent) frequent_keys.insert(normalize_match_text(term.term));
     std::string text = "以下黑话来自当前上下文中其他用户消息的机械匹配，仅作理解聊天语境的参考：\n";
-    for (usize i = 0; i < matches.size(); ++i)
-        text += std::format("{}. {}：{}{}\n", i + 1, matches[i].term->content, first_sentence(matches[i].term->meaning),
-                            matches[i].frequent ? "，同时命中高频词" : "");
+    for (usize i = 0; i < matches.size(); ++i) {
+        const bool is_frequent = frequent_keys.contains(normalize_match_text(matches[i]->content));
+        text += std::format("{}. {}：{}{}\n", i + 1, matches[i]->content, first_sentence(matches[i]->meaning),
+                            is_frequent ? "，同时命中高频词" : "");
+    }
     return text;
 }
 

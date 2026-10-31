@@ -1708,6 +1708,66 @@ Task<> test_extended_tools() {
     co_return;
 }
 
+Task<> test_look_up_term() {
+    lighter::TaskGroup tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    h.config.learning.enabled = true;
+    h.config.learning.jargon = true;
+    h.restart(tasks);
+
+    // Seed jargon: known term "T0" with meaning "最强一档。后面是第二句", seen 5 times.
+    for (int i = 0; i < 5; ++i) {
+        require(h.store.add_jargon_hit("T0", k_chat, "snippet", h.clock, 0).has_value(), "add jargon hit for T0");
+    }
+    auto term_t0 = h.store.jargon_by_content("T0");
+    require(term_t0.has_value() && *term_t0, "read seeded jargon T0");
+    require(h.store.set_jargon_inference((*term_t0)->id, "最强一档。后面是第二句", 1, 5, false).has_value(), "set inference for T0");
+
+    // 1. Test known term lookup and verify turn tail hint
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"查到了"})")};
+        return std::vector{test::tool_call("look_up_term", R"({"term":"T0"})")};
+    };
+    std::ignore = h.say(201, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 这张卡是 T0 吗")});
+    co_await h.responder->run_turn(k_chat);
+    auto requests = std::exchange(h.model->requests, {});
+    require(requests.size() == 2, "look_up_term executed and model called again");
+    auto tail_text = text_of(requests[0].back());
+    require(tail_text.contains("群里的黑话：T0（不确定意思用 look_up_term）。"), "tail contains matched slang term hint: " + tail_text);
+    require(!tail_text.contains("以下黑话来自"), "tail does not contain old injected slang meanings: " + tail_text);
+    auto known_receipt = text_of(requests[1].back());
+    require(known_receipt.contains("「T0」见过 5 次：最强一档。"), "known term receipt: " + known_receipt);
+
+    // 2. Test unknown term lookup
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"不知道"})")};
+        return std::vector{test::tool_call("look_up_term", R"({"term":"未知词语"})")};
+    };
+    std::ignore = h.say(202, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 未知词语是什么")});
+    co_await h.responder->run_turn(k_chat);
+    requests = std::exchange(h.model->requests, {});
+    require(requests.size() == 2, "unknown term look_up_term executed");
+    auto unknown_receipt = text_of(requests[1].back());
+    require(unknown_receipt.contains("她还没记下「未知词语」的意思。"), "unknown term receipt: " + unknown_receipt);
+
+    // 3. Test 3-call limit per turn
+    int calls = 0;
+    h.model->answer = [&calls](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (++calls <= 4) {
+            return std::vector{test::tool_call("look_up_term", R"({"term":"T0"})")};
+        }
+        return std::vector{test::tool_call("stay_silent", R"({"reason":"达到上限"})")};
+    };
+    std::ignore = h.say(203, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 测上限")});
+    co_await h.responder->run_turn(k_chat);
+    requests = std::exchange(h.model->requests, {});
+    require(requests.size() == 5, "4 look_up_term calls made in one turn");
+    auto limit_receipt = text_of(requests[4].back());
+    require(limit_receipt.contains("这次已经用过 3 次 look_up_term 了"), "per-turn limit receipt: " + limit_receipt);
+
+    co_await tasks.join();
+}
+
 Task<> test_textual_tool_fallback() {
     struct Case {
         std::string text;
@@ -1806,7 +1866,8 @@ int main() {
                            &test_inspect_self_receipt,
                            &test_inspect_self_limit,
                            &test_unallowed_and_ignored_group_persistence,
-                           &test_extended_tools}) {
+                           &test_extended_tools,
+                           &test_look_up_term}) {
             lighter::EventLoop loop;
             auto task = test();
             loop.schedule(task);

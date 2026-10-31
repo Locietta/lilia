@@ -46,10 +46,8 @@ struct TurnTail {
     std::string reminders;          ///< her pending reminders here (render_reminders)
     std::string caller_hint;        ///< count of facts about whoever called her
     std::string self_hint;          ///< count of her own visible facts
-    /// Learned expressions that fit the recent lines ("当X时，可以Y").
-    std::vector<std::string> habits;
-    std::string jargon;      ///< slang in the recent lines
-    std::string recall_hint; ///< pointer to an older matching window summary
+    std::string jargon;             ///< slang terms in the recent lines
+    std::string recall_hint;        ///< pointer to an older matching window summary
     i64 now = 0;
     i32 utc_offset_minutes = 480;
 };
@@ -99,6 +97,7 @@ struct TurnToolSet {
     bool react = false;       ///< react (groups only)
     bool onebot = false;      ///< search_onebot_actions and query_onebot_action
     bool facts = false;       ///< remember, update_fact, forget_fact
+    bool jargon = false;      ///< look_up_term
 };
 
 /// "r3 10-24 21:40「喊大家打游戏」" lines for the tail; empty when none.

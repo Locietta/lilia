@@ -353,6 +353,9 @@ void test_planner() {
                 std::vector<std::string>{"reply", "find_sticker", "send_sticker", "repeat", "wait", "poke", "search_history",
                                          "look_up_person", "search_web", "set_reminder", "cancel_reminder", "stay_silent"},
             "with stickers, pokes, memory, people and the web, plus inspect_self");
+    require(expect_self_before_reminder(names(chat::turn_tools({.jargon = true}))) ==
+                std::vector<std::string>{"reply", "repeat", "wait", "look_up_term", "set_reminder", "cancel_reminder", "stay_silent"},
+            "with jargon learning, plus inspect_self");
     const auto zero_tools = chat::turn_tools({});
     const auto self_it = std::ranges::find(zero_tools, std::string("inspect_self"), &provider::ToolDefinition::name);
     require(self_it != zero_tools.end() && self_it->input_schema.required.empty() && self_it->input_schema.properties.empty() &&
@@ -671,12 +674,16 @@ lighter::Task<> test_memory_id_labels() {
 
     const chat::TurnTail tail{.caller_hint = "她记得 1 条关于小明(#812)的事（look_up_person）。",
                               .self_hint = "她记得自己的 1 件事（look_up_person self）。",
+                              .jargon = "群里的黑话：T0、xswl（不确定意思用 look_up_term）。",
                               .recall_hint = "可能有关的旧聊天：10-21 晚上「聊到成都」（search_history 可查）。",
                               .now = t};
     const auto history = chat::render_session("PLANNER", group_info(), {}, {}, tail);
     const auto rendered = text_of(history.back());
-    require(rendered.contains(tail.caller_hint) && rendered.contains(tail.self_hint) && rendered.contains(tail.recall_hint),
-            "the tail shows all three memory hints: " + rendered);
+    require(rendered.contains(tail.caller_hint) && rendered.contains(tail.self_hint) && rendered.contains(tail.jargon) &&
+                rendered.contains(tail.recall_hint),
+            "the tail shows memory hints and jargon term hint: " + rendered);
+    require(!rendered.contains("以下黑话来自") && !rendered.contains("学来的说法"),
+            "the tail does not inject slang meanings or habits: " + rendered);
     require(!rendered.contains("她喜欢写代码") && !rendered.contains("对芒果过敏") && !rendered.contains("阿紫说周末去成都") &&
                 !rendered.contains(std::format("[f{}]", self_fact)) && !rendered.contains(std::format("[f{}]", person_fact)),
             "the tail does not inject facts, ids or a full recalled summary: " + rendered);

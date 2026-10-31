@@ -37,12 +37,7 @@ std::string render_tail(const TurnTail &tail, const ChatInfo &info) {
     const auto caller_hint = section_size();
     if (!tail.self_hint.empty()) text += "\n" + tail.self_hint + "\n";
     const auto self_hint = section_size();
-    if (!tail.habits.empty()) {
-        text += "\n她从群里学来的说法（写 text 时可以参考，贴切才用）：\n";
-        for (const auto &habit : tail.habits) text += "- " + habit + "\n";
-    }
-    const auto habits = section_size();
-    if (!tail.jargon.empty()) text += "\n" + tail.jargon;
+    if (!tail.jargon.empty()) text += "\n" + tail.jargon + "\n";
     const auto jargon = section_size();
     if (!tail.recall_hint.empty()) text += "\n" + tail.recall_hint + "\n";
     const auto recall = section_size();
@@ -50,9 +45,9 @@ std::string render_tail(const TurnTail &tail, const ChatInfo &info) {
     text += clock_line(tail.now, tail.utc_offset_minutes);
     const auto clock = section_size();
     log::info("{}:{} tail bytes: boundary={} first-new-row={} facts={} presence={} reminders={} caller_hint={} self_hint={} "
-              "habits={} jargon={} recall={} clock={} total={}",
-              info.chat.type, info.chat.id, boundary, first_new_row, facts, presence, reminders, caller_hint, self_hint, habits, jargon,
-              recall, clock, text.size());
+              "jargon={} recall={} clock={} total={}",
+              info.chat.type, info.chat.id, boundary, first_new_row, facts, presence, reminders, caller_hint, self_hint, jargon, recall,
+              clock, text.size());
     return text;
 }
 
