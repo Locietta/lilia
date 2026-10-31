@@ -42,7 +42,6 @@ using Pictures = std::map<i64, std::vector<provider::ImagePart>>;
 struct TurnTail {
     i64 first_new_row = 0;          ///< 0: nothing new since it last looked
     std::vector<std::string> facts; ///< "#18345 提到了她的名字", a poke, 复读
-    std::string hint;               ///< the addressee prior for new lines (feedback/)
     std::string presence;           ///< just woke up, was busy, back online
     std::string self_notes;         ///< what she said about herself before
     std::string jargon;             ///< slang in the recent lines

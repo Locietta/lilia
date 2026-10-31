@@ -4,16 +4,14 @@
         [--unaddressed --alias <her name>...] [--data-dir ~/.local/share/lilia | --db <lilia.db>]
         --out addressee-label.html
 
-Picks recent lines of one group, preferring those the hindsight judge already
-labelled (so `lilia feedback --import-manual` can report how often it agreed),
-or exactly the given rows (messages.id, as `lilia replay --probe-db` prints
-them), and shows each with the lines around it. `--unaddressed` picks, at
-random, lines that @, quote and name no one (the ones the addressee prior is
-shown for), half of them among the few after one of hers. Each line gets the judge's
-choices (prompts/hindsight.md): her, another member, everyone, no one, or
-unclear; the page exports labels.json ({"labels": [{chat_id, message_id,
-to}]}). The page holds private chat lines: keep it out of the tree (ops/ is
-ignored) and delete it when done.
+Picks the newest lines of one group, or exactly the given rows (messages.id,
+as `lilia replay --probe-db` prints them), and shows each with the lines
+around it. `--unaddressed` picks, at random, lines that @, quote and name no
+one, half of them among the few after one of hers. Each line gets: her,
+another member, everyone, no one, or unclear; the page exports labels.json
+({"labels": [{chat_id, message_id, to}]}) for `lilia replay --probe-db
+--labels`. The page holds private chat lines: keep it out of the tree (ops/
+is ignored) and delete it when done.
 """
 
 import argparse
@@ -105,14 +103,7 @@ def main():
         (args.group,),
     ).fetchall()
     index = {row[0]: i for i, row in enumerate(rows)}
-    judged = {
-        message_id
-        for (message_id,) in db.execute(
-            "SELECT message_id FROM addressee_labels WHERE chat_type = 'group' AND chat_id = ? AND source = 'judge'",
-            (args.group,),
-        )
-    }
-    # People's lines (not hers, not notices), judged ones first, newest first.
+    # People's lines (not hers, not notices).
     candidates = [row for row in rows if not row[5] and row[2] != 0]
     if args.rows:
         wanted = {int(row) for row in args.rows.split(",")}
@@ -145,8 +136,7 @@ def main():
         picked += rng.sample(far, min(len(far), args.count - len(picked)))
         picked.sort(key=lambda row: row[0])
     else:
-        candidates.sort(key=lambda row: (row[1] not in judged, -row[0]))
-        picked = sorted(candidates[: args.count], key=lambda row: row[0])
+        picked = candidates[-args.count :]
 
     items = []
     for row in picked:
@@ -163,9 +153,7 @@ def main():
     with open(args.out, "w", encoding="utf-8") as out:
         out.write(page)
     os.chmod(args.out, 0o600)
-    print(
-        f"{len(items)} lines ({sum(row[1] in judged for row in picked)} judged) -> {args.out}"
-    )
+    print(f"{len(items)} lines -> {args.out}")
 
 
 if __name__ == "__main__":

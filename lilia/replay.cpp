@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <format>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <set>
@@ -17,7 +18,6 @@
 #include <lighter/async/runtime/task_group.h>
 
 #include <lilia/chat/responder.h>
-#include <lilia/feedback/feedback.h>
 #include <lilia/chat/trigger.h>
 #include <lilia/learn/learner.h>
 #include <lilia/log.h>
@@ -198,11 +198,6 @@ provider::Provider make_vision(const ModelConfig &model) { return make_helper(mo
 
 provider::Provider make_learner(const ModelConfig &model) { return make_helper(model, model.helper(), 1'000, true); }
 
-provider::Provider make_judge(const ModelConfig &model) {
-    // A verdict for each of up to 60 lines does not fit the learner's 1000 tokens.
-    return make_helper(model, model.helper(), 6'000, true);
-}
-
 provider::Provider make_summarizer(const ModelConfig &model) {
     // A window of 40 to 80 lines with pictures and her stances ran past the
     // learner's 1000 tokens, and the cut tool call failed to parse.
@@ -282,7 +277,6 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
     config.chat.groups = {k_replay_group};
     config.chat.private_users.clear();
     config.chat.admins.clear();
-    config.feedback.enabled = false; // the prior is shown, nothing is judged
     // Logged pictures come from the files beside the log, through the archiver as live.
     config.archive.enabled = true;
     config.archive.container_qq_dir = "/replay-media";
@@ -317,8 +311,7 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
         const auto profile = retrieval::profile_of(config.memory);
         if (auto vectors = source->embeddings(profile, hashes); vectors.has_value()) std::ignore = store->add_embeddings(profile, *vectors);
         print(std::format("(载入 {} 条学来的说法)", rows->size()));
-        // The slang she knows, in the chats it is known in, and the fitted
-        // addressee prior, as live.
+        // The slang she knows, in the chats it is known in, as live.
         usize slang = 0;
         if (auto terms = source->jargon_terms(); terms.has_value()) {
             for (const auto &term : *terms) {
@@ -335,9 +328,6 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
                 if (id != 0 && store->set_jargon_inference(id, term.meaning, term.is_jargon, term.count, true).has_value()) ++slang;
             }
         }
-        if (auto models = source->addressee_models(); models.has_value()) {
-            for (const auto &model : *models) std::ignore = store->save_addressee_model(model);
-        }
         print(std::format("(载入 {} 条黑话)", slang));
     }
 
@@ -353,11 +343,6 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
     auto web = search::make_web(config.search);
     responder.web = &web;
     responder.digester = make_digester(config.model);
-    // The addressee prior as live: the fitted models copied above, else its hand-set weights.
-    feedback::Feedback feedback(config.feedback, config.chat, *store, make_judge(config.model),
-                                [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
-    feedback.load();
-    responder.feedback = &feedback;
     sticker::Collector collector(config.stickers, config.data_dir, *store, [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
     if (stickers) {
         auto source = store::Store::open_readonly(*stickers);
@@ -612,7 +597,6 @@ Task<int> run_probes(Config config, std::filesystem::path log, std::optional<std
     config.chat.groups = {k_replay_group};
     config.chat.private_users.clear();
     config.chat.admins.clear();
-    config.feedback.enabled = false; // the prior is shown, nothing is judged
     // Logged pictures come from the files beside the log, through the archiver as live.
     config.archive.enabled = true;
     config.archive.container_qq_dir = "/replay-media";
@@ -646,10 +630,6 @@ Task<int> run_probes(Config config, std::filesystem::path log, std::optional<std
             if (!made) co_return 1;
             auto &responder = *made;
             responder.self = {.user_id = k_replay_self, .nickname = config.chat.name};
-            // The addressee prior as live, from its hand-set weights.
-            feedback::Feedback feedback(config.feedback, config.chat, *store, make_judge(config.model),
-                                        [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
-            responder.feedback = &feedback;
             const i64 base = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
             i64 sim = 0;
             responder.now = [&sim, base] { return base + sim; };
@@ -743,21 +723,47 @@ Task<int> run_probes(Config config, std::filesystem::path log, std::optional<std
     co_return 0;
 }
 
-std::vector<store::AddresseeLabel> pick_probe_labels(std::vector<store::AddresseeLabel> labels, usize limit) {
-    std::erase_if(labels, [](const store::AddresseeLabel &label) { return label.chat.type != "group"; });
+std::optional<std::vector<ProbeLabel>> read_probe_labels(const std::filesystem::path &path, store::Store &source) {
+    struct Labelled {
+        i64 chat_id = 0;
+        i64 message_id = 0;
+        std::string to; ///< her, other, group, self or unclear
+    };
+    struct Labels {
+        std::vector<Labelled> labels;
+    } file;
+    std::ifstream in(path, std::ios::binary);
+    const std::string text{std::istreambuf_iterator<char>(in), {}};
+    if (!in || glz::read<glz::opts{.null_terminated = false, .error_on_unknown_keys = false}>(file, text)) return std::nullopt;
+    std::vector<ProbeLabel> labels;
+    for (auto &label : file.labels) {
+        if (label.to == "unclear") continue;
+        ProbeLabel probe{.chat = {.type = "group", .id = label.chat_id}, .message_id = label.message_id, .addressee = std::move(label.to)};
+        if (auto line = source.message(probe.chat, probe.message_id); line.has_value() && *line) {
+            probe.row_id = (**line).row_id;
+            probe.time = (**line).time;
+        }
+        labels.push_back(std::move(probe));
+    }
+    std::ranges::stable_sort(labels, {}, &ProbeLabel::time);
+    return labels;
+}
+
+std::vector<ProbeLabel> pick_probe_labels(std::vector<ProbeLabel> labels, usize limit) {
+    std::erase_if(labels, [](const ProbeLabel &label) { return label.chat.type != "group"; });
     if (limit == 0) return labels;
-    const auto to_her = static_cast<usize>(std::ranges::count_if(labels, &store::AddresseeLabel::label));
+    const auto to_her = static_cast<usize>(std::ranges::count_if(labels, &ProbeLabel::to_her));
     usize others = limit > to_her ? limit - to_her : 0;
     std::vector<bool> keep(labels.size());
     for (usize i = labels.size(); i-- > 0;) {
-        if (labels[i].label) {
+        if (labels[i].to_her()) {
             keep[i] = true;
         } else if (others > 0) {
             keep[i] = true;
             --others;
         }
     }
-    std::vector<store::AddresseeLabel> picked;
+    std::vector<ProbeLabel> picked;
     for (usize i = 0; i < labels.size(); ++i) {
         if (keep[i]) picked.push_back(std::move(labels[i]));
     }
@@ -810,12 +816,12 @@ i64 self_id_of(store::Store &store, const std::vector<i64> &groups) {
     return 0;
 }
 
-Task<int> run_db_probes(Config config, std::filesystem::path database, std::optional<std::filesystem::path> persona, usize repeat,
-                        usize limit, std::optional<std::filesystem::path> chat_prompt, bool fitted_prior) {
+Task<int> run_db_probes(Config config, std::filesystem::path database, std::filesystem::path labels_path,
+                        std::optional<std::filesystem::path> persona, usize repeat, usize limit,
+                        std::optional<std::filesystem::path> chat_prompt) {
     // Private conversations: the info log would show the model's analyses
     // and what she said.
     if (static_cast<int>(log::g_threshold) > static_cast<int>(log::Level::WARN)) log::g_threshold = log::Level::WARN;
-    config.feedback.enabled = false;
     std::string prompt_text;
     if (chat_prompt) {
         auto text = read_prompt(*chat_prompt);
@@ -823,10 +829,13 @@ Task<int> run_db_probes(Config config, std::filesystem::path database, std::opti
         prompt_text = *std::move(text);
     }
     auto source = store::Store::open_readonly(database);
-    auto labels = source.has_value() ? source->addressee_labels(0) :
-                                       Result<std::vector<store::AddresseeLabel>>(lighter::outcome_error(source.error()));
-    if (labels.has_error()) {
-        std::fprintf(stderr, "%s\n", labels.error().message().c_str());
+    if (source.has_error()) {
+        std::fprintf(stderr, "%s\n", source.error().message().c_str());
+        co_return 1;
+    }
+    auto labels = read_probe_labels(labels_path, *source);
+    if (!labels) {
+        std::fprintf(stderr, "cannot read labels from %s\n", labels_path.string().c_str());
         co_return 1;
     }
     const auto picked = pick_probe_labels(*std::move(labels), limit);
@@ -836,9 +845,6 @@ Task<int> run_db_probes(Config config, std::filesystem::path database, std::opti
     }
     const i64 self_id = self_id_of(*source, groups);
     if (self_id == 0) std::fprintf(stderr, "her QQ id is unknown (she never spoke there): @s of her are not recognised\n");
-    // The models the copy's owner fitted, read once (judging stays off).
-    feedback::Feedback prior(config.feedback, config.chat, *source, make_judge(config.model), [](Task<>) {});
-    if (fitted_prior) prior.load();
     config.chat.private_users.clear();
     config.chat.admins.clear();
     const usize window = config.chat.context_messages > 0 ? config.chat.context_messages : 40;
@@ -857,7 +863,7 @@ Task<int> run_db_probes(Config config, std::filesystem::path database, std::opti
         const auto &chat = label.chat;
         // "label 0/group": whom it was said to, when the label records it.
         const auto tag = std::format("PROBE chat#{:03} row {} label {}{}", (chat.id < 0 ? -chat.id : chat.id) % 1000, label.row_id,
-                                     label.label ? 1 : 0, label.addressee.empty() ? "" : "/" + label.addressee);
+                                     label.to_her() ? 1 : 0, label.addressee.empty() ? "" : "/" + label.addressee);
         auto line = source->message(chat, label.message_id);
         if (!line.has_value() || !*line) {
             print(tag + ": not stored");
@@ -879,15 +885,6 @@ Task<int> run_db_probes(Config config, std::filesystem::path database, std::opti
             if (!made) co_return 1;
             auto &responder = *made;
             responder.self = {.user_id = self_id, .nickname = config.chat.name};
-            // The prior as live (feedback.hint), from its hand-set weights
-            // unless `fitted_prior`: models fitted on these very labels would
-            // grade themselves, so only probe hand labels with them.
-            feedback::Feedback feedback(config.feedback, config.chat, *store, make_judge(config.model),
-                                        [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
-            feedback.models = prior.models;
-            feedback.global = prior.global;
-            feedback.global_fitted = prior.global_fitted;
-            responder.feedback = &feedback;
             i64 sim = (**line).time;
             responder.now = [&sim] { return sim; };
             responder.pause = [&sim](const store::ChatKey &, i64 seconds) -> Task<> {
@@ -921,7 +918,7 @@ Task<int> run_db_probes(Config config, std::filesystem::path database, std::opti
                     ++group_lines;
                     group_read += to_her == "group";
                 }
-                if (her == label.label) {
+                if (her == label.to_her()) {
                     ++agreed;
                 } else if (her) {
                     ++misread;
@@ -932,7 +929,7 @@ Task<int> run_db_probes(Config config, std::filesystem::path database, std::opti
                     verdict += " MISSED_HER";
                 }
             }
-            if (label.label) {
+            if (label.to_her()) {
                 ++to_her_runs;
                 if (!spoke) {
                     ++misses;

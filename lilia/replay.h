@@ -14,7 +14,7 @@ namespace lilia {
 
 /// Model clients, Anthropic-compatible or OpenCode by each endpoint's
 /// `provider`. The roles on `base_url` (vision,
-/// learner, judge, summarizer, digester) have `model.helper_fallbacks`
+/// learner, summarizer, digester) have `model.helper_fallbacks`
 /// behind them.
 provider::Provider make_chat(const ModelConfig &model);
 /// Searches with its host's own web_search tool when no search engine found
@@ -29,8 +29,6 @@ std::vector<chat::Responder::NamedProvider> make_fallbacks(const ModelConfig &mo
 provider::Provider make_vision(const ModelConfig &model);
 /// Expression learner: the helper model, must call record_expressions.
 provider::Provider make_learner(const ModelConfig &model);
-/// The hindsight judge: the helper model, tool forced, room for a verdict per line.
-provider::Provider make_judge(const ModelConfig &model);
 /// Chat summaries: the helper model, tool forced, room for a window's summary.
 provider::Provider make_summarizer(const ModelConfig &model);
 
@@ -64,25 +62,39 @@ lighter::Task<int> run_replay(Config config, std::filesystem::path log, std::opt
 lighter::Task<int> run_probes(Config config, std::filesystem::path log, std::optional<std::filesystem::path> persona, usize repeat,
                               std::optional<std::filesystem::path> chat_prompt = {});
 
-/// `lilia replay --probe-db <copy.db>`: the same probes on real chat, for the
-/// lines the hindsight judge (or a person) labelled in a copy of lilia.db
+/// A hand-labelled group line: whom it was said to ("her", "other", "group"
+/// or "self"), and where it is in the copy (row 0: not stored there).
+struct ProbeLabel {
+    store::ChatKey chat;
+    i64 message_id = 0;
+    i64 row_id = 0;
+    i64 time = 0;
+    std::string addressee;
+    bool to_her() const { return addressee == "her"; }
+};
+
+/// The labels.json of scripts/addressee_label_page.py ({"labels": [{chat_id,
+/// message_id, to}]}), "unclear" left out, each looked up in `source`, in
+/// time order; nullopt when the file does not read.
+std::optional<std::vector<ProbeLabel>> read_probe_labels(const std::filesystem::path &path, store::Store &source);
+
+/// `lilia replay --probe-db <copy.db> --labels <labels.json>`: the same
+/// probes on real chat, for hand-labelled lines of a copy of lilia.db
 /// (read-only). Each run gets the line's stored context (up to
 /// `chat.context_messages` lines before it) in a fresh chat, the last three
 /// of others' lines ending at it new, and one turn. Prints, per run, only
 /// the chat's last digits, row ids and decisions, never what anyone said
 /// (hers included); last the tallies: to_her agreement on the line itself,
 /// misses on lines said to her, chip-ins on the others. `limit`: every line
-/// said to her and the newest others up to that many in all (0: all). The
-/// addressee prior is shown as live (feedback.hint), from its hand-set
-/// weights, or with `fitted_prior` from the models fitted in the copy (for
-/// hand labels only: the judge's own labels would grade what they fitted).
-lighter::Task<int> run_db_probes(Config config, std::filesystem::path database, std::optional<std::filesystem::path> persona, usize repeat,
-                                 usize limit, std::optional<std::filesystem::path> chat_prompt = {}, bool fitted_prior = false);
+/// said to her and the newest others up to that many in all (0: all).
+lighter::Task<int> run_db_probes(Config config, std::filesystem::path database, std::filesystem::path labels,
+                                 std::optional<std::filesystem::path> persona, usize repeat, usize limit,
+                                 std::optional<std::filesystem::path> chat_prompt = {});
 
 /// The labelled lines `--probe-db` takes from `labels` (in time order): those
 /// of groups, every one said to her and the newest others up to `limit` in
 /// all (0: all), still in time order.
-std::vector<store::AddresseeLabel> pick_probe_labels(std::vector<store::AddresseeLabel> labels, usize limit);
+std::vector<ProbeLabel> pick_probe_labels(std::vector<ProbeLabel> labels, usize limit);
 
 /// The flow of a chat whose stored `rows` (oldest first) end at a probed
 /// line: the last three of others' lines (no notices) are unseen, and

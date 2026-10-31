@@ -105,9 +105,8 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       and decides whether to join or poke back.
     - Per round only a tail changes: the first new line, facts about the new
       lines (a poke, her name in a line that does not @ or quote her, 复读),
-      the addressee prior for new lines that name no one (below), presence,
-      self notes, slang (MaiBot's matcher, first sentence of each meaning),
-      recall, the time. Whom a line @s or quotes is on the line itself and is
+      presence, self notes, slang (MaiBot's matcher, first sentence of each
+      meaning), recall, the time. Whom a line @s or quotes is on the line itself and is
       not repeated. Caller facts are prefetched; `look_up_person` reads facts
       about people on request.
     - `inspect_self` reads a timestamped snapshot of this chat's recent
@@ -124,38 +123,25 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       lines to everyone read as `likely` without it.
       Every call is logged in `planner_turns` (tool, argument, target,
       to_her, her messages, the round's analysis), kept 180 days.
-    - Hindsight feedback (`feedback/`, 2026-10-12, after MaiBot's
-      reply_effect; off by default): ten minutes after she speaks (or once 40
-      lines wait) the helper model reads the window with what came after and
-      says whom each line was said to (her, other, group, self, unclear) and
-      how her messages went down (stance, contribution). Labels keep 17
-      features of the line (`chat::line_features`: explicit @/quote/name,
-      你/你们, right after her, her share of the last 5 minutes, a run between
-      two people…), not its text, and whom it was said to (her, another
-      member, everyone, no one; 2026-10-13, before only her or not). The
-      prior learns her-or-not; probes report misreads by whom the line was
-      for. A logistic prior is fitted on them
-      (Newton/IRLS, pulled toward hand-set weights, per group toward the pooled
-      model) and shown to the model for lines that name no one
-      (「像是在对她说」的可能：#n 低/中/高) while `feedback.hint` is on (the
-      default since 2026-10-13); before a model is fitted, or with judging
-      off, the hand-set weights give it, with no model calls. It is always
-      logged in `planner_turns.hint`. Never a gate. Reward is the
-      reaction (Pang et al. 2023), not how long the chat ran, from a hand-set
-      table (nothing labels how her messages went down, so there is nothing
-      to fit it to); her stickers' rewards, derived from their judged effects
-      each time (2026-10-13), boost them in search.
-      `lilia feedback --backfill/--eval/--report/--import-manual`; `--eval`
-      fits with the refit's gates and constants (`fit_models`) and scores
-      what production would use (2026-10-13).
-      `scripts/addressee_label_page.py` for hand labels.
+    - Hindsight feedback (2026-10-12 to 2026-10-31, after MaiBot's
+      reply_effect): the helper model judged, after the fact, whom each line
+      was said to and how her messages went down; a logistic prior fitted
+      on those labels was shown to the model for lines that name no one
+      (「像是在对她说」的可能：#n 低/中/高). Removed on 2026-10-31 with its
+      tables, `lilia feedback` and the `feedback` config section: on 100
+      hand-labelled lines of the friend group, 3 runs each, the hint made no
+      measurable difference (to_her agreement 29/48 with it, 34/48 without;
+      per-line sign test p=0.74). The judge agreed with the hand labels on
+      her-or-not for 80 of 86 lines, on whom for 51.
+      `scripts/addressee_label_page.py` makes the hand labels.
     - `lilia replay <probes.jsonl> --probe` runs one turn per expected line
       of a synthetic set (`tests/replay/addressee.jsonl`: quotes, @s, her
       earlier lines) and counts intrusions, misses and to_her agreement.
-      `lilia replay --probe-db <copy.db>` does the same for the lines labelled
-      in a copy of lilia.db: each gets its stored context, the last three of
-      others' lines new, and one turn; it prints row ids and decisions only,
-      never what anyone said (2026-10-13).
+      `lilia replay --probe-db <copy.db> --labels <labels.json>` does the
+      same for hand-labelled lines of a copy of lilia.db: each gets its
+      stored context, the last three of others' lines new, and one turn; it
+      prints row ids and decisions only, never what anyone said (2026-10-13;
+      labels from a file since 2026-10-31).
     - Past twice `context_messages` / `context_bytes` the anchor moves to
       keep 1×; rounds about lines no longer shown go, older turns keep their
       calls but lose their analyses. The lines it will drop are summarised
@@ -209,8 +195,8 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     chat turn, retained for continuity. Other purposes are `search`, `digest`,
     `window_summary`, `learning`, `review`, `jargon`,
     `jargon_inference`, `jargon_word_inference`, `jargon_compare`,
-    `sticker_tagging`, `sticker_usage` and `hindsight`. Legacy calls may have
-    purpose `rolling_summary`.
+    `sticker_tagging` and `sticker_usage`. Legacy calls may have purpose
+    `rolling_summary` or `hindsight`.
   - `delivery` sends replies the way MaiBot does (2026-10-10).
     - Casual replies are split at "，,。;", spaces and newlines, then
       neighbours merge at random. `typos` swaps in a homophone now and then
@@ -252,7 +238,7 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     pictures are archived and, with memory, the chat indexed and what lies
     above her window summarised; she must reply, or with `--free` may stay
     silent. `--habits <db>` brings what she learned live (expressions, the
-    slang she knows, the fitted addressee prior), and the replay chat joins
+    slang she knows), and the replay chat joins
     every sharing group so it reaches her as in the real groups. Synthetic
     logs stay text (`tests/replay/*.jsonl`).
 - **`archive/`**: copies the media of allowed chats (pictures, stickers,
@@ -468,7 +454,8 @@ asks every configured engine and prints what each found.
      243 judge-labelled real lines: dropping the tail facts, the summary and
      most of the prose while showing the prior matched the old setup (misses
      5 of 52 against 6–9, misreads 5 against 5–6); without the prior, misses
-     rose to 13. The writer path was removed on 2026-10-30.
+     rose to 13. The writer path was removed on 2026-10-30. On hand labels
+     (2026-10-31) the prior no longer helped the single model, and it went.
    - Planner dispatch (done 2026-10-13). An if-chain on tool names with
      per-tool counters became a table of tool handlers; silent repairs of
      planner mistakes (a self target became the newest line, a missing wait
@@ -494,9 +481,10 @@ asks every configured engine and prints what each found.
      to a group line with `react` and recall her own message with
      `recall_own_message`.
    - Wait for more data. Whether to speak is prose rate control (fit
-     P(reply) under a budget, as MaiBot's dynamic mode, or a bandit on the
-     hindsight reward); on 2026-10-13 there were 85 judged replies in 14
-     days. Of the stacked delays, debounce and the image wait are mechanics
+     P(reply) under a budget, as MaiBot's dynamic mode, or a bandit on a
+     reward, as the hindsight judge gave until 2026-10-31); on 2026-10-13
+     there were 85 judged replies in 14 days. Of the stacked delays,
+     debounce and the image wait are mechanics
      and typing follows the length of what she says (the busy late reply,
      drawn from a hand-set range, went on 2026-10-23). But the
      friend group had 82 turn-taking gaps under 10 minutes (median 29 s,

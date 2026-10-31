@@ -378,8 +378,6 @@ std::optional<store::ChatKey> Responder::ingest(const onebot::MessageEvent &mess
         return std::nullopt;
     }
     if (!chat_allowed(message, config.chat)) return std::nullopt;
-    // Earlier windows may be due for judging now that the chat moved on.
-    if (feedback) feedback->observe(stored.chat, self.user_id);
     auto &state = chats[stored.chat];
     if (message.is_group()) {
         if (message.group_name && !message.group_name->empty()) state.name = *message.group_name;

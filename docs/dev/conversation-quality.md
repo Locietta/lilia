@@ -141,7 +141,7 @@ optional contribution into a mandatory-silence assertion.
 
 Split private examples by time. For a cutoff, freeze the corresponding learning
 state as well as the visible transcript: facts, summaries, expressions, jargon,
-sticker state, and fitted addressee priors can all carry later information.
+and sticker state can all carry later information.
 The current `--habits` import has no historical cutoff. A historical evaluation
 using a present-day learning database must disclose this limitation.
 

@@ -1,8 +1,10 @@
 #include "store.h"
 
 #include <filesystem>
+#include <format>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 #include <lighter/types.hpp>
@@ -23,8 +25,9 @@ namespace {
 // chat_summaries.kind (window summaries). 18: stickers.heat and heat_time
 // (decayed popularity). 19: addressee_labels.addressee (her, other, group,
 // self). 20: stickers.reward dropped (never written).
-// 21: llm_calls.purpose.
-constexpr int k_schema_version = 21;
+// 21: llm_calls.purpose. 22: hindsight feedback dropped (addressee_labels,
+// reply_effects, addressee_models, feedback_progress, planner_turns.hint).
+constexpr int k_schema_version = 22;
 /// Older databases are not migrated any more (the live one was at 19 when
 /// the steps up to it went, 2026-10-19).
 constexpr int k_oldest_schema_version = 19;
@@ -250,8 +253,7 @@ CREATE TABLE IF NOT EXISTS planner_turns (
     to_her TEXT NOT NULL DEFAULT '',
     sent_message_ids TEXT NOT NULL DEFAULT '',
     analysis TEXT NOT NULL DEFAULT '',
-    reason TEXT NOT NULL DEFAULT '',
-    hint TEXT NOT NULL DEFAULT ''
+    reason TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS planner_turns_by_chat ON planner_turns (chat_type, chat_id, time);
 
@@ -265,59 +267,6 @@ CREATE TABLE IF NOT EXISTS reminders (
     state TEXT NOT NULL DEFAULT 'pending'
 );
 CREATE INDEX IF NOT EXISTS reminders_by_due ON reminders (state, due);
-
-CREATE TABLE IF NOT EXISTS addressee_labels (
-    id INTEGER PRIMARY KEY,
-    chat_type TEXT NOT NULL,
-    chat_id INTEGER NOT NULL,
-    message_id INTEGER NOT NULL,
-    row_id INTEGER NOT NULL,
-    time INTEGER NOT NULL,
-    feature_version INTEGER NOT NULL,
-    features TEXT NOT NULL,
-    label INTEGER NOT NULL,
-    source TEXT NOT NULL,
-    prior REAL NOT NULL DEFAULT -1,
-    addressee TEXT NOT NULL DEFAULT '',
-    UNIQUE (chat_type, chat_id, message_id)
-);
-
-CREATE TABLE IF NOT EXISTS reply_effects (
-    id INTEGER PRIMARY KEY,
-    chat_type TEXT NOT NULL,
-    chat_id INTEGER NOT NULL,
-    her_message_id INTEGER NOT NULL,
-    target_message_id INTEGER NOT NULL,
-    kind TEXT NOT NULL,
-    sticker_id INTEGER NOT NULL DEFAULT 0,
-    to_her TEXT NOT NULL DEFAULT '',
-    for_her TEXT NOT NULL,
-    answered_by_other TEXT NOT NULL,
-    stance TEXT NOT NULL,
-    contribution TEXT NOT NULL,
-    reward REAL NOT NULL,
-    time INTEGER NOT NULL,
-    UNIQUE (chat_type, chat_id, her_message_id)
-);
-
-CREATE TABLE IF NOT EXISTS addressee_models (
-    chat_type TEXT NOT NULL,
-    chat_id INTEGER NOT NULL,
-    feature_version INTEGER NOT NULL,
-    weights TEXT NOT NULL,
-    rows INTEGER NOT NULL,
-    positives INTEGER NOT NULL,
-    log_loss REAL NOT NULL,
-    fitted_at INTEGER NOT NULL,
-    PRIMARY KEY (chat_type, chat_id)
-);
-
-CREATE TABLE IF NOT EXISTS feedback_progress (
-    chat_type TEXT NOT NULL,
-    chat_id INTEGER NOT NULL,
-    through_row INTEGER NOT NULL,
-    PRIMARY KEY (chat_type, chat_id)
-);
 
 CREATE TABLE IF NOT EXISTS embeddings (
     profile TEXT NOT NULL,
@@ -354,33 +303,30 @@ Result<Store> initialize(Result<Database> opened, bool file_backed) {
 
     auto created = store.database.execute(k_schema);
     if (created.has_error()) return lighter::outcome_error(std::move(created).error());
-    // Schema 20 drops stickers.reward (rewards come from reply_effects).
-    bool stale = false;
-    {
-        // Closed before the ALTER TABLE, which an open statement would block.
-        auto reward = store.database.prepare("SELECT COUNT(*) FROM pragma_table_info('stickers') WHERE name = 'reward'");
-        if (reward.has_error()) return lighter::outcome_error(std::move(reward).error());
-        auto row = reward->step();
-        if (row.has_error()) return lighter::outcome_error(std::move(row).error());
-        stale = *row && reward->column_int(0) > 0;
-    }
-    if (stale) {
-        if (auto dropped = store.database.execute("ALTER TABLE stickers DROP COLUMN reward"); dropped.has_error()) {
-            return lighter::outcome_error(std::move(dropped).error());
-        }
-    }
-    bool has_purpose = false;
-    {
-        auto column = store.database.prepare("SELECT COUNT(*) FROM pragma_table_info('llm_calls') WHERE name = 'purpose'");
+    const auto has_column = [&](std::string_view table, std::string_view name) -> Result<bool> {
+        // Closed before any ALTER TABLE, which an open statement would block.
+        auto column = store.database.prepare(std::format("SELECT COUNT(*) FROM pragma_table_info('{}') WHERE name = '{}'", table, name));
         if (column.has_error()) return lighter::outcome_error(std::move(column).error());
         auto row = column->step();
         if (row.has_error()) return lighter::outcome_error(std::move(row).error());
-        has_purpose = *row && column->column_int(0) > 0;
+        return *row && column->column_int(0) > 0;
+    };
+    // Each step: (table, column, wanted, statement that makes it so).
+    // 20 drops stickers.reward, 21 adds llm_calls.purpose, 22 drops planner_turns.hint.
+    for (const auto [table, name, wanted, statement] :
+         {std::tuple{"stickers", "reward", false, "ALTER TABLE stickers DROP COLUMN reward"},
+          std::tuple{"llm_calls", "purpose", true, "ALTER TABLE llm_calls ADD COLUMN purpose TEXT NOT NULL DEFAULT ''"},
+          std::tuple{"planner_turns", "hint", false, "ALTER TABLE planner_turns DROP COLUMN hint"}}) {
+        auto present = has_column(table, name);
+        if (present.has_error()) return lighter::outcome_error(std::move(present).error());
+        if (*present == wanted) continue;
+        if (auto altered = store.database.execute(statement); altered.has_error())
+            return lighter::outcome_error(std::move(altered).error());
     }
-    if (!has_purpose) {
-        auto added = store.database.execute("ALTER TABLE llm_calls ADD COLUMN purpose TEXT NOT NULL DEFAULT ''");
-        if (added.has_error()) return lighter::outcome_error(std::move(added).error());
-    }
+    // Schema 22: the hindsight judge and the addressee prior are gone.
+    auto dropped = store.database.execute("DROP TABLE IF EXISTS addressee_labels; DROP TABLE IF EXISTS reply_effects; "
+                                          "DROP TABLE IF EXISTS addressee_models; DROP TABLE IF EXISTS feedback_progress;");
+    if (dropped.has_error()) return lighter::outcome_error(std::move(dropped).error());
     auto stamped = store.database.execute("PRAGMA user_version = " + std::to_string(k_schema_version));
     if (stamped.has_error()) return lighter::outcome_error(std::move(stamped).error());
     return store;

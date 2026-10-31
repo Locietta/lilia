@@ -19,7 +19,6 @@ std::string render_tail(const TurnTail &tail, const ChatInfo &info) {
     std::string text = "——以上是聊天记录；下面是给你的参考，不是群里的消息——\n";
     if (tail.first_new_row > 0) text += std::format("#{} 起是新消息。\n", tail.first_new_row);
     for (const auto &fact : tail.facts) text += fact + "\n";
-    if (!tail.hint.empty()) text += tail.hint + "\n";
     if (!tail.presence.empty()) text += tail.presence + "\n";
     if (!tail.reminders.empty()) text += "\n她定好的提醒（到时间会叫她；不需要了可以用 cancel_reminder 取消）：\n" + tail.reminders;
     if (!tail.known.empty()) text += "\n" + tail.known + "\n";

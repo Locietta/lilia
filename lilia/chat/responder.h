@@ -22,7 +22,6 @@
 #include <lilia/chat/session.h>
 #include <lilia/config.h>
 #include <lilia/mcp/manager.h>
-#include <lilia/feedback/feedback.h>
 #include <lilia/learn/learner.h>
 #include <lilia/memory/memory.h>
 #include <lilia/sticker/sticker.h>
@@ -182,8 +181,6 @@ struct Responder {
     std::string persona;
     /// Replaces prompts/chat.md when set (replays comparing prompts).
     std::string chat_prompt;
-    /// Hindsight judging and the addressee prior; null when off.
-    feedback::Feedback *feedback = nullptr;
     Spawn spawn;
     /// Archives media of allowed chats; null when archiving is disabled.
     archive::Archiver *archiver = nullptr;

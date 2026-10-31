@@ -851,8 +851,8 @@ def test_reply_and_reconnect(tmp_path):
 
 
 def test_probe_db(tmp_path):
-    """`lilia replay --probe-db` on a copy of stored chat: one turn per picked
-    label, and only row ids and decisions in what it prints."""
+    """`lilia replay --probe-db --labels` on a copy of stored chat: one turn per
+    picked hand label, and only row ids and decisions in what it prints."""
     model, model_state = start_model_server()
     config = tmp_path / "config.json"
     config.write_text(
@@ -876,7 +876,7 @@ def test_probe_db(tmp_path):
     database = tmp_path / "copy.db"
     # Any command that opens the database for writing creates its tables.
     subprocess.run(
-        [str(find_binary()), "feedback", "--eval", "--db", str(database)]
+        [str(find_binary()), "stickers", "--db", str(database)]
         + ["--config", str(config)],
         env=env,
         check=True,
@@ -945,23 +945,28 @@ def test_probe_db(tmp_path):
                 from_self,
             ),
         )
-    # The last says whom it was to; older labels kept only her-or-not.
-    labels = [(GROUP, 102, 0, ""), (GROUP, 103, 1, ""), (other_group, 201, 0, "other")]
-    for chat, message_id, label, addressee in labels:
-        db.execute(
-            "INSERT INTO addressee_labels (chat_type, chat_id, message_id, row_id, time, feature_version, features, label, source, "
-            "addressee) SELECT 'group', chat_id, message_id, id, time, 1, '[]', ?, 'judge', ? FROM messages "
-            "WHERE chat_id = ? AND message_id = ?",
-            (label, addressee, chat, message_id),
-        )
     db.commit()
     db.close()
+    # As addressee_label_page.py exports them; "unclear" is left out.
+    labels = tmp_path / "labels.json"
+    labels.write_text(
+        json.dumps(
+            {
+                "labels": [
+                    {"chat_id": GROUP, "message_id": 102, "to": "group"},
+                    {"chat_id": GROUP, "message_id": 103, "to": "her"},
+                    {"chat_id": other_group, "message_id": 201, "to": "other"},
+                    {"chat_id": GROUP, "message_id": 101, "to": "unclear"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
 
     try:
         ran = subprocess.run(
-            # No model is fitted in the copy: the hand-set weights either way.
             [str(find_binary()), "replay", "--probe-db", str(database), "--limit", "2"]
-            + ["--fitted-prior", "--config", str(config)],
+            + ["--labels", str(labels), "--config", str(config)],
             env=env,
             capture_output=True,
             timeout=120,
@@ -973,7 +978,7 @@ def test_probe_db(tmp_path):
     assert ran.returncode == 0, f"{stdout}\n{stderr}"
     assert not model_state["errors"], model_state["errors"]
     assert stdout.splitlines() == [
-        "PROBE chat#555 row 3 label 1: spoke target self to_her called",
+        "PROBE chat#555 row 3 label 1/her: spoke target self to_her called",
         "PROBE chat#567 row 4 label 0/other: spoke target self to_her called MISREAD",
         "SUMMARY real: to_her agreement 1/2 (misread 1 (other 1), missed_her 0), "
         "misses 0/1 on lines to her, chip-in 1/1 on other lines",

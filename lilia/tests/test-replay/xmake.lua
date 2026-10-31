@@ -1,4 +1,4 @@
-target("test-feedback")
+target("test-replay")
     set_kind("binary")
     set_group("test")
     add_files("main.cpp")

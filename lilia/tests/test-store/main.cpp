@@ -121,7 +121,7 @@ void test_file_store() {
     std::filesystem::remove_all(dir, ec);
 }
 
-/// Schema 19 and 20 databases become 21; anything older is refused.
+/// Schema 19 to 21 databases become 22; anything older is refused.
 void test_migration() {
     const auto dir = std::filesystem::temp_directory_path() /
                      ("lilia-test-migrate-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -144,7 +144,7 @@ void test_migration() {
     {
         auto db = store::Store::open(path);
         require(db.has_value(), db ? std::string() : db.error().message());
-        require(count(db->database, "PRAGMA user_version") == 21 &&
+        require(count(db->database, "PRAGMA user_version") == 22 &&
                     count(db->database, "SELECT COUNT(*) FROM pragma_table_info('stickers') WHERE name = 'reward'") == 0 &&
                     *db->sticker_by_hash("s"),
                 "schema 20 drops stickers.reward and keeps the rows");
@@ -155,9 +155,28 @@ void test_migration() {
     {
         auto db = store::Store::open(path);
         require(db.has_value(), "migrate schema 20");
-        require(count(db->database, "PRAGMA user_version") == 21 &&
+        require(count(db->database, "PRAGMA user_version") == 22 &&
                     count(db->database, "SELECT COUNT(*) FROM llm_calls WHERE purpose = ''") == 1,
                 "old calls keep empty purpose");
+        require(db->add_planner_turn({.chat = {.type = "group", .id = 1}, .tool = "reply"}).has_value(), "a turn");
+        require(
+            db->database
+                .execute("ALTER TABLE planner_turns ADD COLUMN hint TEXT NOT NULL DEFAULT ''; "
+                         "CREATE TABLE addressee_labels (id INTEGER PRIMARY KEY); CREATE TABLE reply_effects (id INTEGER PRIMARY KEY); "
+                         "CREATE TABLE addressee_models (id INTEGER PRIMARY KEY); CREATE TABLE feedback_progress (id INTEGER PRIMARY KEY); "
+                         "PRAGMA user_version = 21;")
+                .has_value(),
+            "back to schema 21");
+    }
+    {
+        auto db = store::Store::open(path);
+        require(db.has_value(), "migrate schema 21");
+        require(count(db->database, "PRAGMA user_version") == 22 &&
+                    count(db->database, "SELECT COUNT(*) FROM pragma_table_info('planner_turns') WHERE name = 'hint'") == 0 &&
+                    count(db->database, "SELECT COUNT(*) FROM planner_turns") == 1 &&
+                    count(db->database, "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('addressee_labels', 'reply_effects', "
+                                        "'addressee_models', 'feedback_progress')") == 0,
+                "schema 22 drops the hindsight tables and planner_turns.hint, keeping the turns");
         require(db->database.execute("PRAGMA user_version = 11").has_value(), "pretend schema 11");
     }
     auto old = store::Store::open(path);

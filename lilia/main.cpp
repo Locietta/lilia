@@ -46,7 +46,7 @@ void print_usage(FILE *output) {
                "       lilia replay <chat.jsonl> [--config <path>] [--persona <persona.md>] [--habits <lilia.db>]\n"
                "                    [--stickers <lilia.db>] [--continue-at <line> [--free]]\n"
                "       lilia replay <probes.jsonl> --probe [--repeat <n>] [--chat-prompt <chat.md>] [--config <path>]\n"
-               "       lilia replay --probe-db <copy.db> [--fitted-prior] [--repeat <n>] [--limit <n>] [--chat-prompt <chat.md>]\n"
+               "       lilia replay --probe-db <copy.db> --labels <labels.json> [--repeat <n>] [--limit <n>] [--chat-prompt <chat.md>]\n"
                "                    [--config <path>]\n"
                "       lilia learn <chat.jsonl> [--config <path>]\n"
                "       lilia learn-history [--group <id>]... [--count <n>] [--config <path>]\n"
@@ -58,8 +58,6 @@ void print_usage(FILE *output) {
                "       lilia web-search <query> [--config <path>]\n"
                "       lilia stickers --db <copy.db> [--retag [--gifs] [--prompt <sticker.md>] [--limit <n>]]\n"
                "                      [--apply-from <retagged.db>] [--learn-usage] [--forget-group <id>] [--config <path>]\n"
-               "       lilia feedback [--backfill [--days <n>]] [--eval] [--report [--days <n>]] [--import-manual <labels.json>]\n"
-               "                      [--db <lilia.db>] [--config <path>]\n"
                "       lilia --version | --help\n",
                output);
 }
@@ -386,233 +384,6 @@ Task<int> run_stickers(const Config &config, std::optional<std::filesystem::path
     co_return failed == todo.size() && !todo.empty() ? 1 : 0;
 }
 
-/// `lilia feedback`: hindsight judging of stored history, the addressee
-/// models' evaluation, a report of how her replies went down, and hand
-/// labels. Works on the given database.
-struct FeedbackTool {
-    bool backfill = false;
-    i64 days = 14;
-    bool eval = false;
-    bool report = false;
-    std::optional<std::filesystem::path> import_manual;
-};
-
-double auc(const std::vector<std::pair<double, double>> &scored) {
-    // Probability that a random positive outranks a random negative.
-    double positives = 0;
-    double negatives = 0;
-    double wins = 0;
-    for (const auto &[p, label] : scored) (label > 0.5 ? positives : negatives) += 1;
-    for (const auto &[p, label] : scored) {
-        if (label < 0.5) continue;
-        for (const auto &[q, other] : scored) {
-            if (other > 0.5) continue;
-            wins += p > q ? 1 : p == q ? 0.5 : 0;
-        }
-    }
-    return positives > 0 && negatives > 0 ? wins / (positives * negatives) : 0;
-}
-
-Task<int> run_feedback(const Config &config, std::optional<std::filesystem::path> explicit_database, std::filesystem::path live,
-                       FeedbackTool tool) {
-    if ((tool.backfill || tool.import_manual) && !explicit_database) {
-        log::error("lilia feedback --backfill/--import-manual write: name the database with --db");
-        co_return 2;
-    }
-    auto store = store::Store::open(explicit_database.value_or(live));
-    if (store.has_error()) {
-        log::error("{}", store.error().message());
-        co_return 1;
-    }
-    const i64 now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-    lighter::TaskGroup tasks(lighter::EventLoop::current());
-    feedback::Feedback feedback(config.feedback, config.chat, *store, make_judge(config.model),
-                                [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
-    feedback.judge_model_name = config.model.helper();
-    feedback.load();
-    const i64 self_id = self_id_of(*store, config.chat.groups);
-
-    if (tool.import_manual) {
-        std::ifstream file(*tool.import_manual, std::ios::binary);
-        std::stringstream text;
-        text << file.rdbuf();
-        struct ManualLabel {
-            i64 chat_id = 0;
-            i64 message_id = 0;
-            std::string to;      ///< her, other, group, self or unclear (skipped)
-            bool to_her = false; ///< older pages: only her or not
-        };
-        struct ManualLabels {
-            std::vector<ManualLabel> labels;
-        } manual;
-        if (!file || glz::read<glz::opts{.null_terminated = false, .error_on_unknown_keys = false}>(manual, text.str())) {
-            log::error("cannot read labels from {}", tool.import_manual->string());
-            co_return 1;
-        }
-        // The judge's labels first: hand labels replace them.
-        std::map<std::pair<i64, i64>, store::AddresseeLabel> judged;
-        if (auto existing = store->addressee_labels(0, "judge"); existing.has_value()) {
-            for (auto &label : *existing) judged[{label.chat.id, label.message_id}] = std::move(label);
-        }
-        usize stored = 0;
-        usize compared = 0;
-        usize agreed = 0;
-        usize compared_kinds = 0;
-        usize agreed_kinds = 0;
-        for (const auto &label : manual.labels) {
-            const store::ChatKey chat{.type = "group", .id = label.chat_id};
-            if (label.to == "unclear") continue;
-            const bool to_her = label.to.empty() ? label.to_her : label.to == "her";
-            if (const auto it = judged.find({label.chat_id, label.message_id}); it != judged.end()) {
-                ++compared;
-                agreed += it->second.label == to_her;
-                if (!label.to.empty() && !it->second.addressee.empty()) {
-                    ++compared_kinds;
-                    agreed_kinds += it->second.addressee == label.to;
-                }
-            }
-            auto message = store->message(chat, label.message_id);
-            if (!message.has_value() || !*message) continue;
-            auto rows = store->messages_before(chat, (*message)->row_id, 40);
-            if (!rows.has_value()) continue;
-            rows->push_back(**message);
-            const auto lookup = [&](i64 id) -> std::optional<store::StoredMessage> {
-                auto found = store->message(chat, id);
-                return found.has_value() && *found ? std::optional<store::StoredMessage>(**found) : std::nullopt;
-            };
-            const auto name_of = [&](i64 user) {
-                auto name = store->sender_name(chat, user);
-                return name.has_value() ? *name : std::string();
-            };
-            std::vector<chat::LineEdges> edges;
-            for (const auto &row : *rows)
-                edges.push_back(chat::line_edges(row, self_id, config.chat.name, config.chat.aliases, lookup, name_of));
-            const auto x = chat::line_features(*rows, edges, rows->size() - 1);
-            const std::vector<double> values(x.begin(), x.end());
-            std::ignore = store->add_addressee_label({.chat = chat,
-                                                      .message_id = label.message_id,
-                                                      .row_id = (*message)->row_id,
-                                                      .time = (*message)->time,
-                                                      .feature_version = chat::k_feature_version,
-                                                      .features = glz::write_json(values).value_or("[]"),
-                                                      .label = to_her,
-                                                      .source = "manual",
-                                                      .prior = feedback::predict(feedback.model_for(chat), x),
-                                                      .addressee = label.to});
-            ++stored;
-        }
-        std::printf("stored %zu hand labels; the judge had labelled %zu of them and agreed on %zu (her or not)", stored, compared, agreed);
-        if (compared_kinds > 0) std::printf(", on whom %zu of %zu", agreed_kinds, compared_kinds);
-        std::printf("\n");
-        co_return 0;
-    }
-
-    if (tool.backfill) {
-        if (self_id == 0) log::warn("her QQ id is unknown (she never spoke): lines that @ her are not recognised");
-        for (const auto group : config.chat.groups) {
-            const store::ChatKey chat{.type = "group", .id = group};
-            // Start where the period begins, unless judging already got further.
-            auto through = store->feedback_progress(chat);
-            i64 start = through.has_value() ? *through : 0;
-            i64 cursor = 0;
-            for (;;) {
-                auto page = store->messages_after(chat, cursor, 500);
-                if (!page.has_value() || page->empty()) break;
-                const auto first_recent =
-                    std::ranges::find_if(*page, [&](const auto &row) { return row.time >= now - tool.days * 86'400; });
-                if (first_recent != page->end()) {
-                    start = std::max(start, first_recent == page->begin() ? cursor : (first_recent - 1)->row_id);
-                    break;
-                }
-                cursor = page->back().row_id;
-            }
-            std::ignore = store->set_feedback_progress(chat, start);
-            usize windows = 0;
-            while (co_await feedback.judge(chat, self_id, std::max<usize>(config.feedback.judge_window_lines, 1))) ++windows;
-            std::printf("group %lld: %zu windows judged\n", static_cast<long long>(group), windows);
-        }
-        feedback.refit();
-    }
-
-    if (tool.eval) {
-        auto labels = store->addressee_labels(chat::k_feature_version);
-        if (!labels.has_value() || labels->size() < 10) {
-            std::printf("too few labels (%zu)\n", labels.has_value() ? labels->size() : 0);
-            co_return 0;
-        }
-        const auto samples = feedback::samples_of(*labels);
-        // Earlier labels train, later ones test; fitted as a refit would,
-        // gates and all, and once more without the gates.
-        const usize cut = samples.size() * 7 / 10;
-        const std::span<const feedback::LabelledSample> train(samples.data(), cut);
-        const auto production = feedback::fit_models(train, config.feedback);
-        auto no_gates = config.feedback;
-        no_gates.min_rows_global = no_gates.min_rows_group = no_gates.min_positives = 0;
-        const auto ungated = feedback::fit_models(train, no_gates);
-        const auto bootstrap = feedback::bootstrap_weights();
-        const auto score = [&](std::string_view name, const auto &weights_for) {
-            std::vector<feedback::Sample> test;
-            std::vector<std::pair<double, double>> scored;
-            double brier = 0;
-            for (usize i = cut; i < samples.size(); ++i) {
-                const auto &weights = weights_for(samples[i].first);
-                const double p = feedback::predict(weights, samples[i].second.x);
-                scored.emplace_back(p, samples[i].second.label);
-                brier += (p - samples[i].second.label) * (p - samples[i].second.label);
-                test.push_back(samples[i].second);
-            }
-            double loss = 0;
-            for (usize i = 0; i < test.size(); ++i) {
-                const double p = std::clamp(scored[i].first, 1e-9, 1 - 1e-9);
-                loss -= test[i].label * std::log(p) + (1 - test[i].label) * std::log(1 - p);
-            }
-            std::printf("%-18s log loss %.3f  Brier %.3f  AUC %.3f\n", std::string(name).c_str(), loss / static_cast<double>(test.size()),
-                        brier / static_cast<double>(test.size()), auc(scored));
-        };
-        usize positives = 0;
-        for (const auto &[chat, sample] : samples) positives += sample.label > 0.5;
-        std::printf("%zu labels (%zu to her); train %zu, test %zu\n", samples.size(), positives, cut, samples.size() - cut);
-        const auto gated = [](const feedback::FittedModel &model) { return model.fitted ? "fitted" : "not fitted"; };
-        std::printf("on the training labels, a refit (min_rows_global %zu, min_rows_group %zu, min_positives %zu) would leave:\n",
-                    config.feedback.min_rows_global, config.feedback.min_rows_group, config.feedback.min_positives);
-        std::printf("  global: %s (%zu rows, %zu to her)\n", gated(production.global), production.global.rows, production.global.positives);
-        for (const auto &[chat, model] : production.groups) {
-            std::printf("  %s %lld: %s (%zu rows, %zu to her)\n", chat.type.c_str(), static_cast<long long>(chat.id), gated(model),
-                        model.rows, model.positives);
-        }
-        score("bootstrap", [&](const store::ChatKey &) -> const feedback::Weights & { return bootstrap; });
-        // What she would use: a group's own model, else the global one, else bootstrap.
-        score("production", [&](const store::ChatKey &chat) -> const feedback::Weights & { return production.model_for(chat); });
-        score("ungated global", [&](const store::ChatKey &) -> const feedback::Weights & { return ungated.global.weights; });
-        score("ungated per group", [&](const store::ChatKey &chat) -> const feedback::Weights & { return ungated.model_for(chat); });
-    }
-
-    if (tool.report) {
-        for (const auto group : config.chat.groups) {
-            const store::ChatKey chat{.type = "group", .id = group};
-            auto effects = store->reply_effects(chat, now - tool.days * 86'400);
-            if (!effects.has_value() || effects->empty()) continue;
-            usize misreads = 0;
-            usize intrusions = 0;
-            double reward = 0;
-            std::map<std::string, usize> stances;
-            for (const auto &effect : *effects) {
-                misreads += effect.for_her == "no" && (effect.to_her == "called" || effect.to_her == "likely");
-                intrusions += effect.contribution == "intrusion" || effect.contribution == "wrong_push";
-                reward += effect.reward;
-                ++stances[effect.stance];
-            }
-            std::string mix;
-            for (const auto &[stance, count] : stances) mix += std::format(" {} {}", stance, count);
-            std::printf("group %lld: %zu messages judged; misread %zu, intrusion or wrong push %zu, mean reward %.2f;%s\n",
-                        static_cast<long long>(group), effects->size(), misreads, intrusions, reward / static_cast<double>(effects->size()),
-                        mix.c_str());
-        }
-    }
-    co_await tasks.join();
-    co_return 0;
-}
-
 /// `lilia web-search <query>`: asks every configured search engine (each,
 /// not just until one answers) and prints what it found and how fast.
 Task<int> run_web_search(const Config &config, std::string query) {
@@ -727,14 +498,6 @@ Task<int> run_app(const Config &config) {
         collector.background_budget = config.learning.daily_token_budget;
         responder.stickers = &collector;
     }
-    feedback::Feedback feedback(config.feedback, config.chat, *store, make_judge(config.model),
-                                [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
-    // Always attached: the addressee prior needs no model calls; judging (and
-    // so fitting) only runs with feedback.enabled.
-    feedback.judge_model_name = config.model.helper();
-    feedback.background_budget = config.learning.daily_token_budget;
-    feedback.load();
-    responder.feedback = &feedback;
     retrieval::Retriever retriever(config.memory, *store);
     memory::Memory memory(config.memory, config.chat.name, config.chat.utc_offset_minutes, *store, retriever);
     if (config.memory.enabled) {
@@ -777,7 +540,6 @@ int main(int argc, char **argv) {
     usize probe_repeat = 1;
     std::optional<std::filesystem::path> probe_db;
     usize probe_limit = 0;
-    bool fitted_prior = false;
     std::optional<std::filesystem::path> learn_log;
     bool learn_history = false;
     std::vector<i64> history_groups;
@@ -797,8 +559,6 @@ int main(int argc, char **argv) {
     std::optional<std::filesystem::path> labels_path;
     bool sticker_tool = false;
     StickerTool stickers;
-    bool feedback_tool = false;
-    FeedbackTool feedback_options;
     int first = 1;
     if (argc > 1 && std::string_view(argv[1]) == "replay") {
         // `--probe-db` probes stored chat instead of a log.
@@ -823,9 +583,6 @@ int main(int argc, char **argv) {
     } else if (argc > 2 && std::string_view(argv[1]) == "web-search") {
         web_query = argv[2];
         first = 3;
-    } else if (argc > 1 && std::string_view(argv[1]) == "feedback") {
-        feedback_tool = true;
-        first = 2;
     } else if (argc > 1 && std::string_view(argv[1]) == "stickers") {
         sticker_tool = true;
         first = 2;
@@ -858,8 +615,6 @@ int main(int argc, char **argv) {
             probe = true;
         } else if (arg == "--probe-db" && replay && !replay_log && i + 1 < argc) {
             probe_db = argv[++i];
-        } else if (arg == "--fitted-prior" && replay && !replay_log) {
-            fitted_prior = true;
         } else if (arg == "--limit" && replay && !replay_log && i + 1 < argc) {
             probe_limit = static_cast<usize>(std::max(1, std::atoi(argv[++i])));
         } else if (arg == "--chat-prompt" && replay && i + 1 < argc) {
@@ -872,20 +627,10 @@ int main(int argc, char **argv) {
             free_turn = true;
         } else if (arg == "--query" && retrieval_check && i + 1 < argc) {
             queries.emplace_back(argv[++i]);
-        } else if (arg == "--db" && (retrieval_check || sticker_tool || feedback_tool) && i + 1 < argc) {
+        } else if (arg == "--db" && (retrieval_check || sticker_tool) && i + 1 < argc) {
             database_path = argv[++i];
-        } else if (arg == "--labels" && retrieval_check && i + 1 < argc) {
+        } else if (arg == "--labels" && (retrieval_check || (replay && !replay_log)) && i + 1 < argc) {
             labels_path = argv[++i];
-        } else if (arg == "--backfill" && feedback_tool) {
-            feedback_options.backfill = true;
-        } else if (arg == "--days" && feedback_tool && i + 1 < argc) {
-            feedback_options.days = std::max(1, std::atoi(argv[++i]));
-        } else if (arg == "--eval" && feedback_tool) {
-            feedback_options.eval = true;
-        } else if (arg == "--report" && feedback_tool) {
-            feedback_options.report = true;
-        } else if (arg == "--import-manual" && feedback_tool && i + 1 < argc) {
-            feedback_options.import_manual = argv[++i];
         } else if (arg == "--retag" && sticker_tool) {
             stickers.retag = true;
         } else if (arg == "--gifs" && sticker_tool) {
@@ -930,16 +675,14 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    if (replay && !replay_log && !probe_db) {
+    if (replay && !replay_log && (!probe_db || !labels_path)) {
         print_usage(stderr);
         return 2;
     }
 
     const auto path = config_path.value_or(default_config_path());
     // Listing learned expressions reads the database only; no keys needed.
-    auto config = load_config(path, !(list_expressions || jargon || (sticker_tool && !stickers.retag && !stickers.learn_usage) ||
-                                      (feedback_tool && !feedback_options.backfill)) ||
-                                        review);
+    auto config = load_config(path, !(list_expressions || jargon || (sticker_tool && !stickers.retag && !stickers.learn_usage)) || review);
     if (config.has_error()) {
         log::error("{}: {}", path.string(), config.error().message());
         return 1;
@@ -962,7 +705,7 @@ int main(int argc, char **argv) {
     // fall through to it (a tool run with the live config would join the
     // groups and migrate the live database).
     const bool subcommand = argc > 1 && !std::string_view(argv[1]).starts_with('-');
-    const bool tool = replay || learn_log || learn_history || review || retrieval_check || web_query || sticker_tool || feedback_tool;
+    const bool tool = replay || learn_log || learn_history || review || retrieval_check || web_query || sticker_tool;
     if (subcommand && !tool) {
         log::error("unhandled subcommand {}", argv[1]);
         return 2;
@@ -975,7 +718,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     auto app = lighter::with_token(
-        probe_db            ? run_db_probes(*config, *probe_db, persona_path, probe_repeat, probe_limit, chat_prompt, fitted_prior) :
+        probe_db            ? run_db_probes(*config, *probe_db, *labels_path, persona_path, probe_repeat, probe_limit, chat_prompt) :
         replay_log && probe ? run_probes(*config, *replay_log, persona_path, probe_repeat, chat_prompt) :
         replay_log          ? run_replay(*config, *replay_log, persona_path, habits_db, stickers_db, continue_at, !free_turn) :
         learn_log           ? run_learn(*config, *learn_log) :
@@ -984,7 +727,6 @@ int main(int argc, char **argv) {
         retrieval_check     ? run_retrieval(*config, database_path.value_or(database), queries, labels_path) :
         web_query           ? run_web_search(*config, *web_query) :
         sticker_tool        ? run_stickers(*config, database_path, stickers) :
-        feedback_tool       ? run_feedback(*config, database_path, database, feedback_options) :
                               run_app(*config),
         interrupts->token());
     loop.schedule(app);

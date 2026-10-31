@@ -22,7 +22,7 @@ target("lilia-core")
     add_files("data/jieba/*.txt")
     -- pypinyin readings, for chat/typos.cpp
     add_files("data/pinyin/*.txt")
-    add_files("calls.cpp", "config.cpp", "replay.cpp", "archive/*.cpp", "chat/*.cpp", "chat/tools/*.cpp", "feedback/*.cpp", "image/*.cpp", "learn/*.cpp", "memory/*.cpp", "mcp/*.cpp", "net/*.cpp", "onebot/*.cpp", "provider/*.cpp", "provider/detail/*.cpp", "retrieval/*.cpp", "search/*.cpp", "sticker/*.cpp", "store/*.cpp", "tools/*.cpp")
+    add_files("calls.cpp", "config.cpp", "replay.cpp", "archive/*.cpp", "chat/*.cpp", "chat/tools/*.cpp", "image/*.cpp", "learn/*.cpp", "memory/*.cpp", "mcp/*.cpp", "net/*.cpp", "onebot/*.cpp", "provider/*.cpp", "provider/detail/*.cpp", "retrieval/*.cpp", "search/*.cpp", "sticker/*.cpp", "store/*.cpp", "tools/*.cpp")
     add_packages("lighter", {public = true})
     add_packages("sqlite3", "stb")
     add_packages("ngcpp-proxy", {public = true})

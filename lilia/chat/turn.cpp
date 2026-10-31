@@ -45,9 +45,6 @@ constexpr usize k_spoken_habits = 5;
 
 constexpr std::string_view k_speaker_role = "你在 QQ 聊天里就是{name}（下面说的「她」就是你）：每次决定她接下来要不要说话、回应哪条消息；"
                                             "要说话，就由你写出她要发的话。";
-/// What the model is told about the addressee hint, when hints are on.
-constexpr std::string_view k_hint_rule =
-    "- 「像是在对她说」的估计是根据这个群以往的情况算出来的，只是参考；和聊天内容不一致时，以聊天内容为准。\n";
 /// A round's analysis as logged in planner_turns.
 constexpr usize k_logged_analysis_bytes = 400;
 
@@ -242,7 +239,6 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                                  {{"name", settings.name},
                                   {"role", role},
                                   {"reply_rules", reply_rules},
-                                  {"hint_rule", feedback && config.feedback.hint ? std::string_view(k_hint_rule) : std::string_view()},
                                   {"persona", persona},
                                   {"memory_rule", rule},
                                   {"search_rule", search_rule(config.model.web_search)},
@@ -441,10 +437,6 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         if (auto pending = store.pending_reminders(chat); pending.has_value())
             tail.reminders = render_reminders(*pending, settings.utc_offset_minutes);
         tail.now = now();
-        // The addressee prior: shown as a hint when on, always logged.
-        const auto hint =
-            feedback && chat.type == "group" ? feedback->hints(chat, rows, edges, tail.first_new_row) : feedback::Feedback::Hint{};
-        tail.hint = hint.shown;
         const i64 shown = rows.back().row_id;
         const auto earlier = memory ? memory->earlier(chat) : std::string();
         const auto pictures = pictures_of(store, config.data_dir, rows, picture_cache);
@@ -483,8 +475,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                                                   .target_message_id = plan.target,
                                                   .to_her = plan.to_her,
                                                   .analysis = first_bytes(analysis, k_logged_analysis_bytes),
-                                                  .reason = plan.reason,
-                                                  .hint = hint.logged});
+                                                  .reason = plan.reason});
             return logged.has_value() ? *logged : i64{0};
         };
         // The round stays in the history with a result for each call.
