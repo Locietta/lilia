@@ -77,7 +77,7 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       `recall_own_message(target)` (`delete_msg` on her own line, marking the
       stored row recalled), `wait(seconds)`, `poke(target)`,
       `search_history(query)`, `look_up_person(target)` (the facts she noted
-      about whoever wrote it), `search_web(query)`, `inspect_self()`,
+      about herself or whoever wrote the target line), `search_web(query)`, `inspect_self()`,
       `remember`, `update_fact`, `forget_fact`,
       `search_onebot_actions(query)` and `query_onebot_action(action, params)`
       (two-stage read-only OneBot gateway whose group/message queries stay in
@@ -105,10 +105,11 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       and decides whether to join or poke back.
     - Per round only a tail changes: the first new line, facts about the new
       lines (a poke, her name in a line that does not @ or quote her, 复读),
-      presence, self notes, slang (MaiBot's matcher, first sentence of each
-      meaning), recall, the time. Whom a line @s or quotes is on the line itself and is
-      not repeated. Caller facts are prefetched; `look_up_person` reads facts
-      about people on request.
+      presence, counts of visible facts about the caller and herself, slang
+      (MaiBot's matcher, first sentence of each meaning), a short recall cue,
+      and the time. Whom a line @s or quotes is on the line itself and is not
+      repeated. `look_up_person` reads the facts on request, including her own
+      with target `self`; `search_history` can follow a recall cue (2026-10-31).
       Each rendered request logs the tail's byte counts by section and in total,
       without logging its contents (2026-10-31).
     - `inspect_self` reads a timestamped snapshot of this chat's recent
@@ -164,8 +165,8 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       her own rounds about those lines (`render_rounds`: analysis and
       results), which only she knows, and keeps her stances and promises as
       hers, so she can still stand by what she said once it scrolls out. The newest 3 lead the model's log, in
-      the cached part (10 until 2026-10-31); older ones come back through
-      recall or `search_history`. MaiBot shows
+      the cached part (10 until 2026-10-31); recall can point to an older one,
+      and `search_history` can read it. MaiBot shows
       none of them, only the one recalled (a cue above 0.8 against the last
       12 lines); showing the newest is lilia's choice.
     - Limits: 16 rounds per turn, 3 waits in a row (MaiBot's), 3 replies per
@@ -184,7 +185,7 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       the end of the turn.
   - One chat model runs the agent loop and writes `reply.text` itself.
     Its prompt includes `persona.md`, `voice.md` and `reply_text.md`.
-    The tail carries five retrieved expressions, caller facts, jargon and memory.
+    The tail carries five retrieved expressions, jargon and hints to memory.
     `find_expressions` retrieves more on demand; expression learning continues.
     Delivery cleanup and limits apply to tool text; an empty result gets a
     receipt asking her to write again. Replay's forced reply uses the same model.
@@ -290,8 +291,8 @@ Model calls (2026-10-11):
 - A model model that is rate limited, or fails twice in a row, rests for 10
   minutes; its fallbacks answer meanwhile instead of each call first waiting
   out the deadline.
-- Independent steps run side by side: the summary recall and her self notes
-  before the model loop.
+- Independent steps run side by side: the summary recall and expression
+  retrieval before the model loop.
 - `chat.daily_token_budget` counts only calls made for chats.
   `learning.daily_token_budget` (rolling 24 h) holds back learning batches;
   learning from busy groups can no longer silence her.
@@ -472,11 +473,11 @@ asks every configured engine and prints what each found.
      rule in replay before adding it.
    - No anti-loop guard: MaiBot replaces an analysis over 90% like the
      previous one with a reflection prompt.
-   - People reach the model through `look_up_person` and caller facts through
-     `Memory::person_notes` (resolved 2026-10-17: semantic retrieval of older
-     facts when over `facts_per_person`, explicit memory tools own writes, and
-     private-chat facts are kept out of groups). MaiBot (with A_Memorix) shows sectioned
-     profiles of up to 3 people per round.
+   - People and self facts reach the model through `look_up_person` (since
+     2026-10-31, the tail hints at counts instead). `Memory::person_notes`
+     retrieves older facts semantically when over `facts_per_person`, explicit
+     memory tools own writes, and private-chat facts are kept out of groups.
+     MaiBot (with A_Memorix) shows sectioned profiles of up to 3 people per round.
    - Smaller: both `@` mentions (`at`) and quoting (`quote`) on `reply` are
      opt-in (2026-10-26; previously she could not `@` anyone), where MaiBot
      quotes by default (its hint says for older targets). She can also react

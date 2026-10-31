@@ -21,6 +21,8 @@ bool shares_scope(const store::ChatKey &a, const store::ChatKey &b) {
     return a == b;
 }
 
+bool visible_in(const store::PersonFact &fact, const store::ChatKey &chat) { return fact.chat.type != "private" || fact.chat == chat; }
+
 } // namespace
 
 std::string render_facts(const std::vector<store::PersonFact> &facts, bool with_ids) {
@@ -64,11 +66,17 @@ Task<bool> Memory::remember(store::PersonFact fact, bool replace) {
     co_return true;
 }
 
+usize Memory::visible_fact_count(i64 person_id, const store::ChatKey &chat) {
+    auto facts = store.facts(person_id, 0);
+    if (facts.has_error()) return 0;
+    return static_cast<usize>(std::ranges::count_if(*facts, [&](const store::PersonFact &fact) { return visible_in(fact, chat); }));
+}
+
 Task<std::string> Memory::self_notes(i64 self_id, store::ChatKey chat, std::string context, usize limit) {
     auto facts = store.facts(self_id, 0); // newest first
     if (facts.has_error() || facts->empty()) co_return std::string();
 
-    std::erase_if(*facts, [&](const store::PersonFact &fact) { return fact.chat.type == "private" && fact.chat != chat; });
+    std::erase_if(*facts, [&](const store::PersonFact &fact) { return !visible_in(fact, chat); });
     if (facts->empty()) co_return std::string();
 
     std::vector<usize> picked;
@@ -99,7 +107,7 @@ Task<std::string> Memory::person_notes(i64 person_id, store::ChatKey chat, std::
     auto facts = store.facts(person_id, 0); // newest first
     if (facts.has_error() || facts->empty() || limit == 0) co_return std::string();
 
-    std::erase_if(*facts, [&](const store::PersonFact &fact) { return fact.chat.type == "private" && fact.chat != chat; });
+    std::erase_if(*facts, [&](const store::PersonFact &fact) { return !visible_in(fact, chat); });
     if (facts->empty()) co_return std::string();
 
     const bool with_ids = !context.empty();

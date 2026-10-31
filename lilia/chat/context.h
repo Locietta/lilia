@@ -27,7 +27,8 @@ enum struct ReplyStyle {
 /// The model's decision for one turn.
 struct Plan {
     bool reply = false;
-    i64 target = 0; ///< message id lilia answers
+    i64 target = 0;           ///< message id lilia answers
+    bool self_target = false; ///< look_up_person targets her rather than a row
     /// Whether the target was said to her: "called" (@, quote, her name),
     /// "likely", "group" (to everyone; she answers as one of them), "unsure"
     /// or "no" (to someone else, or to no one; she chips in); empty: not given.

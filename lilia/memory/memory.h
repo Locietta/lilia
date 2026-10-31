@@ -64,6 +64,15 @@ struct SummaryResult {
     std::vector<std::string> cues;
 };
 
+/// A recalled summary's start time and its first cue (at most 20 code points).
+struct RecallCue {
+    i64 start_time = 0;
+    std::string cue;
+};
+
+/// A short, local-time pointer to a recalled summary for the turn tail.
+std::string render_recall_hint(const RecallCue &recall, i32 utc_offset_minutes);
+
 /// `previous` (oldest first) are shown for context only; `rounds` are her own
 /// thoughts and actions about the lines (chat::render_rounds), when given;
 /// `pictures` are the lines' pictures in order (models see photos themselves).
@@ -100,6 +109,9 @@ struct Memory {
     /// "还没看" becomes "看完了").
     lighter::Task<bool> remember(store::PersonFact fact, bool replace = false);
 
+    /// Number of this person's facts visible in `chat`, without retrieval.
+    usize visible_fact_count(i64 person_id, const store::ChatKey &chat);
+
     /// What she has said about herself (facts stored under `self_id`) that can
     /// be shown in `chat` (private-chat facts stay in their own private chat) and
     /// bear on `context`: the `limit` closest plus the newest few, oldest
@@ -122,9 +134,9 @@ struct Memory {
     /// "[MM-DD HH:MM 至 MM-DD HH:MM] summary" line each; empty when none.
     std::string earlier(const store::ChatKey &chat, usize count = k_earlier_summaries);
 
-    /// A window summary whose cues match the last few messages of `log` well
-    /// enough, among the older ones earlier() leaves out; empty when none does.
-    lighter::Task<std::string> recall(store::ChatKey chat, std::vector<store::StoredMessage> log);
+    /// A cue for a window summary matching the last few messages of `log`,
+    /// among the older ones earlier() leaves out; nullopt when none matches.
+    lighter::Task<std::optional<RecallCue>> recall(store::ChatKey chat, std::vector<store::StoredMessage> log);
 
     std::move_only_function<i64()> now;
     const MemoryConfig &config;

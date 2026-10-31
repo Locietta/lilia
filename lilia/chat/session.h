@@ -43,14 +43,13 @@ struct TurnTail {
     i64 first_new_row = 0;          ///< 0: nothing new since it last looked
     std::vector<std::string> facts; ///< "#18345 提到了她的名字", a poke, 复读
     std::string presence;           ///< just woke up, was busy, back online
-    std::string self_notes;         ///< what she said about herself before
-    std::string jargon;             ///< slang in the recent lines
-    std::string recall;             ///< an older window summary the chat brings back
     std::string reminders;          ///< her pending reminders here (render_reminders)
-    /// When the model writes her replies: learned expressions that fit the
-    /// recent lines ("当X时，可以Y"), and what she knows about whoever called her.
+    std::string caller_hint;        ///< count of facts about whoever called her
+    std::string self_hint;          ///< count of her own visible facts
+    /// Learned expressions that fit the recent lines ("当X时，可以Y").
     std::vector<std::string> habits;
-    std::string known;
+    std::string jargon;      ///< slang in the recent lines
+    std::string recall_hint; ///< pointer to an older matching window summary
     i64 now = 0;
     i32 utc_offset_minutes = 480;
 };

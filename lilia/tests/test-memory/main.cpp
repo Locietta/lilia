@@ -299,6 +299,10 @@ Task<> test_fact_privacy() {
     };
     for (const auto &fact : self_facts) require(db->add_fact(fact).has_value(), "add a self fact");
 
+    require(memory.visible_fact_count(self_id, self_group) == 6 && memory.visible_fact_count(self_id, self_private_a) == 7 &&
+                memory.visible_fact_count(self_id, self_private_b) == 7 && memory.visible_fact_count(9999, self_group) == 0,
+            "fact counts use the same private-chat visibility as lookups");
+
     const auto notes_group = co_await memory.self_notes(self_id, self_group, "芒果", 4);
     require(notes_group.contains("在芒果园散步"), "the group sees the newest public self fact: " + notes_group);
     require(notes_group.contains("在芒果摊打过工"), "the group sees a relevant older public self fact: " + notes_group);
@@ -390,7 +394,7 @@ Task<> test_memory() {
     require(memory.earlier(chat).contains("阿紫说周末去成都"), "the newest lead the planner's log");
     std::vector<store::StoredMessage> recent{{.chat = chat, .sender_name = "老王", .text = "成都好玩吗", .row_id = 20},
                                              {.chat = chat, .sender_name = "阿紫", .text = "还行", .row_id = 21}};
-    require((co_await memory.recall(chat, recent)).empty(), "one the planner already sees is not recalled");
+    require(!(co_await memory.recall(chat, recent)), "one the planner already sees is not recalled");
     for (usize i = 0; i < memory::k_earlier_summaries; ++i) {
         const auto row = static_cast<i64>(8 + i);
         require(db->add_message({.chat = chat, .message_id = row, .sender_id = 7, .sender_name = "老王", .time = 1000 + row, .text = "早"})
@@ -400,9 +404,44 @@ Task<> test_memory() {
     }
     const auto shown = memory.earlier(chat);
     require(!shown.contains("成都") && shown.contains("闲聊"), "only the newest few are shown: " + shown);
-    require((co_await memory.recall(chat, recent)).contains("阿紫说周末去成都"), "an older one is recalled by its cue");
+    const auto recalled = co_await memory.recall(chat, recent);
+    require(recalled && recalled->cue == "聊到成都" && recalled->start_time == 1003, "an older one is recalled by its first cue");
+    require(memory::render_recall_hint(*recalled, 480) == "可能有关的旧聊天：01-01 早上「聊到成都」（search_history 可查）。",
+            "recall renders a local date, period and cue");
     recent[0].text = "今天吃什么";
-    require((co_await memory.recall(chat, recent)).empty(), "nothing alike, nothing recalled");
+    require(!(co_await memory.recall(chat, recent)), "nothing alike, nothing recalled");
+
+    // A long first cue and a no-cue summary both stop at 20 code points,
+    // including a four-byte character, without changing recall selection.
+    for (const bool has_cue : {true, false}) {
+        const store::ChatKey cue_chat{.type = "group", .id = has_cue ? 12 : 13};
+        const std::string prefix = "芒果12345678901234567😀";
+        require(db->add_summary({.chat = cue_chat,
+                                 .first_row = 1,
+                                 .last_row = 1,
+                                 .start_time = 1'791'032'700,
+                                 .summary = has_cue ? "芒果的完整摘要不会放进提示" : prefix + "后面的摘要",
+                                 .cues = has_cue ? prefix + "后面的线索\n第二条" : "",
+                                 .kind = std::string(store::k_window_summary)})
+                    .has_value(),
+                "add an old matching window summary");
+        for (i64 row = 2; row <= 4; ++row)
+            require(db->add_summary({.chat = cue_chat,
+                                     .first_row = row,
+                                     .last_row = row,
+                                     .summary = "闲聊",
+                                     .kind = std::string(store::k_window_summary)})
+                        .has_value(),
+                    "add a newer window summary");
+        const std::vector<store::StoredMessage> cue_recent{{.chat = cue_chat, .sender_name = "甲", .text = "芒果", .row_id = 5}};
+        const auto cue = co_await memory.recall(cue_chat, cue_recent);
+        require(cue && cue->cue == prefix, "recall truncates the first cue or summary at 20 code points");
+        require(memory::render_recall_hint(*cue, 480) == std::format("可能有关的旧聊天：10-03 晚上「{}」（search_history 可查）。", prefix),
+                "the pointer uses the summary's local start date and period");
+        auto visible = cue_recent;
+        visible.front().row_id = 2;
+        require(!(co_await memory.recall(cue_chat, visible)), "summaries in the visible window are excluded before recall");
+    }
 
     // Facts: a rephrased duplicate is kept out, or replaces the old one.
     store::PersonFact fact{.person_id = 7, .fact = "TA对芒果过敏", .quote = "芒果", .chat = chat, .time = 10};

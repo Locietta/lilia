@@ -948,8 +948,8 @@ Task<> test_window_waits_for_its_summary() {
     co_await tasks.join();
 }
 
-/// The model owns long-term memory: remember her own facts and a person's,
-/// then correct and forget them by the ids the tail shows.
+/// The model owns long-term memory: it looks up fact ids before correcting or
+/// forgetting her own facts and a person's.
 Task<> test_memory_tools() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
@@ -984,15 +984,19 @@ Task<> test_memory_tools() {
         return std::move(*facts);
     };
 
-    // 1. remember target=self writes a fact about her; the model then ends
-    // the turn.
+    // 1. An empty self lookup gives a receipt; remember target=self then
+    // writes a fact about her.
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"记完了"})", "call_silent_1")};
-        return analysed("记下她自己的事",
-                        test::tool_call("remember", R"({"target":"self","fact":"她喜欢深夜写代码"})", "call_remember_self"));
+        return std::vector{test::text_answer("记下她自己的事"),
+                           test::tool_call("look_up_person", R"({"target":"self"})", "call_empty_self"),
+                           test::tool_call("remember", R"({"target":"self","fact":"她喜欢深夜写代码"})", "call_remember_self")};
     };
     std::ignore = h.say(1, 10001, "小明", {onebot::at_segment(30003), onebot::text_segment(" 在吗")}, 30003);
     co_await h.responder->run_turn(k_chat);
+    require(!std::get<provider::TextPart>(h.model->requests[0].back().parts.back()).text.contains("look_up_person self") &&
+                text_of(h.model->requests[1].back()).contains("她对自己还没记下什么。"),
+            "an empty self memory has no hint and a clear lookup receipt");
     auto own = facts_of(30003);
     require(own.size() == 1 && own.front().fact.contains("深夜写代码"), "remember target=self stores her fact");
     const auto self_fact = own.front().id;
@@ -1013,17 +1017,52 @@ Task<> test_memory_tools() {
     require(h.store.add_fact({.person_id = 10001, .fact = "喜欢爬山", .quote = "q", .chat = k_chat, .time = h.clock}).has_value(),
             "another fact about the same person to keep");
 
-    // 3. Next turn: both facts carry their ids; the system memory rules
-    // say how an outdated one can be corrected.
-    h.model->answer = [](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
-        return std::vector{test::tool_call("stay_silent", R"({"reason":"看看记忆"})", "call_silent_3")};
+    const store::ChatKey private_chat{.type = "private", .id = 10001};
+    require(
+        h.store.add_fact({.person_id = 30003, .fact = "她的私聊事实", .quote = "q", .chat = private_chat, .time = h.clock}).has_value() &&
+            h.store.add_fact({.person_id = 10001, .fact = "小明的私聊事实", .quote = "q", .chat = private_chat, .time = h.clock})
+                .has_value(),
+        "store private facts to check visibility");
+    const auto self_with_private = facts_of(30003);
+    const auto person_with_private = facts_of(10001);
+    const auto self_private_row = std::ranges::find(self_with_private, private_chat, &store::PersonFact::chat);
+    const auto person_private_row = std::ranges::find(person_with_private, private_chat, &store::PersonFact::chat);
+    require(self_private_row != self_with_private.end() && person_private_row != person_with_private.end(), "read the private fact ids");
+    const auto private_self_id = self_private_row->id;
+    const auto private_person_id = person_private_row->id;
+
+    // 3. The tail shows counts, while lookups supply the ids. Self and person
+    // calls share the same three-lookup limit.
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"看看记忆"})", "call_silent_3")};
+        const auto target = line_number(history, "你还记得我吗");
+        return std::vector{test::tool_call("look_up_person", R"({"target":"self"})", "call_self"),
+                           test::tool_call("look_up_person", std::format(R"({{"target":"{}"}})", target), "call_person"),
+                           test::tool_call("look_up_person", R"({"target":"me"})", "call_self_again"),
+                           test::tool_call("look_up_person", R"({"target":"她自己"})", "call_self_over_limit")};
     };
+    const auto first_lookup_request = h.model->requests.size();
     std::ignore = h.say(3, 10001, "小明", {onebot::at_segment(30003), onebot::text_segment(" 你还记得我吗")}, 30003);
     co_await h.responder->run_turn(k_chat);
-    const auto shown = text_of(h.model->requests.back().back());
-    require(shown.contains(std::format("[f{}]", self_fact)), "self notes show the fact id: " + shown);
-    require(shown.contains(std::format("[f{}]", person_fact)), "known facts show the fact id: " + shown);
-    const auto system = text_of(h.model->requests.back().front());
+    require(h.model->requests.size() == first_lookup_request + 2, "lookups return in the next round");
+    const auto &request = h.model->requests[first_lookup_request];
+    const auto &tail = std::get<provider::TextPart>(request.back().parts.back()).text;
+    const auto caller_row = line_number(request, "你还记得我吗");
+    require(tail.contains(std::format("她记得 2 条关于小明({})的事（look_up_person）。", caller_row)) &&
+                tail.contains("她记得自己的 2 件事（look_up_person self）。"),
+            "hints count only group-visible facts and name the caller's row: " + tail);
+    require(!tail.contains("深夜写代码") && !tail.contains("养了一只猫") && !tail.contains("住在杭州") && !tail.contains("喜欢爬山") &&
+                !tail.contains("私聊事实") && !tail.contains("[f"),
+            "the tail contains no facts or fact ids: " + tail);
+    const auto receipts = text_of(h.model->requests[first_lookup_request + 1].back());
+    require(receipts.contains("她记得的关于自己的事：") && receipts.contains(std::format("[f{}]", self_fact)) &&
+                receipts.contains("深夜写代码") && receipts.contains("她记得的关于小明的事：") &&
+                receipts.contains(std::format("[f{}]", person_fact)) && receipts.contains("住在杭州"),
+            "self and person lookups return the facts and ids: " + receipts);
+    require(!receipts.contains("私聊事实") && !receipts.contains(std::format("[f{}]", private_self_id)) &&
+                !receipts.contains(std::format("[f{}]", private_person_id)) && receipts.contains("这次已经用过 3 次 look_up_person 了"),
+            "lookups exclude private facts and share their turn limit: " + receipts);
+    const auto system = text_of(request.front());
     require(system.contains("update_fact") && system.contains("forget_fact"), "system memory rules explain fact correction");
 
     // 4. update_fact changes what that record says.
@@ -1039,7 +1078,7 @@ Task<> test_memory_tools() {
     const auto rewritten = std::ranges::any_of(own, [](const store::PersonFact &fact) { return fact.fact.contains("早起写代码"); });
     const auto old_gone = std::ranges::none_of(own, [](const store::PersonFact &fact) { return fact.fact.contains("深夜"); });
     const auto cat_kept = std::ranges::any_of(own, [](const store::PersonFact &fact) { return fact.fact.contains("猫"); });
-    require(own.size() == 2 && rewritten && old_gone && cat_kept, "update_fact rewrites only the record named by fact_id");
+    require(own.size() == 3 && rewritten && old_gone && cat_kept, "update_fact rewrites only the record named by fact_id");
 
     // 5. forget_fact deletes the record named by fact_id.
     h.model->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
@@ -1049,8 +1088,91 @@ Task<> test_memory_tools() {
     std::ignore = h.say(5, 10001, "小明", {onebot::at_segment(30003), onebot::text_segment(" 忘了刚才说的")}, 30003);
     co_await h.responder->run_turn(k_chat);
     const auto remaining = facts_of(10001);
-    require(remaining.size() == 1 && remaining.front().fact.contains("爬山") && !remaining.front().fact.contains("杭州"),
+    require(remaining.size() == 2 && std::ranges::any_of(remaining, [](const auto &fact) { return fact.fact.contains("爬山"); }) &&
+                std::ranges::none_of(remaining, [](const auto &fact) { return fact.fact.contains("杭州"); }),
             "forget_fact deletes only the record named by fact_id");
+
+    // A visible fact about an uncalled speaker is not prefetched into a hint.
+    h.model->answer = [](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        return std::vector{test::tool_call("stay_silent", R"({"reason":"看看"})")};
+    };
+    std::ignore = h.say(6, 10001, "小明", {onebot::text_segment("随便聊聊")}, 30003);
+    co_await h.responder->run_turn(k_chat);
+    const auto &uncalled_tail = std::get<provider::TextPart>(h.model->requests.back().back().parts.back()).text;
+    require(uncalled_tail.contains("她记得自己的 2 件事（look_up_person self）。") && !uncalled_tail.contains("条关于小明"),
+            "self hints remain on uncalled turns, but caller hints do not: " + uncalled_tail);
+
+    // Facts from a private chat alone must not create a group caller hint.
+    require(h.store.add_fact({.person_id = 20002, .fact = "只有私聊知道", .quote = "q", .chat = private_chat, .time = h.clock}).has_value(),
+            "store a private-only fact");
+    std::ignore = h.say(7, 20002, "小红", {onebot::at_segment(30003), onebot::text_segment(" 在吗")}, 30003);
+    co_await h.responder->run_turn(k_chat);
+    const auto &private_only_tail = std::get<provider::TextPart>(h.model->requests.back().back().parts.back()).text;
+    require(!private_only_tail.contains("条关于小红") && !private_only_tail.contains("只有私聊知道"),
+            "private-only facts produce no group caller hint: " + private_only_tail);
+
+    h.config.memory.facts = false;
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"不能查"})")};
+        return std::vector{test::tool_call("look_up_person", R"({"target":"self"})")};
+    };
+    const auto disabled_request = h.model->requests.size();
+    std::ignore = h.say(8, 10001, "小明", {onebot::at_segment(30003), onebot::text_segment(" 还记得吗")}, 30003);
+    co_await h.responder->run_turn(k_chat);
+    const auto &disabled_tail = std::get<provider::TextPart>(h.model->requests[disabled_request].back().parts.back()).text;
+    require(!disabled_tail.contains("look_up_person") &&
+                std::ranges::none_of(h.model->tools[disabled_request], [](const auto &tool) { return tool.name == "look_up_person"; }) &&
+                text_of(h.model->requests[disabled_request + 1].back()).contains("现在用不了 look_up_person。"),
+            "disabled facts expose neither hints nor the tool, and reject a scripted call");
+    co_await tasks.join();
+}
+
+Task<> test_recall_hint() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    h.config.memory.enabled = true;
+    h.config.memory.facts = false;
+    retrieval::Retriever retriever(h.config.memory, h.store);
+    retriever.backend = [](std::vector<std::string> texts, std::string) -> Task<Result<std::vector<retrieval::Vector>>> {
+        std::vector<retrieval::Vector> vectors;
+        for (const auto &text : texts) vectors.push_back(text.contains("芒果") ? retrieval::Vector{1, 0} : retrieval::Vector{0, 1});
+        co_return vectors;
+    };
+    memory::Memory memory(h.config.memory, "莉莉娅", 480, h.store, retriever);
+    memory.now = [&h] { return h.clock; };
+    h.responder->memory = &memory;
+
+    i64 last_row = 0;
+    for (i64 id = 1; id <= 4; ++id) {
+        require(h.store
+                    .add_message(
+                        {.chat = k_chat, .message_id = id, .sender_id = 20001, .sender_name = "小明", .time = h.clock, .text = "旧消息"})
+                    .has_value(),
+                "store an older message");
+        const auto saved = h.store.message(k_chat, id);
+        require(saved.has_value() && saved->has_value(), "read the older message row");
+        last_row = (*saved)->row_id;
+        require(h.store
+                    .add_summary({.chat = k_chat,
+                                  .first_row = last_row,
+                                  .last_row = last_row,
+                                  .start_time = 1'791'032'700,
+                                  .summary = id == 1 ? "芒果完整摘要包含具体细节" : "其他闲聊",
+                                  .cues = id == 1 ? "聊到芒果\n另一条线索" : "闲聊",
+                                  .kind = std::string(store::k_window_summary)})
+                    .has_value(),
+                "store a window summary");
+    }
+    h.responder->chats[k_chat].log_anchor = last_row;
+    h.model->answer = [](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        return std::vector{test::tool_call("stay_silent", R"({"reason":"看过了"})")};
+    };
+    std::ignore = h.say(5, 20001, "小明", {onebot::text_segment("聊聊芒果")});
+    co_await h.responder->run_turn(k_chat);
+    const auto &tail = std::get<provider::TextPart>(h.model->requests.back().back().parts.back()).text;
+    require(tail.contains("可能有关的旧聊天：10-03 晚上「聊到芒果」（search_history 可查）。") &&
+                !tail.contains("芒果完整摘要包含具体细节") && !tail.contains("另一条线索"),
+            "a matching old summary reaches the tail only as its first-cue pointer: " + tail);
     co_await tasks.join();
 }
 
@@ -1674,6 +1796,7 @@ int main() {
                            &test_no_pokes_in_private,
                            &test_window_waits_for_its_summary,
                            &test_memory_tools,
+                           &test_recall_hint,
                            &test_rounds_survive_a_restart,
                            &test_direct_reply,
                            &test_reminders,

@@ -33,11 +33,6 @@ using namespace detail;
 
 namespace {
 
-/// Her own facts: the closest this many to the last `k_self_context` lines
-/// (plus the newest few).
-constexpr usize k_self_facts = 6;
-constexpr usize k_self_context = 4;
-
 /// MaiBot's model loop: rounds per turn (its 16 since 074a8f41).
 constexpr usize k_max_rounds = 16;
 /// When the model writes her replies: learned expressions in its tail.
@@ -66,14 +61,8 @@ std::string_view style_name(ReplyStyle style) {
 }
 
 /// Nothing to add, as a task (the other side of a when_all).
-Task<std::string> no_text() { co_return std::string(); }
+Task<std::optional<memory::RecallCue>> no_recall() { co_return std::nullopt; }
 Task<std::vector<std::string>> no_lines() { co_return std::vector<std::string>(); }
-
-/// "她记得的关于小明的事：…", or empty when she knows nothing of them.
-Task<std::string> notes_about(Responder *r, store::ChatKey chat, i64 user, std::string name, std::string context) {
-    const auto facts = co_await r->memory->person_notes(user, chat, std::move(context), r->config.memory.facts_per_person);
-    co_return facts.empty() ? std::string() : std::format("她记得的关于{}的事：{}", name, facts);
-}
 
 /// Slang meanings for the terms others use in `log` (MaiBot's jargon
 /// reference); empty when slang learning is off or nothing matches.
@@ -269,34 +258,24 @@ Task<> Responder::run_turn(store::ChatKey chat) {
     // Notes for this turn: in the tail of every round, never in the history.
     TurnTail notes{.presence = std::exchange(state.presence_note, {}), .utc_offset_minutes = settings.utc_offset_minutes};
     notes.jargon = jargon_notes(this, chat, rows);
-    if (memory) {
-        // A summary the chat brings back, and what she said about herself that
-        // bears on the last few lines: two lookups, side by side.
-        std::string context;
-        for (auto it = rows.end() - static_cast<std::ptrdiff_t>(std::min<usize>(rows.size(), k_self_context)); it != rows.end(); ++it)
-            context += it->text + "\n";
-        auto self_notes = config.memory.facts ? memory->self_notes(self.user_id, chat, std::move(context), k_self_facts) : no_text();
-        auto [recalled, own] = co_await lighter::when_all(memory->recall(chat, rows), std::move(self_notes));
-        notes.recall = std::move(recalled);
-        notes.self_notes = std::move(own);
-    }
-    {
-        // Expressions that fit the last lines, and
-        // what she knows of whoever called her (others through look_up_person).
+    if (knows_people) {
+        if (const auto count = memory->visible_fact_count(self.user_id, chat); count > 0)
+            notes.self_hint = std::format("她记得自己的 {} 件事（look_up_person self）。", count);
+        // Only the caller gets a hint; other people remain available through look_up_person.
         const auto called = addressed ? addressed : named;
         const auto calling = called ? std::ranges::find(rows, *called, &store::StoredMessage::message_id) : rows.end();
-        auto caller = no_text();
-        if (knows_people && calling != rows.end() && !calling->from_self && !is_notice(*calling)) {
-            std::string context;
-            for (auto it = rows.end() - static_cast<std::ptrdiff_t>(std::min<usize>(rows.size(), k_self_context)); it != rows.end(); ++it)
-                context += it->text + "\n";
-            caller = notes_about(this, chat, calling->sender_id, display_name(*calling), std::move(context));
+        if (calling != rows.end() && !calling->from_self && !is_notice(*calling)) {
+            if (const auto count = memory->visible_fact_count(calling->sender_id, chat); count > 0)
+                notes.caller_hint =
+                    std::format("她记得 {} 条关于{}(#{})的事（look_up_person）。", count, display_name(*calling), calling->row_id);
         }
-        auto habits = config.learning.enabled ? spoken_habits(this, chat, rows, k_spoken_habits) : no_lines();
-        auto [picked, known] = co_await lighter::when_all(std::move(habits), std::move(caller));
-        notes.habits = std::move(picked);
-        notes.known = std::move(known);
     }
+    // Recall and learned expressions may both need embeddings.
+    auto recall = memory ? memory->recall(chat, rows) : no_recall();
+    auto habits = config.learning.enabled ? spoken_habits(this, chat, rows, k_spoken_habits) : no_lines();
+    auto [recalled, picked] = co_await lighter::when_all(std::move(recall), std::move(habits));
+    if (recalled) notes.recall_hint = memory::render_recall_hint(*recalled, settings.utc_offset_minutes);
+    notes.habits = std::move(picked);
     log::info("{} ready for her turn in {} ms", describe(chat),
               std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - opened).count());
     const auto row_of = [&rows](i64 message_id) -> i64 {

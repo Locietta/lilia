@@ -53,6 +53,7 @@ constexpr usize k_max_facts_remember = 3;
 constexpr usize k_max_facts_update = 3;
 constexpr usize k_max_facts_forget = 3;
 constexpr usize k_self_context = 4;
+constexpr usize k_self_facts = 6;
 
 /// "#18345", "18345" or "#18345 小明: ..." -> the row shown under that number.
 const store::StoredMessage *find_target(std::string_view text, const std::vector<store::StoredMessage> &rows) {
@@ -298,8 +299,8 @@ std::vector<provider::ToolDefinition> turn_tools(const TurnToolSet &set) {
     if (set.people) {
         tools.push_back({
             .name = "look_up_person",
-            .description = "想想她对某个群友知道些什么（以前记下的这个人的事：住哪、在忙什么、喜欢什么）。结果会告诉你，然后你再决定下一步",
-            .input_schema = {.properties = {{"target", property("string", "那人发的某条消息的编号，例如 \"#18345\"")}},
+            .description = "想想她以前记下的自己或某个群友的事。结果会告诉你，然后你再决定下一步",
+            .input_schema = {.properties = {{"target", property("string", "\"self\" 查自己，或填那人发的消息编号，例如 \"#18345\"")}},
                              .required = {"target"}},
         });
     }
@@ -380,6 +381,11 @@ std::expected<Plan, std::string> parse_call(const provider::ToolCall &call, cons
         const auto *target = find_target(string_field(input, "target"), rows);
         if (!target) return no_target();
         return Plan{.target = target->message_id};
+    }
+    if (call.name == "look_up_person") {
+        const auto raw = string_field(input, "target");
+        const auto target = trim(raw);
+        if (target == "self" || target == "她自己" || target == "me") return Plan{.self_target = true};
     }
     if (call.name == "repeat" || call.name == "poke" || call.name == "look_up_person") {
         const auto *target = find_target(string_field(input, "target"), rows);
@@ -603,19 +609,24 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
     });
 
     handlers.push_back(ToolHandler{
-        // MaiBot's person profiles, on request: whoever wrote the line.
+        // MaiBot's person profiles, on request: herself or whoever wrote the line.
         .name = "look_up_person",
         .available = offered.people,
         .limit = k_max_look_ups,
         .run = [&ctx](const provider::ToolCall &, Plan plan, i64) -> Task<Step> {
-            const i64 user = author_of(ctx, plan.target);
-            if (user == 0) co_return Step{.receipt = "这条找不到是谁发的。"};
+            const i64 user = plan.self_target ? ctx.responder->self.user_id : author_of(ctx, plan.target);
+            if (user == 0 && !plan.self_target) co_return Step{.receipt = "这条找不到是谁发的。"};
             if (!ctx.responder->memory) co_return Step{.receipt = "现在用不了 look_up_person。"};
-            const auto name = detail::person(ctx.responder, ctx.chat, user);
             std::string context;
             for (auto it = ctx.rows.end() - static_cast<std::ptrdiff_t>(std::min<usize>(ctx.rows.size(), k_self_context));
                  it != ctx.rows.end(); ++it)
                 context += it->text + "\n";
+            if (plan.self_target) {
+                const auto rendered = co_await ctx.responder->memory->self_notes(user, ctx.chat, std::move(context), k_self_facts);
+                if (rendered.empty()) co_return Step{.receipt = "她对自己还没记下什么。"};
+                co_return Step{.receipt = "她记得的关于自己的事：\n" + rendered};
+            }
+            const auto name = detail::person(ctx.responder, ctx.chat, user);
             const auto rendered = co_await ctx.responder->memory->person_notes(user, ctx.chat, std::move(context),
                                                                                ctx.responder->config.memory.facts_per_person);
             if (rendered.empty()) co_return Step{.receipt = std::format("她对{}还没记下什么。", name)};

@@ -184,7 +184,7 @@ std::string memory_rule(bool history, bool people) {
     if (people) {
         rule +=
             "- 要接某个群友自己的事（近况、工作、爱好、住哪）时，可以先用 look_up_person 看看她以前记下的关于这个人的事，"
-            "免得问人家早就说过的。\n"
+            "免得问人家早就说过的。要接或提起她自己以前说过的事时，用 look_up_person 的 target self 查看。\n"
             "- 当得知自己或群友的新习惯、喜好或身份设定时，可用 remember 记下；旧记忆与事实不符、过时或群友指出错误时，用 update_fact 或 "
             "forget_fact 根据 [f编号] 更新或删除，不固执维护旧说法。\n";
     }

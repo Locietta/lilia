@@ -33,11 +33,9 @@ std::string render_tail(const TurnTail &tail, const ChatInfo &info) {
     const auto presence = section_size();
     if (!tail.reminders.empty()) text += "\n她定好的提醒（到时间会叫她；不需要了可以用 cancel_reminder 取消）：\n" + tail.reminders;
     const auto reminders = section_size();
-    if (!tail.known.empty()) text += "\n" + tail.known + "\n";
+    if (!tail.caller_hint.empty()) text += "\n" + tail.caller_hint + "\n";
     const auto caller_hint = section_size();
-    if (!tail.self_notes.empty()) {
-        text += std::format("\n{}以前说过的关于她自己的事（供背景参考）：\n{}", info.name, tail.self_notes);
-    }
+    if (!tail.self_hint.empty()) text += "\n" + tail.self_hint + "\n";
     const auto self_hint = section_size();
     if (!tail.habits.empty()) {
         text += "\n她从群里学来的说法（写 text 时可以参考，贴切才用）：\n";
@@ -46,7 +44,7 @@ std::string render_tail(const TurnTail &tail, const ChatInfo &info) {
     const auto habits = section_size();
     if (!tail.jargon.empty()) text += "\n" + tail.jargon;
     const auto jargon = section_size();
-    if (!tail.recall.empty()) text += "\n聊天回想（以前聊过的相关内容，内部参考；自然相关时才用，别生硬复述）：\n" + tail.recall;
+    if (!tail.recall_hint.empty()) text += "\n" + tail.recall_hint + "\n";
     const auto recall = section_size();
     if (!text.empty() && !text.ends_with('\n')) text += '\n';
     text += clock_line(tail.now, tail.utc_offset_minutes);

@@ -305,6 +305,10 @@ void test_planner() {
     require(repeated.repeat && !repeated.reply && repeated.target == 1030, "repeat a message");
     const auto looked = chat::parse_plan({OutputItem(tool_call("look_up_person", R"({"target":"#103"})"))}, rows);
     require(!looked.reply && looked.target == 1030, "look up whoever wrote a message");
+    for (const auto target : {"self", "她自己", "me"}) {
+        const auto self = chat::parse_call(tool_call("look_up_person", std::format(R"({{"target":"{}"}})", target)).call, {});
+        require(self.has_value() && self->self_target && self->target == 0, "self lookup needs no message row");
+    }
     const auto reply = chat::parse_plan(
         {OutputItem(tool_call("reply", R"({"target":"#105 c: 哪部","quote":true,"style":"normal","text":"说是哪部"})"))}, rows);
     require(reply.reply && reply.target == 1050 && reply.quote && reply.style == chat::ReplyStyle::NORMAL && reply.text == "说是哪部",
@@ -635,8 +639,7 @@ void test_clean_reply() {
     require(echoed.text.empty() && echoed.repairs == Kinds{"transcript"}, "an echo leaves nothing to send");
 }
 
-/// Facts shown to the model carry their store id, so the model can name
-/// one when an update or a forget is needed.
+/// Looked-up facts carry their store id; the tail carries only hints.
 lighter::Task<> test_memory_id_labels() {
     auto db = store::Store::open_memory();
     require(db.has_value(), "open");
@@ -666,13 +669,20 @@ lighter::Task<> test_memory_id_labels() {
     require(notes.contains(std::format("[f{}]", self_fact)), "self notes carry the fact id: " + notes);
     require(known.contains(std::format("[f{}]", person_fact)), "known facts carry the fact id: " + known);
 
-    const chat::TurnTail tail{.self_notes = notes, .known = "她记得的关于小明的事：" + known, .now = t};
+    const chat::TurnTail tail{.caller_hint = "她记得 1 条关于小明(#812)的事（look_up_person）。",
+                              .self_hint = "她记得自己的 1 件事（look_up_person self）。",
+                              .recall_hint = "可能有关的旧聊天：10-21 晚上「聊到成都」（search_history 可查）。",
+                              .now = t};
     const auto history = chat::render_session("PLANNER", group_info(), {}, {}, tail);
     const auto rendered = text_of(history.back());
-    require(rendered.contains(std::format("[f{}]", self_fact)) && rendered.contains(std::format("[f{}]", person_fact)),
-            "the planner sees the ids it can update or forget: " + rendered);
+    require(rendered.contains(tail.caller_hint) && rendered.contains(tail.self_hint) && rendered.contains(tail.recall_hint),
+            "the tail shows all three memory hints: " + rendered);
+    require(!rendered.contains("她喜欢写代码") && !rendered.contains("对芒果过敏") && !rendered.contains("阿紫说周末去成都") &&
+                !rendered.contains(std::format("[f{}]", self_fact)) && !rendered.contains(std::format("[f{}]", person_fact)),
+            "the tail does not inject facts, ids or a full recalled summary: " + rendered);
     const auto rule = chat::memory_rule(true, true);
-    require(rule.contains("update_fact") && rule.contains("forget_fact"), "memory rules explain fact correction");
+    require(rule.contains("update_fact") && rule.contains("forget_fact") && rule.contains("look_up_person 的 target self"),
+            "memory rules explain self lookup and fact correction");
 }
 
 } // namespace

@@ -42,7 +42,28 @@ std::string local_time(i64 unix_seconds, i32 utc_offset_minutes) {
     return std::format("{:%m-%d %H:%M}", std::chrono::sys_seconds(std::chrono::seconds(unix_seconds + i64{utc_offset_minutes} * 60)));
 }
 
+/// The first 20 code points, on one line.
+std::string short_cue(std::string_view text) {
+    constexpr usize k_cue_code_points = 20;
+    usize end = 0;
+    for (usize count = 0; end < text.size() && count < k_cue_code_points; ++count) {
+        ++end;
+        while (end < text.size() && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) ++end;
+    }
+    std::string cue(text.substr(0, end));
+    std::ranges::replace(cue, '\n', ' ');
+    std::ranges::replace(cue, '\r', ' ');
+    return cue;
+}
+
 } // namespace
+
+std::string render_recall_hint(const RecallCue &recall, i32 utc_offset_minutes) {
+    const auto local = std::chrono::sys_seconds(std::chrono::seconds(recall.start_time + i64{utc_offset_minutes} * 60));
+    const auto hour = std::chrono::duration_cast<std::chrono::hours>(local - std::chrono::floor<std::chrono::days>(local)).count();
+    const std::string_view period = hour < 5 ? "凌晨" : hour < 12 ? "早上" : hour < 14 ? "中午" : hour < 18 ? "下午" : "晚上";
+    return std::format("可能有关的旧聊天：{:%m-%d} {}「{}」（search_history 可查）。", local, period, recall.cue);
+}
 
 FactRequest build_summary_request(std::string_view prompt, const std::vector<store::ChatSummary> &previous, std::string_view lines,
                                   std::string_view rounds, const std::vector<provider::ImagePart> &pictures) {
@@ -198,15 +219,15 @@ std::string Memory::earlier(const store::ChatKey &chat, usize count) {
     return text;
 }
 
-Task<std::string> Memory::recall(store::ChatKey chat, std::vector<store::StoredMessage> log) {
-    if (log.empty() || config.recall_messages == 0) co_return std::string();
+Task<std::optional<RecallCue>> Memory::recall(store::ChatKey chat, std::vector<store::StoredMessage> log) {
+    if (log.empty() || config.recall_messages == 0) co_return std::nullopt;
     // MaiBot's mid-term recall: among the window summaries that scrolled out
     // of view, except the newest few the model sees anyway (earlier()).
     auto summaries = window_summaries(chat);
     const i64 first_visible = log.front().row_id;
     std::erase_if(summaries, [&](const store::ChatSummary &summary) { return first_visible > 0 && summary.last_row >= first_visible; });
     summaries.resize(summaries.size() > k_earlier_summaries ? summaries.size() - k_earlier_summaries : 0);
-    if (summaries.empty()) co_return std::string();
+    if (summaries.empty()) co_return std::nullopt;
 
     const std::vector<store::StoredMessage> recent(log.end() - static_cast<std::ptrdiff_t>(std::min(log.size(), config.recall_messages)),
                                                    log.end());
@@ -215,10 +236,11 @@ Task<std::string> Memory::recall(store::ChatKey chat, std::vector<store::StoredM
     // The summary whose best cue matches the chat.
     const auto matches = co_await retriever.search(retrieval::k_recall_task, embed_text(recent, self_name), documents,
                                                    {.top_k = 1, .min_similarity = config.recall_score});
-    if (matches.empty()) co_return std::string();
+    if (matches.empty()) co_return std::nullopt;
     const auto &best = summaries[matches.front().index];
     log::info("memory: recalled a summary of {}:{} ({:.2f})", chat.type, chat.id, matches.front().similarity.value_or(0));
-    co_return summary_chunk(best, utc_offset_minutes).text;
+    const auto texts = summary_texts(best);
+    co_return RecallCue{.start_time = best.start_time, .cue = short_cue(texts.size() > 1 ? texts[1] : texts[0])};
 }
 
 } // namespace lilia::memory
