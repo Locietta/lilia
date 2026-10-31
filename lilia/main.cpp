@@ -46,7 +46,8 @@ void print_usage(FILE *output) {
                "       lilia replay <chat.jsonl> [--config <path>] [--persona <persona.md>] [--habits <lilia.db>]\n"
                "                    [--stickers <lilia.db>] [--continue-at <line> [--free]]\n"
                "       lilia replay <probes.jsonl> --probe [--repeat <n>] [--chat-prompt <chat.md>] [--config <path>]\n"
-               "       lilia replay --probe-db <copy.db> [--repeat <n>] [--limit <n>] [--chat-prompt <chat.md>] [--config <path>]\n"
+               "       lilia replay --probe-db <copy.db> [--fitted-prior] [--repeat <n>] [--limit <n>] [--chat-prompt <chat.md>]\n"
+               "                    [--config <path>]\n"
                "       lilia learn <chat.jsonl> [--config <path>]\n"
                "       lilia learn-history [--group <id>]... [--count <n>] [--config <path>]\n"
                "       lilia expressions [--config <path>] [--limit <n>]\n"
@@ -776,6 +777,7 @@ int main(int argc, char **argv) {
     usize probe_repeat = 1;
     std::optional<std::filesystem::path> probe_db;
     usize probe_limit = 0;
+    bool fitted_prior = false;
     std::optional<std::filesystem::path> learn_log;
     bool learn_history = false;
     std::vector<i64> history_groups;
@@ -856,6 +858,8 @@ int main(int argc, char **argv) {
             probe = true;
         } else if (arg == "--probe-db" && replay && !replay_log && i + 1 < argc) {
             probe_db = argv[++i];
+        } else if (arg == "--fitted-prior" && replay && !replay_log) {
+            fitted_prior = true;
         } else if (arg == "--limit" && replay && !replay_log && i + 1 < argc) {
             probe_limit = static_cast<usize>(std::max(1, std::atoi(argv[++i])));
         } else if (arg == "--chat-prompt" && replay && i + 1 < argc) {
@@ -970,19 +974,19 @@ int main(int argc, char **argv) {
         log::error("cannot watch process signals: {}", interrupts.error().message());
         return 1;
     }
-    auto app =
-        lighter::with_token(probe_db            ? run_db_probes(*config, *probe_db, persona_path, probe_repeat, probe_limit, chat_prompt) :
-                            replay_log && probe ? run_probes(*config, *replay_log, persona_path, probe_repeat, chat_prompt) :
-                            replay_log ? run_replay(*config, *replay_log, persona_path, habits_db, stickers_db, continue_at, !free_turn) :
-                            learn_log  ? run_learn(*config, *learn_log) :
-                            learn_history   ? run_learn_history(*config, history_groups, history_count) :
-                            review          ? review_expressions(*config, apply, keep) :
-                            retrieval_check ? run_retrieval(*config, database_path.value_or(database), queries, labels_path) :
-                            web_query       ? run_web_search(*config, *web_query) :
-                            sticker_tool    ? run_stickers(*config, database_path, stickers) :
-                            feedback_tool   ? run_feedback(*config, database_path, database, feedback_options) :
-                                              run_app(*config),
-                            interrupts->token());
+    auto app = lighter::with_token(
+        probe_db            ? run_db_probes(*config, *probe_db, persona_path, probe_repeat, probe_limit, chat_prompt, fitted_prior) :
+        replay_log && probe ? run_probes(*config, *replay_log, persona_path, probe_repeat, chat_prompt) :
+        replay_log          ? run_replay(*config, *replay_log, persona_path, habits_db, stickers_db, continue_at, !free_turn) :
+        learn_log           ? run_learn(*config, *learn_log) :
+        learn_history       ? run_learn_history(*config, history_groups, history_count) :
+        review              ? review_expressions(*config, apply, keep) :
+        retrieval_check     ? run_retrieval(*config, database_path.value_or(database), queries, labels_path) :
+        web_query           ? run_web_search(*config, *web_query) :
+        sticker_tool        ? run_stickers(*config, database_path, stickers) :
+        feedback_tool       ? run_feedback(*config, database_path, database, feedback_options) :
+                              run_app(*config),
+        interrupts->token());
     loop.schedule(app);
     loop.run();
 

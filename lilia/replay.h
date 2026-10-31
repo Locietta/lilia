@@ -74,9 +74,10 @@ lighter::Task<int> run_probes(Config config, std::filesystem::path log, std::opt
 /// misses on lines said to her, chip-ins on the others. `limit`: every line
 /// said to her and the newest others up to that many in all (0: all). The
 /// addressee prior is shown as live (feedback.hint), from its hand-set
-/// weights: nothing fitted on these labels.
+/// weights, or with `fitted_prior` from the models fitted in the copy (for
+/// hand labels only: the judge's own labels would grade what they fitted).
 lighter::Task<int> run_db_probes(Config config, std::filesystem::path database, std::optional<std::filesystem::path> persona, usize repeat,
-                                 usize limit, std::optional<std::filesystem::path> chat_prompt = {});
+                                 usize limit, std::optional<std::filesystem::path> chat_prompt = {}, bool fitted_prior = false);
 
 /// The labelled lines `--probe-db` takes from `labels` (in time order): those
 /// of groups, every one said to her and the newest others up to `limit` in

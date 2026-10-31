@@ -959,8 +959,9 @@ def test_probe_db(tmp_path):
 
     try:
         ran = subprocess.run(
+            # No model is fitted in the copy: the hand-set weights either way.
             [str(find_binary()), "replay", "--probe-db", str(database), "--limit", "2"]
-            + ["--config", str(config)],
+            + ["--fitted-prior", "--config", str(config)],
             env=env,
             capture_output=True,
             timeout=120,

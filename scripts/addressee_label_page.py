@@ -1,12 +1,15 @@
 """Build an offline page for labelling whom chat lines were said to.
 
     python scripts/addressee_label_page.py --group <id> [--count 120 | --rows 41,92,...]
-        [--data-dir ~/.local/share/lilia | --db <lilia.db>] --out addressee-label.html
+        [--unaddressed --alias <her name>...] [--data-dir ~/.local/share/lilia | --db <lilia.db>]
+        --out addressee-label.html
 
 Picks recent lines of one group, preferring those the hindsight judge already
 labelled (so `lilia feedback --import-manual` can report how often it agreed),
 or exactly the given rows (messages.id, as `lilia replay --probe-db` prints
-them), and shows each with the lines around it. Each line gets the judge's
+them), and shows each with the lines around it. `--unaddressed` picks, at
+random, lines that @, quote and name no one (the ones the addressee prior is
+shown for), half of them among the few after one of hers. Each line gets the judge's
 choices (prompts/hindsight.md): her, another member, everyone, no one, or
 unclear; the page exports labels.json ({"labels": [{chat_id, message_id,
 to}]}). The page holds private chat lines: keep it out of the tree (ops/ is
@@ -17,6 +20,7 @@ import argparse
 import html
 import json
 import os
+import random
 import sqlite3
 
 PAGE = """<!doctype html>
@@ -86,6 +90,9 @@ def main():
     parser.add_argument("--group", type=int, required=True)
     parser.add_argument("--count", type=int, default=120)
     parser.add_argument("--rows", help="comma-separated row ids to label instead")
+    parser.add_argument("--unaddressed", action="store_true")
+    parser.add_argument("--alias", action="append", default=[], help="her names")
+    parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--data-dir", default="~/.local/share/lilia")
     parser.add_argument("--db", help="a lilia.db to read instead of the data dir's")
     parser.add_argument("--out", required=True)
@@ -93,7 +100,7 @@ def main():
     path = os.path.expanduser(args.db or os.path.join(args.data_dir, "lilia.db"))
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     rows = db.execute(
-        "SELECT id, message_id, sender_id, sender_name, text, from_self FROM messages "
+        "SELECT id, message_id, sender_id, sender_name, text, from_self, segments FROM messages "
         "WHERE chat_type = 'group' AND chat_id = ? ORDER BY id",
         (args.group,),
     ).fetchall()
@@ -115,6 +122,28 @@ def main():
             raise SystemExit(
                 f"not people's lines in group {args.group}: {sorted(missing)}"
             )
+    elif args.unaddressed:
+        if not args.alias:
+            raise SystemExit("--unaddressed needs her names (--alias)")
+
+        def explicit(row):
+            segments = json.loads(row[6] or "[]")
+            return any(s.get("type") in ("at", "reply") for s in segments) or any(
+                name.lower() in (row[4] or "").lower() for name in args.alias
+            )
+
+        # Lines up to 6 after one of hers, where "to her?" is a real question.
+        after_hers = set()
+        for i, row in enumerate(rows):
+            if row[5]:
+                after_hers.update(other[0] for other in rows[i + 1 : i + 7])
+        open_lines = [row for row in candidates if not explicit(row) and row[4]]
+        near = [row for row in open_lines if row[0] in after_hers]
+        far = [row for row in open_lines if row[0] not in after_hers]
+        rng = random.Random(args.seed)
+        picked = rng.sample(near, min(len(near), args.count // 2))
+        picked += rng.sample(far, min(len(far), args.count - len(picked)))
+        picked.sort(key=lambda row: row[0])
     else:
         candidates.sort(key=lambda row: (row[1] not in judged, -row[0]))
         picked = sorted(candidates[: args.count], key=lambda row: row[0])

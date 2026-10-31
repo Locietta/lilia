@@ -811,7 +811,7 @@ i64 self_id_of(store::Store &store, const std::vector<i64> &groups) {
 }
 
 Task<int> run_db_probes(Config config, std::filesystem::path database, std::optional<std::filesystem::path> persona, usize repeat,
-                        usize limit, std::optional<std::filesystem::path> chat_prompt) {
+                        usize limit, std::optional<std::filesystem::path> chat_prompt, bool fitted_prior) {
     // Private conversations: the info log would show the model's analyses
     // and what she said.
     if (static_cast<int>(log::g_threshold) > static_cast<int>(log::Level::WARN)) log::g_threshold = log::Level::WARN;
@@ -836,6 +836,9 @@ Task<int> run_db_probes(Config config, std::filesystem::path database, std::opti
     }
     const i64 self_id = self_id_of(*source, groups);
     if (self_id == 0) std::fprintf(stderr, "her QQ id is unknown (she never spoke there): @s of her are not recognised\n");
+    // The models the copy's owner fitted, read once (judging stays off).
+    feedback::Feedback prior(config.feedback, config.chat, *source, make_judge(config.model), [](Task<>) {});
+    if (fitted_prior) prior.load();
     config.chat.private_users.clear();
     config.chat.admins.clear();
     const usize window = config.chat.context_messages > 0 ? config.chat.context_messages : 40;
@@ -876,11 +879,14 @@ Task<int> run_db_probes(Config config, std::filesystem::path database, std::opti
             if (!made) co_return 1;
             auto &responder = *made;
             responder.self = {.user_id = self_id, .nickname = config.chat.name};
-            // The prior as live (feedback.hint), but from its hand-set weights:
-            // nothing is loaded, as models fitted on these very labels would
-            // grade themselves.
+            // The prior as live (feedback.hint), from its hand-set weights
+            // unless `fitted_prior`: models fitted on these very labels would
+            // grade themselves, so only probe hand labels with them.
             feedback::Feedback feedback(config.feedback, config.chat, *store, make_judge(config.model),
                                         [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
+            feedback.models = prior.models;
+            feedback.global = prior.global;
+            feedback.global_fitted = prior.global_fitted;
             responder.feedback = &feedback;
             i64 sim = (**line).time;
             responder.now = [&sim] { return sim; };
