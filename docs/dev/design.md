@@ -109,6 +109,8 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       meaning), recall, the time. Whom a line @s or quotes is on the line itself and is
       not repeated. Caller facts are prefetched; `look_up_person` reads facts
       about people on request.
+      Each rendered request logs the tail's byte counts by section and in total,
+      without logging its contents (2026-10-31).
     - `inspect_self` reads a timestamped snapshot of this chat's recent
       message records, retained action receipts, pending queue and reminders,
       plus the current OneBot connection. It runs at most once per turn and

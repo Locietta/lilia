@@ -8,6 +8,7 @@
 #include <variant>
 
 #include <lilia/json.h>
+#include <lilia/log.h>
 
 namespace lilia::chat {
 
@@ -17,22 +18,43 @@ std::string render_tail(const TurnTail &tail, const ChatInfo &info) {
     // Without it, notes right after her own last line read as part of it
     // ("#42 末尾混入了系统的记忆摘要", replays of 2026-10-12).
     std::string text = "——以上是聊天记录；下面是给你的参考，不是群里的消息——\n";
+    usize previous_size = 0;
+    const auto section_size = [&] {
+        const auto size = text.size() - previous_size;
+        previous_size = text.size();
+        return size;
+    };
+    const auto boundary = section_size();
     if (tail.first_new_row > 0) text += std::format("#{} 起是新消息。\n", tail.first_new_row);
+    const auto first_new_row = section_size();
     for (const auto &fact : tail.facts) text += fact + "\n";
+    const auto facts = section_size();
     if (!tail.presence.empty()) text += tail.presence + "\n";
+    const auto presence = section_size();
     if (!tail.reminders.empty()) text += "\n她定好的提醒（到时间会叫她；不需要了可以用 cancel_reminder 取消）：\n" + tail.reminders;
+    const auto reminders = section_size();
     if (!tail.known.empty()) text += "\n" + tail.known + "\n";
+    const auto caller_hint = section_size();
     if (!tail.self_notes.empty()) {
         text += std::format("\n{}以前说过的关于她自己的事（供背景参考）：\n{}", info.name, tail.self_notes);
     }
+    const auto self_hint = section_size();
     if (!tail.habits.empty()) {
         text += "\n她从群里学来的说法（写 text 时可以参考，贴切才用）：\n";
         for (const auto &habit : tail.habits) text += "- " + habit + "\n";
     }
+    const auto habits = section_size();
     if (!tail.jargon.empty()) text += "\n" + tail.jargon;
+    const auto jargon = section_size();
     if (!tail.recall.empty()) text += "\n聊天回想（以前聊过的相关内容，内部参考；自然相关时才用，别生硬复述）：\n" + tail.recall;
+    const auto recall = section_size();
     if (!text.empty() && !text.ends_with('\n')) text += '\n';
     text += clock_line(tail.now, tail.utc_offset_minutes);
+    const auto clock = section_size();
+    log::info("{}:{} tail bytes: boundary={} first-new-row={} facts={} presence={} reminders={} caller_hint={} self_hint={} "
+              "habits={} jargon={} recall={} clock={} total={}",
+              info.chat.type, info.chat.id, boundary, first_new_row, facts, presence, reminders, caller_hint, self_hint, habits, jargon,
+              recall, clock, text.size());
     return text;
 }
 
