@@ -292,8 +292,7 @@ Model calls (2026-10-11):
 - A model model that is rate limited, or fails twice in a row, rests for 10
   minutes; its fallbacks answer meanwhile instead of each call first waiting
   out the deadline.
-- Independent steps run side by side: the summary recall before the model
-  loop.
+- The summary recall runs before the model loop.
 - `chat.daily_token_budget` counts only calls made for chats.
   `learning.daily_token_budget` (rolling 24 h) holds back learning batches;
   learning from busy groups can no longer silence her.

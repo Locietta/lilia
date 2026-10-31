@@ -21,6 +21,7 @@
 #include <lilia/sticker/sticker.h>
 #include <lilia/tests/support/fake_provider.h>
 #include <lilia/tests/support/fake_ws_peer.h>
+#include <lilia/text.h>
 
 namespace {
 
@@ -1818,7 +1819,10 @@ Task<> test_look_up_term() {
     require(unknown_receipt.contains("她还没记下「未知词语」的意思。"), "unknown term receipt: " + unknown_receipt);
 
     // 3. Long meanings and echoed terms stay bounded, including multibyte text.
-    const std::string long_meaning = std::string(2000, '长') + "。第二句";
+    std::string long_meaning;
+    long_meaning.reserve(2000 * 3 + 12);
+    for (int i = 0; i < 2000; ++i) long_meaning += "长";
+    long_meaning += "。第二句";
     require(h.store.add_jargon_hit("LONGLONG", k_chat, "snippet", h.clock, 0).has_value(), "add a long-meaning jargon hit");
     auto long_term = h.store.jargon_by_content("LONGLONG");
     require(long_term.has_value() && *long_term, "read the long-meaning term");
@@ -1835,6 +1839,8 @@ Task<> test_look_up_term() {
     for (const auto &part : requests[1].back().parts)
         if (const auto *outcome = std::get_if<ToolOutcome>(&part)) long_receipt = outcome->receipt;
     require(long_receipt.size() <= 600 && long_receipt.contains("…"), "a long meaning is truncated with a marker: " + long_receipt);
+    require(lighter::encoding::utf8::sanitize(long_receipt) == long_receipt && long_receipt.contains("「LONGLONG」见过 1 次：长"),
+            "the truncated multibyte receipt stays valid UTF-8 and keeps its meaning: " + long_receipt);
 
     const std::string long_query(1000, 'x');
     h.model->answer = [long_query](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
