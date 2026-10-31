@@ -384,15 +384,17 @@ asks every configured engine and prints what each found.
      (真菜), not inside common words like 区别 or 菜单 (2026-10-13).
    - MaiBot-style learning (2026-10-09). Patterns are kept per source chat
      (`expression_groups` decides which chats share them), reviewed before
-     storing with every verdict logged, and embedded. Five MMR-ranked expressions
-     enter each turn; `find_expressions` retrieves up to eight more. Jargon
+     storing with every verdict logged, and embedded. Since 2026-10-31 no
+     expressions are prefetched into the turn; `find_expressions` retrieves up
+     to eight on demand. Jargon
      is mined from the same batches: each sighting keeps an anonymised ±3-line
      snippet (at most 10 per term), filtering out common `jieba` dictionary
      words (`dictionary_frequency >= 500`) and pure numbers
      (`ordinary_jargon_word`), and the meaning is inferred at 4, 8, 25
      and 100 sightings, with and without context; a term counts as slang
-     only when the two readings differ. Known terms in the recent chat reach
-     the model as reference notes. Not ported: clustering, and behaviour learning,
+     only when the two readings differ. Matched terms in the recent chat reach
+     the model as a term list; `look_up_term` returns a meaning on request.
+     Not ported: clustering, and behaviour learning,
      which MaiBot itself removed on 2026-10-10.
    - High-frequency terms (2026-10-09). `learn/segment.*` ports jieba's
      default `cut` (dictionary DAG plus HMM, jieba's own data embedded);
