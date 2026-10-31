@@ -9,6 +9,7 @@
 
 #include <lilia/chat/context.h>
 #include <lilia/chat/session.h>
+#include <lilia/chat/tools/registry.h>
 #include <lilia/json.h>
 #include <lilia/store/store.h>
 #include <lilia/text.h>
@@ -108,7 +109,10 @@ std::string self_state(Responder *r, const store::ChatKey &chat, std::string_vie
             for (auto item_it = it->output.rbegin(); item_it != it->output.rend() && action_count < 6; ++item_it) {
                 const auto *tc = std::get_if<provider::ToolCallItem>(&*item_it);
                 if (!tc) continue;
-                const auto &call = tc->call;
+                const auto inner =
+                    tc->call.name == "call_tool" ? unwrap_tool_call(tc->call) : std::expected<provider::ToolCall, std::string>(tc->call);
+                if (!inner) continue;
+                const auto &call = *inner;
                 if (call.name != "reply" && call.name != "stay_silent" && call.name != "wait" && call.name != "repeat" &&
                     call.name != "send_sticker" && call.name != "poke") {
                     continue;

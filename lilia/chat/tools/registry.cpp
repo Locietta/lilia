@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cctype>
 #include <format>
 #include <optional>
 #include <tuple>
@@ -48,7 +49,6 @@ constexpr usize k_max_sticker_finds = 3;
 constexpr usize k_max_expression_finds = 3;
 constexpr usize k_max_reacts = 3;
 constexpr usize k_max_own_recalls = 2;
-constexpr usize k_max_onebot_searches = 3;
 constexpr usize k_max_onebot_queries = 3;
 constexpr usize k_max_reminders_set = 2;
 constexpr usize k_max_pending_reminders = 5;
@@ -195,7 +195,9 @@ std::optional<i64> parse_reminder(std::string_view text) {
     return id;
 }
 
-std::vector<provider::ToolDefinition> turn_tools(const TurnToolSet &set) {
+namespace {
+
+std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
     std::vector<provider::ToolDefinition> tools;
     {
         tools.push_back({
@@ -237,16 +239,8 @@ std::vector<provider::ToolDefinition> turn_tools(const TurnToolSet &set) {
                              .required = {"target"}},
         });
         tools.push_back({
-            .name = "search_onebot_actions",
-            .description = "搜索可调用的只读 OneBot 动作目录（例如查看群成员信息、群列表、群荣誉、转发消息等）",
-            .input_schema = {.properties = {{"query",
-                                             property("string",
-                                                      "搜索关键词或用途，例如 \"群成员\"、\"转发消息\"、\"群信息\"；留空返回完整目录")}},
-                             .required = {}},
-        });
-        tools.push_back({
             .name = "query_onebot_action",
-            .description = "调用一个只读 OneBot 动作查询实时信息。先用 search_onebot_actions 确认动作名和参数",
+            .description = "调用一个只读 OneBot 动作查询实时信息。先用 find_tools 查询 onebot 动作名和参数",
             .input_schema = {.properties = {{"action", property("string", "OneBot 动作名称，例如 \"get_group_member_info\"")},
                                             {"params", property("string", "JSON 格式的动作参数，例如 \"{\\\"user_id\\\": 123456}\"")}},
                              .required = {"action"}},
@@ -374,6 +368,156 @@ std::vector<provider::ToolDefinition> turn_tools(const TurnToolSet &set) {
         .input_schema = {.properties = {{"reason", property("string", "简短的理由")}}, .required = {"reason"}},
     });
     return tools;
+}
+
+constexpr std::string_view k_core_names[] = {"reply",          "stay_silent",  "wait",       "repeat",
+                                             "find_sticker",   "send_sticker", "search_web", "search_history",
+                                             "look_up_person", "look_up_term", "remember"};
+constexpr std::string_view k_deferred_names[] = {"find_expressions",    "react",          "poke",        "recall_own_message",
+                                                 "query_onebot_action", "update_fact",    "forget_fact", "inspect_self",
+                                                 "set_reminder",        "cancel_reminder"};
+
+std::vector<std::string> required_arguments(const provider::ToolDefinition &tool) {
+    if (!tool.raw_schema) return tool.input_schema.required;
+    std::vector<std::string> required;
+    if (const auto *items = field(*tool.raw_schema, "required"); items && items->is_array()) {
+        for (const auto &item : items->get_array())
+            if (item.is_string()) required.push_back(item.get_string());
+    }
+    return required;
+}
+
+std::string catalog_line(const provider::ToolDefinition &tool) {
+    std::string line = tool.name + "(";
+    bool first = true;
+    for (const auto &arg : required_arguments(tool)) {
+        if (!first) line += ", ";
+        line += bounded_utf8(arg, 80);
+        first = false;
+        if (line.size() > 512) break;
+    }
+    auto description = std::string_view(tool.description);
+    description = description.substr(0, description.find_first_of("\r\n"));
+    line += ")：" + bounded_utf8(description, 90) + "\n";
+    return line;
+}
+
+std::string tool_catalog(std::span<const provider::ToolDefinition> deferred, std::span<const provider::ToolDefinition> extra_deferred) {
+    constexpr usize k_catalog_bytes = 4096;
+    constexpr std::string_view ending = "完整参数或未列出的工具用 find_tools 查询。";
+    std::string result = "调用下列工具，arguments 填参数对象：\n";
+    for (const auto tools : {deferred, extra_deferred}) {
+        for (const auto &tool : tools) {
+            const auto line = catalog_line(tool);
+            if (result.size() + line.size() + ending.size() > k_catalog_bytes) continue;
+            result += line;
+        }
+    }
+    result += ending;
+    return result;
+}
+
+std::string lower_ascii(std::string_view value) {
+    std::string lower(value);
+    std::ranges::transform(lower, lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return lower;
+}
+
+std::string find_tool_definitions(std::span<const provider::ToolDefinition> deferred, std::string_view query, bool onebot_enabled) {
+    constexpr usize k_receipt_bytes = 12 * 1024;
+    constexpr usize k_schema_bytes = 8 * 1024;
+    constexpr std::string_view omitted = "\n结果太多或定义过长；请用更具体的名称查询。";
+    query = trim(query);
+    const auto needle = lower_ascii(query);
+    std::string result = "找到的工具定义：\n";
+    bool found = false;
+    bool truncated = false;
+    for (const auto &tool : deferred) {
+        if (!needle.empty() && !lower_ascii(tool.name).contains(needle) && !lower_ascii(tool.description).contains(needle)) continue;
+        found = true;
+        auto schema =
+            tool.raw_schema ? glz::write_json(*tool.raw_schema).value_or("{}") : glz::write_json(tool.input_schema).value_or("{}");
+        if (schema.size() > k_schema_bytes) {
+            truncated = true;
+            continue;
+        }
+        glz::generic definition = glz::generic::object_t{};
+        definition["name"] = tool.name;
+        definition["description"] = tool.description;
+        glz::generic input_schema;
+        if (glz::read_json(input_schema, schema)) continue;
+        definition["input_schema"] = std::move(input_schema);
+        auto line = glz::write_json(definition).value_or("{}") + "\n";
+        if (result.size() + line.size() + omitted.size() > k_receipt_bytes) {
+            truncated = true;
+            continue;
+        }
+        result += line;
+    }
+    if (onebot_enabled && (needle.empty() || needle == "onebot" || needle.starts_with("onebot "))) {
+        const auto action_query = needle.empty() ? std::string_view{} : trim(query.substr(6));
+        const auto actions = onebot::search_readonly_actions(action_query);
+        auto catalog = "\n只读 OneBot 动作：\n" + onebot::render_action_catalog(actions);
+        found = found || !actions.empty();
+        const auto remaining = k_receipt_bytes - result.size() - omitted.size();
+        if (catalog.size() > remaining) {
+            catalog = bounded_utf8(catalog, remaining);
+            truncated = true;
+        }
+        result += catalog;
+    }
+    if (!found) result += "没有匹配的工具。\n";
+    if (truncated) result += omitted;
+    return result;
+}
+
+} // namespace
+
+bool is_deferred_tool(std::string_view name) { return std::ranges::contains(k_deferred_names, name); }
+
+std::vector<provider::ToolDefinition> deferred_tools(const TurnToolSet &set) {
+    auto available = builtin_tools(set);
+    std::vector<provider::ToolDefinition> deferred;
+    for (const auto name : k_deferred_names) {
+        if (auto tool = std::ranges::find(available, name, &provider::ToolDefinition::name); tool != available.end())
+            deferred.push_back(std::move(*tool));
+    }
+    return deferred;
+}
+
+std::vector<provider::ToolDefinition> turn_tools(const TurnToolSet &set, std::span<const provider::ToolDefinition> extra_deferred) {
+    auto available = builtin_tools(set);
+    std::vector<provider::ToolDefinition> tools;
+    for (const auto name : k_core_names) {
+        if (auto tool = std::ranges::find(available, name, &provider::ToolDefinition::name); tool != available.end())
+            tools.push_back(std::move(*tool));
+    }
+    tools.push_back({.name = "call_tool",
+                     .description = tool_catalog(deferred_tools(set), extra_deferred),
+                     .input_schema = {.properties = {{"name", property("string", "要调用的工具名")},
+                                                     {"arguments", property("object", "工具的参数对象；无参数可省略")}},
+                                      .required = {"name"}}});
+    tools.push_back(
+        {.name = "find_tools",
+         .description = "查询工具的完整参数；查询 onebot 或留空还可查看只读 OneBot 动作目录",
+         .input_schema = {.properties = {{"query", property("string", "工具名或用途；onebot 后可接动作关键词")}}, .required = {"query"}}});
+    return tools;
+}
+
+std::expected<provider::ToolCall, std::string> unwrap_tool_call(const provider::ToolCall &call) {
+    const auto *name = field(call.input, "name");
+    if (!name || !name->is_string() || trim(name->get_string()).empty()) return std::unexpected("call_tool 的 name 要填写工具名。");
+    provider::ToolCall inner{.id = call.id, .name = std::string(trim(name->get_string())), .input = glz::generic::object_t{}};
+    if (inner.name == "call_tool") return std::unexpected("call_tool 不能嵌套调用。");
+    if (const auto *arguments = field(call.input, "arguments")) {
+        if (arguments->is_object()) {
+            inner.input = *arguments;
+        } else if (!arguments->is_string() || glz::read<glz::opts_validate{}>(inner.input, arguments->get_string()) ||
+                   !inner.input.is_object()) {
+            return std::unexpected("call_tool 的 arguments 要填写对象或 JSON 对象字符串。");
+        }
+    }
+    return inner;
 }
 
 std::expected<Plan, std::string> parse_call(const provider::ToolCall &call, const std::vector<store::StoredMessage> &rows) {
@@ -845,13 +989,9 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
     });
 
     handlers.push_back(ToolHandler{
-        .name = "search_onebot_actions",
-        .available = offered.onebot,
-        .limit = k_max_onebot_searches,
-        .run = [](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
-            const auto query = string_field(call.input, "query");
-            const auto matches = onebot::search_readonly_actions(query);
-            co_return Step{.receipt = onebot::render_action_catalog(matches)};
+        .name = "find_tools",
+        .run = [&ctx, onebot_enabled = offered.onebot](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
+            co_return Step{.receipt = find_tool_definitions(ctx.deferred, string_field(call.input, "query"), onebot_enabled)};
         },
     });
 
@@ -863,9 +1003,9 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
             const auto action_name = string_field(call.input, "action");
             const auto *entry = onebot::find_readonly_action(action_name);
             if (!entry) {
-                co_return Step{.receipt =
-                                   std::format("不支持动作 \"{}\"，或该动作不是只读查询动作。用 search_onebot_actions 查看支持的动作列表。",
-                                               action_name)};
+                co_return Step{
+                    .receipt = std::format("不支持动作 \"{}\"，或该动作不是只读查询动作。用 find_tools 查询 onebot 查看支持的动作列表。",
+                                           action_name)};
             }
             glz::generic_i64 params_val = glz::generic_i64::object_t{};
             if (const auto *p_field = field(call.input, "params")) {

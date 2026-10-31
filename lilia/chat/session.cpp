@@ -31,7 +31,8 @@ std::string render_tail(const TurnTail &tail, const ChatInfo &info) {
     const auto facts = section_size();
     if (!tail.presence.empty()) text += tail.presence + "\n";
     const auto presence = section_size();
-    if (!tail.reminders.empty()) text += "\n她定好的提醒（到时间会叫她；不需要了可以用 cancel_reminder 取消）：\n" + tail.reminders;
+    if (!tail.reminders.empty())
+        text += "\n她定好的提醒（到时间会叫她；不需要了可以用 call_tool 的 cancel_reminder 取消）：\n" + tail.reminders;
     const auto reminders = section_size();
     if (!tail.caller_hint.empty()) text += "\n" + tail.caller_hint + "\n";
     const auto caller_hint = section_size();

@@ -4,6 +4,7 @@
 #include <expected>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -95,7 +96,7 @@ struct TurnToolSet {
     bool poke = false;        ///< poke (groups only)
     bool expressions = false; ///< find_expressions
     bool react = false;       ///< react (groups only)
-    bool onebot = false;      ///< search_onebot_actions and query_onebot_action
+    bool onebot = false;      ///< read-only OneBot actions and recall_own_message
     bool facts = false;       ///< remember, update_fact, forget_fact
     bool jargon = false;      ///< look_up_term
 };
@@ -106,8 +107,14 @@ std::string render_reminders(const std::vector<store::Reminder> &reminders, i32 
 /// "r3" or "3" -> 3; nullopt when it is not a reminder number.
 std::optional<i64> parse_reminder(std::string_view text);
 
-/// The model's tools; the same every round, so they never break the cache.
-std::vector<provider::ToolDefinition> turn_tools(const TurnToolSet &set);
+/// Built-in tools reached through call_tool, filtered by this chat's capabilities.
+std::vector<provider::ToolDefinition> deferred_tools(const TurnToolSet &set);
+
+/// The core tools and the catalog of deferred tools; stable throughout a turn.
+std::vector<provider::ToolDefinition> turn_tools(const TurnToolSet &set, std::span<const provider::ToolDefinition> extra_deferred = {});
+
+/// Whether a built-in name is deferred, including tools unavailable in this chat.
+bool is_deferred_tool(std::string_view name);
 
 /// Reads the arguments of one model tool call. Targets are "#<row id>"
 /// among `rows`; waits are clamped to 1..60 seconds. A call it cannot read (a

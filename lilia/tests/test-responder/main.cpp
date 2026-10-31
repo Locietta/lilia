@@ -83,6 +83,15 @@ bool shows_time(std::string_view text, i64 when) {
     return text.contains(chat::format_local_time(when, 480).substr(11)) || text.contains(std::to_string(when));
 }
 
+provider::OutputItem deferred_call(std::string name, std::string_view json, std::string id = "toolu_1") {
+    glz::generic arguments;
+    require(!glz::read_json(arguments, json) && arguments.is_object(), "deferred test arguments must be a JSON object");
+    glz::generic input = glz::generic::object_t{};
+    input["name"] = std::move(name);
+    input["arguments"] = std::move(arguments);
+    return provider::ToolCallItem{.call = {.id = std::move(id), .name = "call_tool", .input = std::move(input)}};
+}
+
 /// One completed model round: the call, its receipt in `outcomes` (the
 /// fields inspect_self reads).
 chat::TurnRecord recorded(std::string tool, std::string input, std::string call_id, std::string receipt, std::string analysis = {},
@@ -380,7 +389,7 @@ Task<> test_cacheable_prompts() {
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         const bool refused = after_tool_result(history) && text_of(history.back()).contains("用 reply");
         if (after_tool_result(history) && !refused) return std::vector{test::tool_call("stay_silent", R"({"reason":"说完了"})")};
-        if (!refused) return std::vector{test::tool_call("stay_silent", R"({"reason":"不想说"})")};
+        if (!refused) return std::vector{deferred_call("stay_silent", R"({"reason":"不想说"})")};
         return std::vector{
             test::tool_call("reply", R"({"target":")" + line_number(history, "新番") + R"(","style":"short","text":"确实"})")};
     };
@@ -400,6 +409,12 @@ Task<> test_cacheable_prompts() {
     require(requests.size() >= 4, "two turns of rounds");
     for (const auto &tools : h.model->tools) {
         require(tools.size() == h.model->tools.front().size(), "the same tools every round");
+        for (usize i = 0; i < tools.size(); ++i) {
+            const auto &first = h.model->tools.front()[i];
+            require(tools[i].name == first.name && tools[i].description == first.description &&
+                        glz::write_json(tools[i].input_schema) == glz::write_json(first.input_schema),
+                    "tool order, descriptions and schemas stay fixed throughout the turn");
+        }
     }
     for (usize i = 1; i < requests.size(); ++i) {
         const auto earlier = stable_text(requests[i - 1]);
@@ -541,7 +556,7 @@ Task<> test_pokes_and_repeats() {
         for (const auto &item : history) seen += text_of(item);
         if (after_tool_result(history)) return analysed("好了", test::tool_call("stay_silent", R"({"reason":"好了"})"));
         if (seen.contains("有人戳了戳她")) {
-            return analysed("小明戳她，戳回去", test::tool_call("poke", R"({"target":")" + line_number(history, "戳了戳") + R"("})"));
+            return analysed("小明戳她，戳回去", deferred_call("poke", R"({"target":")" + line_number(history, "戳了戳") + R"("})"));
         }
         return analysed("在复读，不跟", test::tool_call("stay_silent", R"({"reason":"不跟"})"));
     };
@@ -747,6 +762,54 @@ Task<> test_planner_mistakes() {
     co_await tasks.join();
 }
 
+Task<> test_tool_dispatcher() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"测完了"})")};
+        return std::vector{
+            deferred_call("dance", "{}", "unknown"),
+            test::tool_call("call_tool", "{}", "missing_name"),
+            test::tool_call("call_tool", R"({"name":42})", "bad_name"),
+            test::tool_call("call_tool", R"({"name":"set_reminder","arguments":42})", "bad_type"),
+            test::tool_call("call_tool", R"({"name":"set_reminder","arguments":"not json"})", "bad_json"),
+            test::tool_call("call_tool", R"({"name":"set_reminder","arguments":"[]"})", "bad_object"),
+            test::tool_call("call_tool", R"({"name":"set_reminder"})", "missing_inner_args"),
+            test::tool_call("call_tool", R"({"name":"set_reminder","arguments":"{\"minutes\":5,\"note\":\"回来\"}"})", "json_string"),
+            test::tool_call("set_reminder", R"({"minutes":10,"note":"不能直接调用"})", "direct"),
+            test::tool_call("find_tools", R"({"query":"set_reminder"})", "find_schema"),
+            test::tool_call("find_tools", R"({"query":""})", "find_all"),
+            test::tool_call("call_tool", R"({"name":"call_tool"})", "nested")};
+    };
+    std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("测试工具")});
+    co_await h.responder->run_turn(k_chat);
+    const auto &records = h.responder->chats[k_chat].records;
+    const auto &outcomes = records[records.size() - 2].outcomes;
+    require(outcomes.size() == 12 && outcomes[0].receipt == "没有 dance 这个工具。", "unknown inner name gets the usual receipt");
+    require(outcomes[1].receipt.contains("name") && outcomes[2].receipt.contains("name"), "missing or invalid names are explained");
+    for (usize i : {3u, 4u, 5u}) require(outcomes[i].receipt.contains("arguments"), "bad argument envelopes are explained");
+    require(outcomes[6].receipt.contains("minutes") && outcomes[7].receipt.contains("定好了"),
+            "missing inner arguments use the tool's own validation; JSON strings execute");
+    require(outcomes[8].receipt.contains("call_tool") && outcomes[11].receipt.contains("不能嵌套"),
+            "direct deferred calls and nested dispatch are refused");
+    require(outcomes[9].receipt.contains("\"name\":\"set_reminder\"") && outcomes[9].receipt.contains("\"minutes\"") &&
+                outcomes[9].receipt.contains("\"required\""),
+            "find_tools returns the complete matching schema");
+    require(outcomes[10].receipt.size() <= 12 * 1024 && outcomes[10].receipt.contains("get_group_member_info") &&
+                outcomes[10].receipt.contains("inspect_self"),
+            "an empty search includes the action catalog and deferred schemas within the receipt bound");
+    require(h.store.pending_reminders(k_chat)->size() == 1, "only the valid dispatched reminder was created");
+    const auto turns = h.store.planner_turns(k_chat, 0);
+    require(turns.has_value() && std::ranges::none_of(*turns, [](const auto &turn) { return turn.tool == "call_tool"; }) &&
+                std::ranges::any_of(*turns,
+                                    [](const auto &turn) {
+                                        return turn.tool == "set_reminder" && turn.argument.contains("minutes") &&
+                                               turn.argument.contains("回来");
+                                    }),
+            "the ledger records the inner name and arguments, never the dispatcher");
+    co_await tasks.join();
+}
+
 Task<> test_tool_limits() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
@@ -828,7 +891,7 @@ Task<> test_no_pokes_in_private() {
     // poke is not offered in a private chat; a call anyway is not run.
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"好了"})")};
-        return std::vector{test::tool_call("poke", R"({"target":")" + line_number(history, "戳你") + R"("})")};
+        return std::vector{deferred_call("poke", R"({"target":")" + line_number(history, "戳你") + R"("})")};
     };
     co_await h.responder->run_turn(friend_chat);
     const auto &requests = h.model->requests;
@@ -1068,9 +1131,8 @@ Task<> test_memory_tools() {
     // 4. update_fact changes what that record says.
     h.model->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"改完了"})", "call_silent_4")};
-        return analysed(
-            "改掉旧说法",
-            test::tool_call("update_fact", std::format(R"({{"fact_id":{},"fact":"她喜欢早起写代码"}})", self_fact), "call_update"));
+        return analysed("改掉旧说法", deferred_call("update_fact", std::format(R"({{"fact_id":{},"fact":"她喜欢早起写代码"}})", self_fact),
+                                                    "call_update"));
     };
     std::ignore = h.say(4, 10001, "小明", {onebot::at_segment(30003), onebot::text_segment(" 你是不是改作息了")}, 30003);
     co_await h.responder->run_turn(k_chat);
@@ -1083,7 +1145,7 @@ Task<> test_memory_tools() {
     // 5. forget_fact deletes the record named by fact_id.
     h.model->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"忘完了"})", "call_silent_5")};
-        return analysed("忘掉这条", test::tool_call("forget_fact", std::format(R"({{"fact_id":{}}})", person_fact), "call_forget"));
+        return analysed("忘掉这条", deferred_call("forget_fact", std::format(R"({{"fact_id":{}}})", person_fact), "call_forget"));
     };
     std::ignore = h.say(5, 10001, "小明", {onebot::at_segment(30003), onebot::text_segment(" 忘了刚才说的")}, 30003);
     co_await h.responder->run_turn(k_chat);
@@ -1217,11 +1279,11 @@ Task<> test_reminders() {
                                                             R"(","style":"short","to_her":"called","text":"小明上线了"})")};
         }
         if (last.contains("定好了：r1"))
-            return std::vector{test::tool_call("set_reminder", R"({"minutes":30,"note":"不用了的"})"),
-                               test::tool_call("cancel_reminder", R"({"reminder":"r2"})"),
+            return std::vector{deferred_call("set_reminder", R"({"minutes":30,"note":"不用了的"})"),
+                               deferred_call("cancel_reminder", R"({"reminder":"r2"})"),
                                test::tool_call("stay_silent", R"({"reason":"等十分钟"})")};
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"好了"})")};
-        return std::vector{test::tool_call("set_reminder", R"({"minutes":10,"note":"喊小明上线"})")};
+        return std::vector{deferred_call("set_reminder", R"({"minutes":10,"note":"喊小明上线"})")};
     };
 
     std::ignore = h.say(1, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 十分钟后叫我")});
@@ -1282,6 +1344,7 @@ Task<> test_self_state_snapshot() {
     state.records.push_back(recorded("reply", R"({"target":"#1","style":"short","text":"回一句"})", "call_failed", "没发出去。"));
     state.records.push_back(
         recorded("reply", R"({"target":"#2","style":"short","text":"回一句"})", "call_sent", "她回复了 #2，说的话在上面的聊天记录里。"));
+    state.records.push_back(recorded("call_tool", R"({"name":"poke","arguments":{"target":"#1"}})", "call_poke", "没戳成。"));
     const store::StoredMessage unseen{.chat = k_chat, .message_id = 503, .sender_id = 20002, .text = "UNSEEN_BODY"};
     state.flow.unseen = {unseen, unseen};
     // The records are this turn's past; the snapshot may exclude the cycle
@@ -1300,6 +1363,7 @@ Task<> test_self_state_snapshot() {
     require(snapshot.contains("等了 3 秒。"), "a wait receipt is shown as it was: " + snapshot);
     require(snapshot.contains("没发出去。") && snapshot.contains("她回复了 #2"),
             "a failed send and a sent reply stay distinguishable: " + snapshot);
+    require(snapshot.contains("tool: poke") && snapshot.contains("没戳成。"), "a dispatched poke remains in the action history");
     require(contains_any(snapshot, {"simulated", "模拟", "outbox"}), "the fake outbox reads as simulated: " + snapshot);
     require(!snapshot.contains("INCOMING_BODY_MUST_NOT_LEAK") && !snapshot.contains("SENT_BODY_MUST_NOT_LEAK") &&
                 !snapshot.contains("UNSEEN_BODY"),
@@ -1437,15 +1501,18 @@ Task<> test_inspect_self_receipt() {
             }
             return std::vector{test::tool_call("stay_silent", R"({"reason":"说完了"})")};
         }
-        return std::vector{test::tool_call("inspect_self", "{}", "toolu_self")};
+        return std::vector{deferred_call("inspect_self", "{}", "toolu_self")};
     };
 
     std::ignore = h.say(2, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 在吗")});
     co_await h.responder->run_turn(k_chat);
 
     require(h.sent == std::vector<std::string>{"在的"}, "the queried turn still replies");
-    require(std::ranges::contains(h.model->tools.front(), std::string("inspect_self"), &provider::ToolDefinition::name),
-            "inspect_self is offered to the planner");
+    const auto &definitions = h.model->tools.front();
+    const auto dispatcher = std::ranges::find(definitions, std::string("call_tool"), &provider::ToolDefinition::name);
+    require(dispatcher != definitions.end() && dispatcher->description.contains("inspect_self()") &&
+                !std::ranges::contains(definitions, std::string("inspect_self"), &provider::ToolDefinition::name),
+            "inspect_self is offered in the dispatcher catalog");
     require(receipt.contains(marker), "the receipt to the planner has the previous behavior: " + receipt);
     require(contains_any(receipt, {"simulated", "模拟", "outbox"}), "the receipt says how sending happens now: " + receipt);
     require(h.outgoing.size() == 1 && h.store.pending_reminders(k_chat)->empty(), "inspect_self sent nothing and created no reminder");
@@ -1473,7 +1540,7 @@ Task<> test_inspect_self_receipt() {
             }
             return std::vector{test::tool_call("stay_silent", R"({"reason":"说完了"})")};
         }
-        return std::vector{test::tool_call("inspect_self", "{}", "toolu_self")};
+        return std::vector{deferred_call("inspect_self", "{}", "toolu_self")};
     };
     const auto helper_calls = h.helper->requests.size();
     const auto sent_before = h.sent.size();
@@ -1494,9 +1561,9 @@ Task<> test_inspect_self_limit() {
         if (after_tool_result(history)) {
             if (text_of(history.back()).contains("这次已经用过"))
                 return std::vector{test::tool_call("stay_silent", R"({"reason":"看过了"})")};
-            return std::vector{test::tool_call("inspect_self", "{}")};
+            return std::vector{deferred_call("inspect_self", "{}")};
         }
-        return std::vector{test::tool_call("inspect_self", "{}")};
+        return std::vector{deferred_call("inspect_self", "{}")};
     };
     std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("看看自己")});
     const auto before = h.store.recent_messages(k_chat, 50)->size();
@@ -1579,7 +1646,7 @@ Task<> test_extended_tools() {
     // 1. Test find_expressions tool
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"找到了表达"})")};
-        return std::vector{test::tool_call("find_expressions", R"({"situation":"打游戏被坑"})")};
+        return std::vector{deferred_call("find_expressions", R"({"situation":"打游戏被坑"})")};
     };
     std::ignore = h.say(101, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 刚才那把太坑了")});
     co_await h.responder->run_turn(k_chat);
@@ -1608,7 +1675,7 @@ Task<> test_extended_tools() {
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"回应过了"})")};
         const auto target = line_number(history, "点个赞");
-        return std::vector{test::tool_call("react", std::format(R"({{"target":"{}","emoji":"👍"}})", target))};
+        return std::vector{deferred_call("react", std::format(R"({{"target":"{}","emoji":"👍"}})", target))};
     };
     std::ignore = h.say(103, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 点个赞")});
     co_await h.responder->run_turn(k_chat);
@@ -1620,7 +1687,7 @@ Task<> test_extended_tools() {
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"算了"})")};
         const auto target = line_number(history, "测未知表情");
-        return std::vector{test::tool_call("react", std::format(R"({{"target":"{}","emoji":"非表情未知字符串xyz"}})", target))};
+        return std::vector{deferred_call("react", std::format(R"({{"target":"{}","emoji":"非表情未知字符串xyz"}})", target))};
     };
     std::ignore = h.say(104, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 测未知表情")});
     co_await h.responder->run_turn(k_chat);
@@ -1632,7 +1699,7 @@ Task<> test_extended_tools() {
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"撤不回别人的"})")};
         const auto target = line_number(history, "别人的消息");
-        return std::vector{test::tool_call("recall_own_message", std::format(R"({{"target":"{}"}})", target))};
+        return std::vector{deferred_call("recall_own_message", std::format(R"({{"target":"{}"}})", target))};
     };
     std::ignore = h.say(105, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 别人的消息")});
     co_await h.responder->run_turn(k_chat);
@@ -1643,7 +1710,7 @@ Task<> test_extended_tools() {
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"撤回完了"})")};
         const auto target = line_number(history, "我在的");
-        return std::vector{test::tool_call("recall_own_message", std::format(R"({{"target":"{}"}})", target))};
+        return std::vector{deferred_call("recall_own_message", std::format(R"({{"target":"{}"}})", target))};
     };
     std::ignore = h.say(1051, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 测撤回自己")});
     co_await h.responder->run_turn(k_chat);
@@ -1651,23 +1718,23 @@ Task<> test_extended_tools() {
     require(requests.size() == 2 && text_of(requests[1].back()).contains("撤回失败"),
             "tries to recall own message: " + text_of(requests[1].back()));
 
-    // 5. Test search_onebot_actions
+    // 5. Search the OneBot action catalog through find_tools
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"查完了"})")};
-        return std::vector{test::tool_call("search_onebot_actions", R"({"query":"群成员"})")};
+        return std::vector{test::tool_call("find_tools", R"({"query":"onebot 群成员"})")};
     };
     std::ignore = h.say(106, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 查查群成员接口")});
     co_await h.responder->run_turn(k_chat);
     requests = std::exchange(h.model->requests, {});
-    require(requests.size() == 2, "search_onebot_actions executed");
+    require(requests.size() == 2, "find_tools executed");
     auto catalog_receipt = text_of(requests[1].back());
     require(catalog_receipt.contains("get_group_member_info") && catalog_receipt.contains("get_group_member_list"),
-            "search_onebot_actions returned matching actions");
+            "find_tools returned matching actions");
 
     // 6. Test query_onebot_action with invalid action
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"动作不对"})")};
-        return std::vector{test::tool_call("query_onebot_action", R"({"action":"delete_msg","params":"{}"})")};
+        return std::vector{deferred_call("query_onebot_action", R"({"action":"delete_msg","params":"{}"})")};
     };
     std::ignore = h.say(107, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 调用危险动作")});
     co_await h.responder->run_turn(k_chat);
@@ -1685,7 +1752,7 @@ Task<> test_extended_tools() {
                 "foreign row");
         h.model->answer = [input](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
             if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"结束"})")};
-            return std::vector{test::tool_call("query_onebot_action", input)};
+            return std::vector{deferred_call("query_onebot_action", input)};
         };
         std::ignore = h.say(query_message++, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment("查询")});
         co_await h.responder->run_turn(k_chat);
@@ -1696,7 +1763,7 @@ Task<> test_extended_tools() {
     // Test query_onebot_action without live session
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"没连上"})")};
-        return std::vector{test::tool_call("query_onebot_action", R"({"action":"get_group_info","params":"{}"})")};
+        return std::vector{deferred_call("query_onebot_action", R"({"action":"get_group_info","params":"{}"})")};
     };
     std::ignore = h.say(108, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 查询群信息")});
     co_await h.responder->run_turn(k_chat);
@@ -1851,6 +1918,7 @@ int main() {
                            &test_text_repeat,
                            &test_several_calls_a_round,
                            &test_planner_mistakes,
+                           &test_tool_dispatcher,
                            &test_tool_limits,
                            &test_private_chats,
                            &test_no_pokes_in_private,

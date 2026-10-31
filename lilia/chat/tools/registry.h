@@ -45,6 +45,7 @@ struct ToolContext {
     const store::ChatKey &chat;
     const ChatInfo &info;
     const std::vector<store::StoredMessage> &rows;
+    const std::vector<provider::ToolDefinition> &deferred;
     std::string_view presence;
     usize &waits;
     usize &replies;
@@ -63,8 +64,8 @@ struct ToolHandler {
     usize used = 0; ///< calls run this turn
 };
 
-/// The model's tools; the same every round, so they never break the cache.
-std::vector<provider::ToolDefinition> turn_tools(const TurnToolSet &set);
+/// Decodes a call_tool envelope, preserving its id for the tool result.
+std::expected<provider::ToolCall, std::string> unwrap_tool_call(const provider::ToolCall &call);
 
 /// Reads the arguments of one model tool call. Targets are "#<row id>"
 /// among `rows`; waits are clamped to 1..60 seconds. A call it cannot read (a

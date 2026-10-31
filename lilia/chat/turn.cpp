@@ -230,6 +230,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                               .onebot = true,
                               .facts = knows_people,
                               .jargon = config.learning.enabled && config.learning.jargon};
+    const auto deferred = deferred_tools(offered);
     auto tools = turn_tools(offered);
     auto mcp_tools = mcp ? mcp->snapshot(chat.id) : std::vector<mcp::Tool>{};
     std::erase_if(mcp_tools, [&](const auto &tool) {
@@ -298,8 +299,9 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         // The notice that called her: a poke, or a reminder of hers.
         if (const auto it = called ? std::ranges::find(rows, *called, &store::StoredMessage::message_id) : rows.end();
             it != rows.end() && is_notice(*it)) {
-            out.push_back(it->sender_name == k_reminder_sender ? std::format("#{} 是她自己定的提醒，到时间了。", it->row_id) :
-                                                                 std::format("#{} 有人戳了戳她。", it->row_id));
+            out.push_back(it->sender_name == k_reminder_sender ?
+                              std::format("#{} 是她自己定的提醒，到时间了。", it->row_id) :
+                              std::format("#{} 有人戳了戳她（可以用 call_tool 的 poke 戳回去）。", it->row_id));
         }
         if (chat.type != "group") return out;
         const auto join = [](const std::vector<std::string> &items) {
@@ -375,6 +377,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         .chat = chat,
         .info = info,
         .rows = rows,
+        .deferred = deferred,
         .presence = notes.presence,
         .waits = waits,
         .replies = replies,
@@ -464,25 +467,45 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                 record.outcomes.push_back({.call_id = call->id, .receipt = skipped});
                 continue;
             }
-            auto parsed = parse_call(*call, rows);
-            auto what = string_field(call->input, "feeling");
-            if (what.empty()) what = string_field(call->input, "query");
-            if (what.empty()) what = string_field(call->input, "sticker");
-            if (what.empty()) what = string_field(call->input, "text");
-            if (what.empty()) what = string_field(call->input, "note");
-            if (what.empty()) what = string_field(call->input, "reminder");
-            if (what.empty()) what = string_field(call->input, "situation");
-            if (what.empty()) what = string_field(call->input, "emoji");
-            if (what.empty()) what = string_field(call->input, "action");
-            if (call->name.starts_with("mcp__")) what = bounded_utf8(glz::write_json(call->input).value_or("{}"), 8000);
-            const i64 turn_id = log_turn(call->name, std::move(what), parsed ? *parsed : Plan{.reason = parsed.error()});
-            auto external = std::ranges::find_if(mcp_tools, [&](const auto &tool) { return tool.definition.name == call->name; });
+            const bool dispatched = call->name == "call_tool";
+            provider::ToolCall inner;
+            const provider::ToolCall *active = call;
+            if (dispatched) {
+                auto decoded = unwrap_tool_call(*call);
+                if (!decoded) {
+                    auto name = string_field(call->input, "name");
+                    name = std::string(trim(name));
+                    if (name == "call_tool") name.clear();
+                    std::ignore = log_turn(std::move(name), {}, {.reason = decoded.error()});
+                    record.outcomes.push_back({.call_id = call->id, .receipt = decoded.error()});
+                    continue;
+                }
+                inner = std::move(*decoded);
+                active = &inner;
+            }
+            auto parsed = parse_call(*active, rows);
+            auto what = string_field(active->input, "feeling");
+            if (what.empty()) what = string_field(active->input, "query");
+            if (what.empty()) what = string_field(active->input, "sticker");
+            if (what.empty()) what = string_field(active->input, "text");
+            if (what.empty()) what = string_field(active->input, "note");
+            if (what.empty()) what = string_field(active->input, "reminder");
+            if (what.empty()) what = string_field(active->input, "situation");
+            if (what.empty()) what = string_field(active->input, "emoji");
+            if (what.empty()) what = string_field(active->input, "action");
+            if (dispatched || active->name.starts_with("mcp__")) what = bounded_utf8(glz::write_json(active->input).value_or("{}"), 8000);
+            const i64 turn_id = log_turn(active->name, std::move(what), parsed ? *parsed : Plan{.reason = parsed.error()});
+            if (!dispatched && is_deferred_tool(active->name)) {
+                record.outcomes.push_back({.call_id = call->id, .receipt = std::format("请通过 call_tool 使用 {}。", active->name)});
+                continue;
+            }
+            auto external = std::ranges::find_if(mcp_tools, [&](const auto &tool) { return tool.definition.name == active->name; });
             if (external != mcp_tools.end()) {
-                record.outcomes.push_back(co_await mcp->call(*external, *call, mcp_budget));
+                record.outcomes.push_back(co_await mcp->call(*external, *active, mcp_budget));
                 continue;
             }
             const auto step =
-                co_await execute_tool_call(handlers, *call, std::move(parsed), turn_id, analysis, must_still_speak(), replies > 0);
+                co_await execute_tool_call(handlers, *active, std::move(parsed), turn_id, analysis, must_still_speak(), replies > 0);
             record.outcomes.push_back({.call_id = call->id, .receipt = step.receipt});
             if (step.next == Next::PAUSE) skipped = "没有执行：等完先看看情况，再决定要不要做。";
             if (step.next == Next::END) {

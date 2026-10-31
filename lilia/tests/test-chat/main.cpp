@@ -331,36 +331,55 @@ void test_planner() {
     const auto sticker = chat::parse_plan({OutputItem(tool_call("send_sticker", R"({"sticker":"s12"})"))}, rows);
     require(!sticker.reply && sticker.sticker == "s12", "a sticker by its number");
 
-    // The tools never change between rounds; what is offered follows the chat.
-    // inspect_self is a zero-argument tool offered before set_reminder.
+    // The core order is fixed; less common tools are in call_tool's catalog.
     const auto names = [](const std::vector<provider::ToolDefinition> &tools) {
         std::vector<std::string> out;
         for (const auto &tool : tools) out.push_back(tool.name);
         return out;
     };
-    const auto expect_self_before_reminder = [](std::vector<std::string> offered) {
-        const auto self = std::ranges::find(offered, std::string("inspect_self"));
-        const auto reminder = std::ranges::find(offered, std::string("set_reminder"));
-        require(self != offered.end() && reminder != offered.end() && self < reminder, "inspect_self comes before set_reminder");
-        std::erase(offered, std::string("inspect_self"));
-        return offered;
-    };
-    require(expect_self_before_reminder(names(chat::turn_tools({}))) ==
-                std::vector<std::string>{"reply", "repeat", "wait", "set_reminder", "cancel_reminder", "stay_silent"},
-            "reply, repeat, wait, reminders, stay_silent, plus inspect_self");
-    require(expect_self_before_reminder(
-                names(chat::turn_tools({.memory = true, .people = true, .web = true, .stickers = true, .poke = true}))) ==
-                std::vector<std::string>{"reply", "find_sticker", "send_sticker", "repeat", "wait", "poke", "search_history",
-                                         "look_up_person", "search_web", "set_reminder", "cancel_reminder", "stay_silent"},
-            "with stickers, pokes, memory, people and the web, plus inspect_self");
-    require(expect_self_before_reminder(names(chat::turn_tools({.jargon = true}))) ==
-                std::vector<std::string>{"reply", "repeat", "wait", "look_up_term", "set_reminder", "cancel_reminder", "stay_silent"},
-            "with jargon learning, plus inspect_self");
+    require(names(chat::turn_tools({})) == std::vector<std::string>{"reply", "stay_silent", "wait", "repeat", "call_tool", "find_tools"},
+            "the minimal core order");
+    const chat::TurnToolSet all{.memory = true,
+                                .people = true,
+                                .web = true,
+                                .stickers = true,
+                                .poke = true,
+                                .expressions = true,
+                                .react = true,
+                                .onebot = true,
+                                .facts = true,
+                                .jargon = true};
+    require(names(chat::turn_tools(all)) == std::vector<std::string>{"reply", "stay_silent", "wait", "repeat", "find_sticker",
+                                                                     "send_sticker", "search_web", "search_history", "look_up_person",
+                                                                     "look_up_term", "remember", "call_tool", "find_tools"},
+            "all offered core tools keep their specified order");
+    require(names(chat::turn_tools({.jargon = true})) ==
+                std::vector<std::string>{"reply", "stay_silent", "wait", "repeat", "look_up_term", "call_tool", "find_tools"},
+            "jargon lookup stays in the core");
+    const auto deferred = chat::deferred_tools(all);
+    require(names(deferred) == std::vector<std::string>{"find_expressions", "react", "poke", "recall_own_message", "query_onebot_action",
+                                                        "update_fact", "forget_fact", "inspect_self", "set_reminder", "cancel_reminder"},
+            "the deferred built-ins are listed in order without search_onebot_actions");
     const auto zero_tools = chat::turn_tools({});
-    const auto self_it = std::ranges::find(zero_tools, std::string("inspect_self"), &provider::ToolDefinition::name);
-    require(self_it != zero_tools.end() && self_it->input_schema.required.empty() && self_it->input_schema.properties.empty() &&
+    const auto self_it = std::ranges::find(deferred, std::string("inspect_self"), &provider::ToolDefinition::name);
+    require(self_it != deferred.end() && self_it->input_schema.required.empty() && self_it->input_schema.properties.empty() &&
                 !self_it->description.empty(),
-            "inspect_self takes no arguments");
+            "deferred inspect_self takes no arguments");
+    const auto call = std::ranges::find(zero_tools, std::string("call_tool"), &provider::ToolDefinition::name);
+    require(call != zero_tools.end() && call->input_schema.required == std::vector<std::string>{"name"} &&
+                call->input_schema.properties.at("arguments").type == "object" &&
+                call->description.contains("set_reminder(minutes, note)") && call->description.contains("inspect_self()") &&
+                !call->description.contains("poke(") && call->description.contains("find_tools"),
+            "call_tool carries its schema and only the available deferred tools");
+    const auto schema = glz::read_json<glz::generic>(R"({"type":"object","required":["example"]})").value();
+    std::vector<provider::ToolDefinition> extras;
+    for (usize i = 0; i < 100; ++i)
+        extras.push_back({.name = std::format("extra_{}", i), .description = std::string(300, 'x'), .raw_schema = schema});
+    const auto bounded_tools = chat::turn_tools({}, extras);
+    const auto bounded_call = std::ranges::find(bounded_tools, std::string("call_tool"), &provider::ToolDefinition::name);
+    require(bounded_call != bounded_tools.end() && bounded_call->description.size() <= 4096 &&
+                bounded_call->description.contains("extra_0(example)") && bounded_call->description.contains("find_tools"),
+            "the compact catalog reads required arguments from raw schemas and stays bounded");
     const auto reply_schema = [](const chat::TurnToolSet &set) { return chat::turn_tools(set).front().input_schema.required; };
     require(std::ranges::contains(reply_schema({}), std::string("text")) && !std::ranges::contains(reply_schema({}), std::string("intent")),
             "a planner that writes gives the text, else an intent");

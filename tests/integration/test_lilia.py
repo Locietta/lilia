@@ -702,21 +702,30 @@ def test_reply_and_reconnect(tmp_path):
     planner, follow_up = turns
     assert [tool["name"] for tool in planner["tools"]] == [
         "reply",
+        "stay_silent",
+        "wait",
+        "repeat",
+        "search_web",
+        "look_up_term",
+        "call_tool",
+        "find_tools",
+    ]
+    assert follow_up["tools"] == planner["tools"], (
+        "definitions stay fixed across rounds"
+    )
+    dispatcher = next(tool for tool in planner["tools"] if tool["name"] == "call_tool")
+    for name in (
         "find_expressions",
         "react",
         "recall_own_message",
-        "search_onebot_actions",
         "query_onebot_action",
-        "repeat",
-        "wait",
         "poke",
-        "look_up_term",
-        "search_web",
         "inspect_self",
         "set_reminder",
         "cancel_reminder",
-        "stay_silent",
-    ]
+    ):
+        assert name + "(" in dispatcher["description"], name
+    assert "search_onebot_actions" not in dispatcher["description"]
     # The round, its result, then her own lines: one persistent history.
     assert (
         follow_up["messages"][: len(planner["messages"]) - 1]

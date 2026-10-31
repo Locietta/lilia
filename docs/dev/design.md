@@ -69,21 +69,20 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       far better with this structure than from text (Tan et al. 2023; Penzo et
       al. 2024): in a four-person group, friends say 你 to each other.
     - Each round it writes a short analysis, then calls tools
-      (`chat/tools/registry.*`, extracted 2026-10-26):
-      `reply(target, to_her, quote, at, style, text)`, `find_expressions(situation)`
-      (up to 8 MMR-ranked learned expressions on demand),
-      `find_sticker(feeling)`, `send_sticker(sticker)`, `repeat` (text or a
-      sticker), `react(target, emoji)` (`set_msg_emoji_like` on a group line),
-      `recall_own_message(target)` (`delete_msg` on her own line, marking the
-      stored row recalled), `wait(seconds)`, `poke(target)`,
-      `search_history(query)`, `look_up_person(target)` (the facts she noted
-      about herself or whoever wrote the target line), `search_web(query)`, `inspect_self()`,
-      `remember`, `update_fact`, `forget_fact`,
-      `search_onebot_actions(query)` and `query_onebot_action(action, params)`
-      (two-stage read-only OneBot gateway whose group/message queries stay in
-      the current chat, with `#<row_id>` translation to message or forward IDs),
-      `set_reminder(minutes, note)` and `cancel_reminder(reminder)`, or
-      `stay_silent(reason)`; no call means silence.
+      (`chat/tools/registry.*`, extracted 2026-10-26). A stable core contains
+      `reply`, `stay_silent`, `wait`, `repeat`, sticker search and sending,
+      web and history search, person and slang lookups, and `remember` when
+      available. `call_tool(name, arguments)` reaches the less common tools;
+      its compact catalog lists the tools available here. `find_tools(query)`
+      returns their complete schemas and the read-only OneBot action catalog
+      (2026-10-31). The list stays fixed throughout a turn.
+      Deferred tools include expression search (up to 8 MMR-ranked learned
+      expressions), `react`, `poke`, `recall_own_message`, `inspect_self`,
+      fact updates and deletions, reminders, and `query_onebot_action`. The
+      OneBot gateway confines group and message queries to the current chat,
+      translating `#<row_id>` to message or forward IDs. Dispatcher calls use
+      the inner tool's availability, limits and receipts, and log the inner
+      name and arguments. No call means silence.
     - Reminders (2026-10-24) are her own timer, for what she said she would
       come back to ("十分钟后喊大家"). They are stored (`reminders`), so a
       restart keeps them; the pending ones are listed in the tail. Every 15 s
