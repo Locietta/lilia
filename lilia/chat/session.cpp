@@ -60,7 +60,8 @@ provider::History render_session(std::string_view prompt, const ChatInfo &info, 
 
     provider::Item user{.role = provider::Role::USER};
     std::string lines = chat_place(info) + "\n\n";
-    if (!earlier.empty()) lines += std::format("更早的聊天（已经不在下面的记录里，这是当时的摘要）：\n{}\n", earlier);
+    if (!earlier.empty())
+        lines += std::format("更早的聊天（已经不在下面的记录里，这是最近几段的摘要；再早的要用 search_history 查）：\n{}\n", earlier);
     lines += "聊天记录（行首是消息编号）：\n";
     const auto flush_lines = [&] {
         if (lines.empty()) return;

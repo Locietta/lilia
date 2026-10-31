@@ -175,8 +175,9 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       settled, with recall cues). Since 2026-10-19 the summariser also gets
       her own rounds about those lines (`render_rounds`: analysis and
       results), which only she knows, and keeps her stances and promises as
-      hers, so she can still stand by what she said once it scrolls out. The newest 10 lead the model's log, in
-      the cached part; older ones come back through recall. MaiBot shows
+      hers, so she can still stand by what she said once it scrolls out. The newest 3 lead the model's log, in
+      the cached part (10 until 2026-10-31); older ones come back through
+      recall or `search_history`. MaiBot shows
       none of them, only the one recalled (a cue above 0.8 against the last
       12 lines); showing the newest is lilia's choice.
     - Limits: 16 rounds per turn, 3 waits in a row (MaiBot's), 3 replies per

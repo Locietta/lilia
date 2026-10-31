@@ -55,9 +55,9 @@ std::string render_facts(const std::vector<store::PersonFact> &facts, bool with_
 
 // Window summaries preserve departing context; legacy rolling summaries remain searchable.
 
-/// Window summaries shown ahead of the model's log. MaiBot keeps the newest
-/// 10 in its history too, but hides them from the model and only recalls.
-inline constexpr usize k_earlier_summaries = 10;
+/// Window summaries shown ahead of the model's log; older ones are found
+/// through search_history (and recall).
+inline constexpr usize k_earlier_summaries = 3;
 
 struct SummaryResult {
     std::string summary;
