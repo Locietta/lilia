@@ -75,6 +75,13 @@ struct ToolHandler {
 /// Decodes a call_tool envelope, preserving its id for the tool result.
 std::expected<provider::ToolCall, std::string> unwrap_tool_call(const provider::ToolCall &call);
 
+/// The find_tools receipt for `query`: matching built-in schemas, MCP raw
+/// schemas, and the read-only OneBot catalogue when asked. An exact tool name
+/// wins over substring matches.
+std::string render_tool_definitions(std::span<const provider::ToolDefinition> deferred, std::string_view query, bool onebot_enabled);
+std::string render_tool_definitions(std::span<const provider::ToolDefinition> deferred, std::span<const mcp::Tool> mcp_tools,
+                                    std::string_view query, bool onebot_enabled);
+
 /// Reads the arguments of one model tool call. Targets are "#<row id>"
 /// among `rows`; waits are clamped to 1..60 seconds. A call it cannot read (a
 /// target not shown, a wait without seconds) gives the receipt telling the

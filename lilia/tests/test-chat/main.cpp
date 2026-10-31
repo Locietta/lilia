@@ -14,6 +14,7 @@
 #include <lilia/chat/delivery.h>
 #include <lilia/chat/flow.h>
 #include <lilia/chat/session.h>
+#include <lilia/chat/tools/registry.h>
 #include <lilia/chat/trigger.h>
 #include <lilia/chat/typos.h>
 #include <lilia/learn/segment.h>
@@ -380,6 +381,21 @@ void test_planner() {
     require(bounded_call != bounded_tools.end() && bounded_call->description.size() <= 4096 &&
                 bounded_call->description.contains("extra_0(example)") && bounded_call->description.contains("find_tools"),
             "the compact catalog reads required arguments from raw schemas and stays bounded");
+    // An exact MCP name must not lose to a longer name whose schema sorts first
+    // and fills the bounded receipt.
+    const auto large_schema =
+        glz::read_json<glz::generic>(R"({"type":"object","required":["x"],"properties":{"x":{"type":"string","description":")" +
+                                     std::string(7000, 'x') + R"("}}})")
+            .value();
+    const auto exact_definition = [&](std::vector<provider::ToolDefinition> candidates) {
+        const auto receipt = chat::render_tool_definitions(candidates, "mcp__s__lookup", false);
+        require(receipt.contains(R"("name":"mcp__s__lookup")") && !receipt.contains("mcp__s__lookup_extra"),
+                "an exact tool name wins over a longer substring name: " + receipt.substr(0, 300));
+    };
+    exact_definition({{.name = "mcp__s__lookup_extra", .description = "same", .raw_schema = large_schema},
+                      {.name = "mcp__s__lookup", .description = "same", .raw_schema = large_schema}});
+    exact_definition({{.name = "mcp__s__lookup", .description = "same", .raw_schema = large_schema},
+                      {.name = "mcp__s__lookup_extra", .description = "same", .raw_schema = large_schema}});
     const auto reply_schema = [](const chat::TurnToolSet &set) { return chat::turn_tools(set).front().input_schema.required; };
     require(std::ranges::contains(reply_schema({}), std::string("text")) && !std::ranges::contains(reply_schema({}), std::string("intent")),
             "a planner that writes gives the text, else an intent");

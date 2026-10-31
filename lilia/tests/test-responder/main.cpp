@@ -1817,7 +1817,41 @@ Task<> test_look_up_term() {
     auto unknown_receipt = text_of(requests[1].back());
     require(unknown_receipt.contains("她还没记下「未知词语」的意思。"), "unknown term receipt: " + unknown_receipt);
 
-    // 3. Test 3-call limit per turn
+    // 3. Long meanings and echoed terms stay bounded, including multibyte text.
+    const std::string long_meaning = std::string(2000, '长') + "。第二句";
+    require(h.store.add_jargon_hit("LONGLONG", k_chat, "snippet", h.clock, 0).has_value(), "add a long-meaning jargon hit");
+    auto long_term = h.store.jargon_by_content("LONGLONG");
+    require(long_term.has_value() && *long_term, "read the long-meaning term");
+    require(h.store.set_jargon_inference((*long_term)->id, long_meaning, 1, 1, false).has_value(), "set the long meaning");
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"长词"})")};
+        return std::vector{test::tool_call("look_up_term", R"({"term":"LONGLONG"})")};
+    };
+    std::ignore = h.say(203, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 长词是什么")});
+    co_await h.responder->run_turn(k_chat);
+    requests = std::exchange(h.model->requests, {});
+    require(requests.size() == 2, "long term look_up_term executed");
+    auto long_receipt = std::string();
+    for (const auto &part : requests[1].back().parts)
+        if (const auto *outcome = std::get_if<ToolOutcome>(&part)) long_receipt = outcome->receipt;
+    require(long_receipt.size() <= 600 && long_receipt.contains("…"), "a long meaning is truncated with a marker: " + long_receipt);
+
+    const std::string long_query(1000, 'x');
+    h.model->answer = [long_query](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"长未知词"})")};
+        return std::vector{test::tool_call("look_up_term", std::format(R"({{"term":"{}"}})", long_query))};
+    };
+    std::ignore = h.say(204, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 长未知词")});
+    co_await h.responder->run_turn(k_chat);
+    requests = std::exchange(h.model->requests, {});
+    require(requests.size() == 2, "long unknown look_up_term executed");
+    auto long_unknown_receipt = std::string();
+    for (const auto &part : requests[1].back().parts)
+        if (const auto *outcome = std::get_if<ToolOutcome>(&part)) long_unknown_receipt = outcome->receipt;
+    require(long_unknown_receipt.size() <= 600 && long_unknown_receipt.contains("…"),
+            "an echoed long term is truncated with a marker: " + long_unknown_receipt);
+
+    // 4. Test 3-call limit per turn
     int calls = 0;
     h.model->answer = [&calls](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (++calls <= 4) {
@@ -1825,7 +1859,7 @@ Task<> test_look_up_term() {
         }
         return std::vector{test::tool_call("stay_silent", R"({"reason":"达到上限"})")};
     };
-    std::ignore = h.say(203, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 测上限")});
+    std::ignore = h.say(205, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 测上限")});
     co_await h.responder->run_turn(k_chat);
     requests = std::exchange(h.model->requests, {});
     require(requests.size() == 5, "4 look_up_term calls made in one turn");

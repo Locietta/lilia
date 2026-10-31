@@ -438,13 +438,20 @@ std::string find_tool_definitions(std::span<const provider::ToolDefinition> defe
     constexpr std::string_view omitted = "\n结果太多或定义过长；请用更具体的名称查询。";
     query = trim(query);
     const auto needle = lower_ascii(query);
-    std::vector<const provider::ToolDefinition *> matches;
+    std::vector<const provider::ToolDefinition *> exact;
+    std::vector<const provider::ToolDefinition *> partial;
     const auto collect = [&](const provider::ToolDefinition &tool) {
-        if (needle.empty() || lower_ascii(tool.name).contains(needle) || lower_ascii(tool.description).contains(needle))
-            matches.push_back(&tool);
+        const auto name = lower_ascii(tool.name);
+        if (!needle.empty() && name == needle)
+            exact.push_back(&tool);
+        else if (needle.empty() || name.contains(needle) || lower_ascii(tool.description).contains(needle))
+            partial.push_back(&tool);
     };
     for (const auto &tool : deferred) collect(tool);
     for (const auto &tool : mcp_tools) collect(tool.definition);
+    // An exact name is unambiguous: a longer name that contains it may sort
+    // first and fill a bounded receipt before the requested schema is reached.
+    auto matches = exact.empty() ? std::move(partial) : std::move(exact);
     std::string result = "找到的工具：\n";
     bool found = !matches.empty();
     bool truncated = false;
@@ -511,6 +518,15 @@ std::string find_tool_definitions(std::span<const provider::ToolDefinition> defe
 } // namespace
 
 bool is_deferred_tool(std::string_view name) { return std::ranges::contains(k_deferred_names, name); }
+
+std::string render_tool_definitions(std::span<const provider::ToolDefinition> deferred, std::string_view query, bool onebot_enabled) {
+    return find_tool_definitions(deferred, {}, query, onebot_enabled);
+}
+
+std::string render_tool_definitions(std::span<const provider::ToolDefinition> deferred, std::span<const mcp::Tool> mcp_tools,
+                                    std::string_view query, bool onebot_enabled) {
+    return find_tool_definitions(deferred, mcp_tools, query, onebot_enabled);
+}
 
 std::vector<provider::ToolDefinition> deferred_tools(const TurnToolSet &set) {
     auto available = builtin_tools(set);
@@ -831,6 +847,11 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
         .available = offered.jargon,
         .limit = k_max_jargon_look_ups,
         .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
+            constexpr usize k_receipt_bytes = 600;
+            const auto bounded = [&](std::string text) {
+                if (text.size() <= k_receipt_bytes) return text;
+                return bounded_utf8(text, k_receipt_bytes - 3) + "…";
+            };
             const auto raw_term = string_field(call.input, "term");
             const auto term_query = trim(raw_term);
             if (term_query.empty()) co_return Step{.receipt = "她还没记下「」的意思。"};
@@ -842,10 +863,11 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                 return learn::normalize_match_text(term.content) == key;
             });
             if (it == terms.end()) {
-                co_return Step{.receipt = std::format("她还没记下「{}」的意思。", term_query)};
+                co_return Step{.receipt = bounded(std::format("她还没记下「{}」的意思。", term_query))};
             }
-            log::info("{} looks up slang term {}: {}", detail::describe(ctx.chat), it->content, it->meaning);
-            co_return Step{.receipt = std::format("「{}」见过 {} 次：{}", it->content, it->count, learn::first_sentence(it->meaning))};
+            log::info("{} looks up slang term f{}: {} bytes", detail::describe(ctx.chat), it->id, it->meaning.size());
+            co_return Step{.receipt =
+                               bounded(std::format("「{}」见过 {} 次：{}", it->content, it->count, learn::first_sentence(it->meaning)))};
         },
     });
 
@@ -1029,7 +1051,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
         .name = "find_tools",
         .run = [&ctx, onebot_enabled = offered.onebot](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
             co_return Step{.receipt =
-                               find_tool_definitions(ctx.deferred, ctx.mcp_tools, string_field(call.input, "query"), onebot_enabled)};
+                               render_tool_definitions(ctx.deferred, ctx.mcp_tools, string_field(call.input, "query"), onebot_enabled)};
         },
     });
 

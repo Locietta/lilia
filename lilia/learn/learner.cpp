@@ -493,7 +493,7 @@ bool shares(const std::vector<std::vector<i64>> &groups, i64 a, i64 b) {
 }
 
 /// A meaning up to its first full stop or line break: older inferences ran
-/// to whole paragraphs, and the reference is sent with every model round.
+/// to whole paragraphs, and tool receipts should stay short.
 std::string_view first_sentence(std::string_view meaning) {
     constexpr std::string_view k_stop = "。";
     const auto stop = std::min(meaning.find(k_stop), meaning.find('\n'));
