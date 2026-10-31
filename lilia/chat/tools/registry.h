@@ -13,10 +13,17 @@
 #include <lighter/types.hpp>
 
 #include <lilia/chat/context.h>
-#include <lilia/chat/detail/responder.h>
 #include <lilia/chat/session.h>
 #include <lilia/provider/common.h>
 #include <lilia/store/store.h>
+
+namespace lilia::mcp {
+struct Tool;
+} // namespace lilia::mcp
+
+namespace lilia::chat::detail {
+struct Delivered;
+} // namespace lilia::chat::detail
 
 namespace lilia::chat {
 
@@ -46,6 +53,7 @@ struct ToolContext {
     const ChatInfo &info;
     const std::vector<store::StoredMessage> &rows;
     const std::vector<provider::ToolDefinition> &deferred;
+    std::span<const mcp::Tool> mcp_tools;
     std::string_view presence;
     usize &waits;
     usize &replies;

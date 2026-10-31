@@ -505,11 +505,15 @@ Not planned now: server-management tools, art feeds.
 `mcp/` owns opt-in stdio servers. Startup discovery runs concurrently with chat;
 a cold turn has no external tools. It negotiates 2025-11-25 (also accepting
 2025-06-18 and 2025-03-26), lists up to eight pages, and snapshots allowed
-`mcp__server__tool` definitions per turn. Raw schemas (at most 8 KiB) reach both
-Anthropic and OpenCode unchanged. Server allow/deny lists and chat IDs constrain
+`mcp__server__tool` definitions per turn. They appear in `call_tool`'s compact
+catalog rather than as top-level tools; `find_tools` returns their unchanged raw
+schemas (at most 8 KiB). An oversized server description is shortened and marked
+when needed to keep the full schema within the receipt bound. Inner calls go through the same manager for both
+Anthropic and OpenCode. Server allow/deny lists and chat IDs constrain
 exposure. Calls have a 20-second deadline, three-call and 24,000-byte turn
 budgets, and an 8,000-byte framed result cap. Two consecutive failures hide a
-server on subsequent turns until reconnect succeeds; dead children restart with
+server on subsequent turns until reconnect succeeds, and a call to a hidden tool
+receives an unavailable receipt. Dead children restart with
 backoff capped at 60 seconds. Shutdown kills process trees. Stderr is drained,
 redacted for configured environment values, and rate-limited at debug level.
 HTTP, subscriptions, image blocks, and MCP server mode are deferred.

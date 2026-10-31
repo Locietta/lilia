@@ -24,6 +24,7 @@
 #include <lilia/learn/frequency.h>
 #include <lilia/learn/learner.h>
 #include <lilia/log.h>
+#include <lilia/mcp/manager.h>
 #include <lilia/onebot/catalog.h>
 #include <lilia/onebot/message.h>
 #include <lilia/search/search.h>
@@ -388,17 +389,23 @@ std::vector<std::string> required_arguments(const provider::ToolDefinition &tool
 }
 
 std::string catalog_line(const provider::ToolDefinition &tool) {
+    const auto compact = [](std::string_view value, usize limit) {
+        auto text = bounded_utf8(value, limit);
+        for (char &c : text)
+            if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) c = ' ';
+        return text;
+    };
     std::string line = tool.name + "(";
     bool first = true;
     for (const auto &arg : required_arguments(tool)) {
         if (!first) line += ", ";
-        line += bounded_utf8(arg, 80);
+        line += compact(arg, 80);
         first = false;
         if (line.size() > 512) break;
     }
     auto description = std::string_view(tool.description);
     description = description.substr(0, description.find_first_of("\r\n"));
-    line += ")：" + bounded_utf8(description, 90) + "\n";
+    line += ")：" + compact(description, 90) + "\n";
     return line;
 }
 
@@ -423,18 +430,50 @@ std::string lower_ascii(std::string_view value) {
     return lower;
 }
 
-std::string find_tool_definitions(std::span<const provider::ToolDefinition> deferred, std::string_view query, bool onebot_enabled) {
+std::string find_tool_definitions(std::span<const provider::ToolDefinition> deferred, std::span<const mcp::Tool> mcp_tools,
+                                  std::string_view query, bool onebot_enabled) {
     constexpr usize k_receipt_bytes = 12 * 1024;
     constexpr usize k_schema_bytes = 8 * 1024;
+    constexpr usize k_matching_names_bytes = 4 * 1024;
     constexpr std::string_view omitted = "\n结果太多或定义过长；请用更具体的名称查询。";
     query = trim(query);
     const auto needle = lower_ascii(query);
-    std::string result = "找到的工具定义：\n";
-    bool found = false;
+    std::vector<const provider::ToolDefinition *> matches;
+    const auto collect = [&](const provider::ToolDefinition &tool) {
+        if (needle.empty() || lower_ascii(tool.name).contains(needle) || lower_ascii(tool.description).contains(needle))
+            matches.push_back(&tool);
+    };
+    for (const auto &tool : deferred) collect(tool);
+    for (const auto &tool : mcp_tools) collect(tool.definition);
+    std::string result = "找到的工具：\n";
+    bool found = !matches.empty();
     bool truncated = false;
-    for (const auto &tool : deferred) {
-        if (!needle.empty() && !lower_ascii(tool.name).contains(needle) && !lower_ascii(tool.description).contains(needle)) continue;
-        found = true;
+    usize names_bytes = 0;
+    for (const auto *tool : matches) {
+        const auto line = tool->name + "\n";
+        if (names_bytes + line.size() > k_matching_names_bytes) {
+            truncated = true;
+            break;
+        }
+        result += line;
+        names_bytes += line.size();
+    }
+    result += "工具定义：\n";
+    // Keep the OneBot catalog visible even when large MCP schemas fill the receipt.
+    if (onebot_enabled && (needle.empty() || needle == "onebot" || needle.starts_with("onebot "))) {
+        const auto action_query = needle.empty() ? std::string_view{} : trim(query.substr(6));
+        const auto actions = onebot::search_readonly_actions(action_query);
+        auto catalog = "\n只读 OneBot 动作：\n" + onebot::render_action_catalog(actions);
+        found = found || !actions.empty();
+        const auto remaining = k_receipt_bytes - result.size() - omitted.size();
+        if (catalog.size() > remaining) {
+            catalog = bounded_utf8(catalog, remaining);
+            truncated = true;
+        }
+        result += catalog;
+    }
+    for (const auto *match : matches) {
+        const auto &tool = *match;
         auto schema =
             tool.raw_schema ? glz::write_json(*tool.raw_schema).value_or("{}") : glz::write_json(tool.input_schema).value_or("{}");
         if (schema.size() > k_schema_bytes) {
@@ -448,23 +487,21 @@ std::string find_tool_definitions(std::span<const provider::ToolDefinition> defe
         if (glz::read_json(input_schema, schema)) continue;
         definition["input_schema"] = std::move(input_schema);
         auto line = glz::write_json(definition).value_or("{}") + "\n";
+        // An external description can be arbitrarily long. Preserve the full
+        // bounded schema and mark a shortened description when it alone would
+        // prevent this definition from ever fitting in a receipt.
+        const auto minimum_header = std::string_view("找到的工具：\n工具定义：\n").size() + tool.name.size() + 1;
+        if (tool.raw_schema && line.size() + omitted.size() + minimum_header > k_receipt_bytes) {
+            definition["description"] = bounded_utf8(tool.description, 256);
+            definition["description_truncated"] = true;
+            line = glz::write_json(definition).value_or("{}") + "\n";
+            truncated = true;
+        }
         if (result.size() + line.size() + omitted.size() > k_receipt_bytes) {
             truncated = true;
             continue;
         }
         result += line;
-    }
-    if (onebot_enabled && (needle.empty() || needle == "onebot" || needle.starts_with("onebot "))) {
-        const auto action_query = needle.empty() ? std::string_view{} : trim(query.substr(6));
-        const auto actions = onebot::search_readonly_actions(action_query);
-        auto catalog = "\n只读 OneBot 动作：\n" + onebot::render_action_catalog(actions);
-        found = found || !actions.empty();
-        const auto remaining = k_receipt_bytes - result.size() - omitted.size();
-        if (catalog.size() > remaining) {
-            catalog = bounded_utf8(catalog, remaining);
-            truncated = true;
-        }
-        result += catalog;
     }
     if (!found) result += "没有匹配的工具。\n";
     if (truncated) result += omitted;
@@ -991,7 +1028,8 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
     handlers.push_back(ToolHandler{
         .name = "find_tools",
         .run = [&ctx, onebot_enabled = offered.onebot](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
-            co_return Step{.receipt = find_tool_definitions(ctx.deferred, string_field(call.input, "query"), onebot_enabled)};
+            co_return Step{.receipt =
+                               find_tool_definitions(ctx.deferred, ctx.mcp_tools, string_field(call.input, "query"), onebot_enabled)};
         },
     });
 

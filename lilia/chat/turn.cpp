@@ -231,16 +231,18 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                               .facts = knows_people,
                               .jargon = config.learning.enabled && config.learning.jargon};
     const auto deferred = deferred_tools(offered);
-    auto tools = turn_tools(offered);
     auto mcp_tools = mcp ? mcp->snapshot(chat.id) : std::vector<mcp::Tool>{};
+    std::vector<provider::ToolDefinition> external_definitions;
     std::erase_if(mcp_tools, [&](const auto &tool) {
-        if (std::ranges::any_of(tools, [&](const auto &existing) { return existing.name == tool.definition.name; })) {
+        if (std::ranges::any_of(deferred, [&](const auto &existing) { return existing.name == tool.definition.name; }) ||
+            std::ranges::any_of(external_definitions, [&](const auto &existing) { return existing.name == tool.definition.name; })) {
             log::warn("MCP tool collision: {}", tool.definition.name);
             return true;
         }
-        tools.push_back(tool.definition);
+        external_definitions.push_back(tool.definition);
         return false;
     });
+    auto tools = turn_tools(offered, external_definitions);
     mcp::Budget mcp_budget;
     const u64 cycle = ++state.cycles;
 
@@ -378,6 +380,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         .info = info,
         .rows = rows,
         .deferred = deferred,
+        .mcp_tools = mcp_tools,
         .presence = notes.presence,
         .waits = waits,
         .replies = replies,
@@ -499,9 +502,16 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                 record.outcomes.push_back({.call_id = call->id, .receipt = std::format("请通过 call_tool 使用 {}。", active->name)});
                 continue;
             }
-            auto external = std::ranges::find_if(mcp_tools, [&](const auto &tool) { return tool.definition.name == active->name; });
-            if (external != mcp_tools.end()) {
-                record.outcomes.push_back(co_await mcp->call(*external, *active, mcp_budget));
+            if (active->name.starts_with("mcp__")) {
+                const auto external =
+                    std::ranges::find_if(mcp_tools, [&](const auto &tool) { return tool.definition.name == active->name; });
+                if (external == mcp_tools.end()) {
+                    record.outcomes.push_back({.call_id = call->id, .receipt = std::format("现在用不了 {}。", active->name)});
+                } else if (!dispatched) {
+                    record.outcomes.push_back({.call_id = call->id, .receipt = std::format("请通过 call_tool 使用 {}。", active->name)});
+                } else {
+                    record.outcomes.push_back(co_await mcp->call(*external, *active, mcp_budget));
+                }
                 continue;
             }
             const auto step =
