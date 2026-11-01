@@ -49,6 +49,12 @@ void test_messages() {
     require(all.has_value() && all->size() == 6, "duplicate was not inserted");
     require((*all)[2].text == "m3", "the original row is kept on conflict");
 
+    auto between = db.messages_between({.type = "group", .id = 42}, (*all)[1].row_id, (*all)[3].row_id);
+    require(between.has_value() && between->size() == 3 && (*between)[0].text == "m2" && (*between)[2].text == "m4",
+            "messages_between is the inclusive row range, oldest first");
+    auto limited = db.messages_between({.type = "group", .id = 42}, (*all)[1].row_id, (*all)[3].row_id, 2);
+    require(limited.has_value() && limited->size() == 2, "a bounded range stops after the limit");
+
     auto own = db.message({.type = "group", .id = 42}, -77);
     require(own.has_value() && *own && (*own)->from_self && (*own)->row_id > 0, "one message by its QQ id, with its row");
     require(!*db.message({.type = "group", .id = 43}, -77), "per chat");
@@ -216,6 +222,9 @@ void test_config() {
     require(parse_config(R"({"model":{"planner_writes":false}})").has_error(), "removed model key is rejected");
     auto typo = parse_config(R"({"chat": {"grups": []}})");
     require(typo.has_error(), "unknown keys must be rejected");
+    auto legacy_pool = parse_config(R"({"stickers": {"max_registered": 200, "half_life_days": 14}})");
+    require(legacy_pool.has_value() && legacy_pool->stickers.max_registered == 200 && legacy_pool->stickers.half_life_days == 14,
+            "the removed pool keys are accepted for older configs and ignored");
 
     require(parsed->model.provider == "anthropic" && parsed->model.chat_provider.empty(), "endpoints are Anthropic by default");
     auto opencode = parse_config(R"({"model": {"chat_base_url": "https://opencode.ai/inference/go", "chat_provider": "opencode",

@@ -250,7 +250,8 @@ void test_planner() {
             "earlier summaries come before the lines: " + head);
 
     // A row's pictures come right before its line; the stable part still ends in text.
-    const chat::Pictures pictures{{105, {provider::ImagePart{.media_type = "image/png", .data = "UE5H"}}}};
+    const chat::Pictures pictures{
+        {105, chat::PictureAttachments{.parts = {provider::ImagePart{.media_type = "image/png", .data = "UE5H"}}}}};
     const auto shown = chat::render_session("PLANNER", info, rows, {}, {.now = t + 20}, {}, {}, pictures);
     const auto &shown_parts = shown.back().parts;
     const auto picture =
@@ -258,6 +259,52 @@ void test_planner() {
     require(picture != shown_parts.end() && picture + 1 != shown_parts.end() && text_part(*(picture + 1)).text.starts_with("#105 ") &&
                 text_part(*(picture - 1)).text.ends_with("在追\n") && text_part(shown_parts[shown_parts.size() - 2]).cache,
             "the picture sits before its line, the cached part ends in text");
+
+    // An animated GIF's contact sheet carries a note, then the image, then the line.
+    const chat::Pictures animated{{105, chat::PictureAttachments{.parts = {provider::ImagePart{.media_type = "image/jpeg", .data = "R0lG"}},
+                                                                 .notes = {"（这是动图，已取帧拼成一张图）"}}}};
+    const auto animated_history = chat::render_session("PLANNER", info, rows, {}, {.now = t + 20}, {}, {}, animated);
+    const auto &animated_parts = animated_history.back().parts;
+    const auto note = std::ranges::find_if(animated_parts, [](const auto &part) {
+        const auto *text = std::get_if<provider::TextPart>(&part);
+        return text && text->text.contains("动图");
+    });
+    require(note != animated_parts.end() && note + 2 < animated_parts.end() && std::holds_alternative<provider::ImagePart>(*(note + 1)) &&
+                text_part(*(note + 2)).text.starts_with("#105 "),
+            "the contact-sheet note sits before the image, before its line");
+
+    // Notes stay attached to their own image in a mixed message.
+    const chat::Pictures mixed{{105, chat::PictureAttachments{.parts = {provider::ImagePart{.media_type = "image/png", .data = "UE5H"},
+                                                                        provider::ImagePart{.media_type = "image/jpeg", .data = "R0lG"},
+                                                                        provider::ImagePart{.media_type = "image/jpeg", .data = "R0lH"}},
+                                                              .notes = {"", "第一张动图", "第二张动图"}}}};
+    const auto mixed_history = chat::render_session("PLANNER", info, rows, {}, {.now = t + 20}, {}, {}, mixed);
+    const auto &mixed_parts = mixed_history.back().parts;
+    const auto first_note = std::ranges::find_if(mixed_parts, [](const auto &part) {
+        const auto *text = std::get_if<provider::TextPart>(&part);
+        return text && text->text == "第一张动图";
+    });
+    const auto second_note = std::ranges::find_if(mixed_parts, [](const auto &part) {
+        const auto *text = std::get_if<provider::TextPart>(&part);
+        return text && text->text == "第二张动图";
+    });
+    require(first_note != mixed_parts.end() && first_note + 1 < mixed_parts.end() &&
+                std::holds_alternative<provider::ImagePart>(*(first_note + 1)) && second_note != mixed_parts.end() &&
+                second_note + 1 < mixed_parts.end() && std::holds_alternative<provider::ImagePart>(*(second_note + 1)),
+            "each animated image gets its own note, not one note for the whole message");
+
+    // Tool results can carry images after their receipts; they stay in history.
+    std::deque<chat::TurnRecord> extra_records{
+        {.after_row = 105,
+         .extra = {provider::TextPart{.text = "结果 1 的图片："}, provider::ImagePart{.media_type = "image/png", .data = "UE5H"}}}};
+    const auto extra_history = chat::render_session("PLANNER", info, rows, extra_records, {.now = t + 20});
+    const auto &extra_parts = extra_history.back().parts;
+    const auto label = std::ranges::find_if(extra_parts, [](const auto &part) {
+        const auto *text = std::get_if<provider::TextPart>(&part);
+        return text && text->text == "结果 1 的图片：";
+    });
+    require(label != extra_parts.end() && label + 1 < extra_parts.end() && std::holds_alternative<provider::ImagePart>(*(label + 1)),
+            "a tool's extra image follows its label in the history");
 
     // What she thought and did about the lines a trim drops goes to their summary.
     require(chat::render_rounds(records, 103) == "- 看到 #103 时：c 在问新番，她在追，可以接一句 → 她回复了 #103。\n" &&
@@ -359,7 +406,8 @@ void test_planner() {
             "jargon lookup stays in the core");
     const auto deferred = chat::deferred_tools(all);
     require(names(deferred) == std::vector<std::string>{"find_expressions", "react", "poke", "recall_own_message", "query_onebot_action",
-                                                        "update_fact", "forget_fact", "inspect_self", "set_reminder", "cancel_reminder"},
+                                                        "update_fact", "forget_fact", "inspect_self", "set_reminder", "cancel_reminder",
+                                                        "update_sticker"},
             "the deferred built-ins are listed in order without search_onebot_actions");
     const auto zero_tools = chat::turn_tools({});
     const auto self_it = std::ranges::find(deferred, std::string("inspect_self"), &provider::ToolDefinition::name);

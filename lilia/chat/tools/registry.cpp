@@ -18,6 +18,7 @@
 #include <lilia/chat/context.h>
 #include <lilia/chat/detail/responder.h>
 #include <lilia/chat/flow.h>
+#include <lilia/chat/pictures.h>
 #include <lilia/chat/responder.h>
 #include <lilia/chat/session.h>
 #include <lilia/json.h>
@@ -47,6 +48,10 @@ constexpr usize k_max_web_searches = 2;
 constexpr usize k_max_look_ups = 3;
 constexpr usize k_max_jargon_look_ups = 3;
 constexpr usize k_max_sticker_finds = 3;
+constexpr usize k_max_sticker_updates = 3;
+constexpr usize k_max_history_images = 3;
+constexpr usize k_max_history_attempts = 8;
+constexpr usize k_max_history_scan_messages = 48;
 constexpr usize k_max_expression_finds = 3;
 constexpr usize k_max_reacts = 3;
 constexpr usize k_max_own_recalls = 2;
@@ -264,6 +269,15 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
             .input_schema = {.properties = {{"sticker", property("string", "find_sticker 找到的表情包编号，例如 \"s12\"")}},
                              .required = {"sticker"}},
         });
+        tools.push_back({
+            .name = "update_sticker",
+            .description =
+                "修正一张表情包的标签或用法。看清候选和上下文后，如果标签/用法明显不对或太窄，写更准确的内容；改过之后自动打标不会再覆盖",
+            .input_schema = {.properties = {{"sticker", property("string", "表情包编号，例如 \"s12\"")},
+                                            {"tags", property("string", "可选，新的标签，最多 5 个，用顿号分开")},
+                                            {"usage", property("string", "可选，新的用法，一句话：当……时发，表示……（四十字以内）")}},
+                             .required = {"sticker"}},
+        });
     }
     tools.push_back({
         .name = "repeat",
@@ -374,9 +388,9 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
 constexpr std::string_view k_core_names[] = {"reply",          "stay_silent",  "wait",       "repeat",
                                              "find_sticker",   "send_sticker", "search_web", "search_history",
                                              "look_up_person", "look_up_term", "remember"};
-constexpr std::string_view k_deferred_names[] = {"find_expressions",    "react",          "poke",        "recall_own_message",
-                                                 "query_onebot_action", "update_fact",    "forget_fact", "inspect_self",
-                                                 "set_reminder",        "cancel_reminder"};
+constexpr std::string_view k_deferred_names[] = {"find_expressions",    "react",           "poke",          "recall_own_message",
+                                                 "query_onebot_action", "update_fact",     "forget_fact",   "inspect_self",
+                                                 "set_reminder",        "cancel_reminder", "update_sticker"};
 
 std::vector<std::string> required_arguments(const provider::ToolDefinition &tool) {
     if (!tool.raw_schema) return tool.input_schema.required;
@@ -600,7 +614,7 @@ std::expected<Plan, std::string> parse_call(const provider::ToolCall &call, cons
         if (!target) return no_target();
         return Plan{.target = target->message_id, .repeat = call.name == "repeat", .poke = call.name == "poke"};
     }
-    if (call.name == "send_sticker") return Plan{.sticker = string_field(input, "sticker")};
+    if (call.name == "send_sticker" || call.name == "update_sticker") return Plan{.sticker = string_field(input, "sticker")};
     if (call.name == "wait") {
         // A number, or a string that starts with one ("5秒"). MaiBot waits 30
         // seconds without one; the model is told instead.
@@ -715,6 +729,34 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
     });
 
     handlers.push_back(ToolHandler{
+        // The main model's chance to correct a single-shot machine tag. Once
+        // edited, machine tagging and usage inference leave the fields alone.
+        .name = "update_sticker",
+        .available = offered.stickers,
+        .limit = k_max_sticker_updates,
+        .run = [&ctx](const provider::ToolCall &call, Plan plan, i64) -> Task<Step> {
+            const auto id = sticker::parse_handle(plan.sticker);
+            if (!id) co_return Step{.receipt = "没有这个表情包编号；编号要用 find_sticker 找到的，比如 s12。"};
+            auto found = ctx.responder->store.sticker_by_id(*id);
+            if (found.has_error() || !*found) co_return Step{.receipt = "没有这个表情包编号。"};
+            auto sticker = **found;
+            if (sticker.status == "rejected") co_return Step{.receipt = "这张表情包被筛掉了（不适合发），不修改。"};
+            auto tags = std::string(trim(string_field(call.input, "tags")));
+            auto usage = std::string(trim(string_field(call.input, "usage")));
+            if (tags.empty() && usage.empty()) co_return Step{.receipt = "tags 和 usage 至少填一个；只改一个时另一个保持原样。"};
+            if (tags.size() > 300) tags = bounded_utf8(tags, 300);
+            if (usage.size() > 300) usage = bounded_utf8(usage, 300);
+            if (tags.empty()) tags = sticker.tags;
+            if (usage.empty()) usage = sticker.usage;
+            auto edited = ctx.responder->store.edit_sticker_model(sticker.id, tags, usage);
+            if (edited.has_error()) co_return Step{.receipt = "没改成功。"};
+            log::info("{} updated sticker {}: [{}] {}", detail::describe(ctx.chat), sticker::handle(sticker), tags, usage);
+            co_return Step{.receipt = std::format("已更新 {}：标签：{}｜用法：{}。以后自动打标不会再覆盖这两个字段。",
+                                                  sticker::handle(sticker), tags, usage.empty() ? "（还没记下）" : usage)};
+        },
+    });
+
+    handlers.push_back(ToolHandler{
         // 复读: the message again, as it is (a sticker too).
         .name = "repeat",
         .run = [&ctx](const provider::ToolCall &, Plan plan, i64) -> Task<Step> {
@@ -811,8 +853,36 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
         .limit = ctx.responder->config.memory.max_searches,
         .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
             const auto hits = co_await ctx.responder->memory->search(ctx.chat, string_field(call.input, "query"));
-            const auto rendered = memory::render_hits(hits);
-            co_return Step{.receipt = rendered};
+            Step step{.receipt = memory::render_hits(hits)};
+            // The receipt names a picture as [图片]; the picture itself follows
+            // the tool result, a few at most, so old photos stay understandable.
+            PictureBudget budget{.max_images = k_max_history_images, .max_attempts = k_max_history_attempts};
+            for (usize i = 0; i < hits.size() && budget.images < k_max_history_images; ++i) {
+                // A summary hit can span many rows; only scan a bounded slice,
+                // and only attempt a bounded number of decodes across all hits.
+                auto messages = ctx.responder->store.messages_between(ctx.chat, hits[i].chunk.first_row, hits[i].chunk.last_row,
+                                                                      k_max_history_scan_messages);
+                if (messages.has_error() || messages->empty()) continue;
+                auto found = pictures_of(ctx.responder->store, ctx.responder->config.data_dir, *messages, ctx.responder->picture_cache,
+                                         k_max_history_scan_messages, &budget);
+                if (found.empty()) continue;
+                bool heading = false;
+                for (auto &[row, attachment] : found) {
+                    for (usize p = 0; p < attachment.parts.size(); ++p) {
+                        if (!heading) {
+                            step.extra.push_back(provider::TextPart{.text = std::format("结果 {} 的图片：", i + 1)});
+                            heading = true;
+                        }
+                        step.extra.push_back(provider::TextPart{.text = std::format("#{} 的图片：", row)});
+                        if (p < attachment.notes.size() && !attachment.notes[p].empty())
+                            step.extra.push_back(provider::TextPart{.text = std::move(attachment.notes[p])});
+                        step.extra.push_back(std::move(attachment.parts[p]));
+                    }
+                }
+            }
+            if (budget.images == 0) co_return step;
+            step.extra.push_back(provider::TextPart{.text = "（以上是搜索结果里的历史图片，结合上面的文字看。）"});
+            co_return step;
         },
     });
 

@@ -140,6 +140,10 @@ struct Store {
     /// The newest `limit` messages of `chat` stored before row `before_row`,
     /// oldest first (with row_id set).
     Result<std::vector<StoredMessage>> messages_before(const ChatKey &chat, i64 before_row, usize limit);
+    /// The messages of `chat` whose rows are in [first_row, last_row], oldest
+    /// first (with row_id set). A memory chunk's exact range; `limit` 0 means
+    /// no limit (a summary may cover many rows).
+    Result<std::vector<StoredMessage>> messages_between(const ChatKey &chat, i64 first_row, i64 last_row, usize limit = 0);
 
     Result<void> add_chunk(const MemoryChunk &chunk);
 
@@ -167,14 +171,17 @@ struct Store {
     Result<std::optional<Sticker>> sticker_by_hash(std::string_view sha1);
     Result<std::optional<Sticker>> sticker_by_id(i64 id);
     Result<i64> add_sticker(const Sticker &sticker);
-    /// Counts another sighting, which adds 1 to its decayed heat; returns the
-    /// sticker as it is now.
-    Result<Sticker> sticker_seen(i64 id, i64 time, double half_life_days);
+    /// Counts another sighting; returns the sticker as it is now.
+    Result<Sticker> sticker_seen(i64 id, i64 time);
     /// Machine tags and the status; the tags and description of a sticker a
-    /// person edited stay as they are.
+    /// person or the chat model edited stay as they are.
     Result<void> describe_sticker(i64 id, std::string_view description, std::string_view tags, std::string_view status);
     /// A person's tags and description, kept from then on.
     Result<void> edit_sticker(i64 id, std::string_view tags, std::string_view description);
+    /// The chat model's tags and usage, kept from machine updates from then on.
+    Result<void> edit_sticker_model(i64 id, std::string_view tags, std::string_view usage);
+    /// Promotes rows left in the removed "spare" pool; returns how many moved.
+    Result<i64> promote_spare_stickers();
     /// Adds a sighting's snippet (only the newest `keep` stay) and counts it;
     /// returns the sticker as it is now.
     Result<Sticker> add_sticker_evidence(i64 id, const ChatKey &chat, std::string_view snippet, bool own, i64 time, usize keep);
@@ -186,10 +193,9 @@ struct Store {
     /// Forgets a group's snippets; returns how many went.
     Result<i64> delete_sticker_evidence_of_group(i64 chat_id);
     Result<void> set_sticker_status(i64 id, std::string_view status);
-    /// Counts one of her sends, which adds 2 to its decayed heat.
-    Result<void> sticker_used(i64 id, i64 time, double half_life_days);
-    /// Stickers with this status, most seen first: an order for listing them;
-    /// current_heat is what ranks them.
+    /// Counts one of her sends.
+    Result<void> sticker_used(i64 id, i64 time);
+    /// Stickers with this status, most seen first.
     Result<std::vector<Sticker>> stickers(std::string_view status);
 
     Result<void> add_fact(const PersonFact &fact);

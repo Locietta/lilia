@@ -66,7 +66,8 @@ std::string render_recall_hint(const RecallCue &recall, i32 utc_offset_minutes) 
 }
 
 FactRequest build_summary_request(std::string_view prompt, const std::vector<store::ChatSummary> &previous, std::string_view lines,
-                                  std::string_view rounds, const std::vector<provider::ImagePart> &pictures) {
+                                  std::string_view rounds, const std::vector<provider::ImagePart> &pictures,
+                                  const std::vector<std::string> &picture_notes) {
     FactRequest request;
     provider::append_system(request.history, std::string(prompt));
     std::string user;
@@ -80,7 +81,11 @@ FactRequest build_summary_request(std::string_view prompt, const std::vector<sto
     if (!rounds.empty()) user += std::format("\n她当时的想法和做的事（只有她自己知道，群里看不到）：\n{}", rounds);
     if (!pictures.empty()) user += "\n记录里写 [图片] 的地方，图按出现的顺序附在下面：";
     provider::append_user(request.history, std::move(user));
-    for (const auto &picture : pictures) request.history.back().parts.push_back(picture);
+    for (usize i = 0; i < pictures.size(); ++i) {
+        if (i < picture_notes.size() && !picture_notes[i].empty())
+            request.history.back().parts.push_back(provider::TextPart{.text = picture_notes[i]});
+        request.history.back().parts.push_back(pictures[i]);
+    }
     request.tools.push_back(record_summary_tool());
     return request;
 }
@@ -134,9 +139,19 @@ Task<bool> Memory::write_summary(store::ChatKey chat, std::string_view kind, std
     // The lines' pictures, the newest few, in order.
     constexpr usize k_summary_pictures = 8;
     std::vector<provider::ImagePart> shown;
-    for (auto &[row, parts] : chat::pictures_of(store, data_dir, messages, pictures)) std::ranges::move(parts, std::back_inserter(shown));
-    if (shown.size() > k_summary_pictures) shown.erase(shown.begin(), shown.end() - static_cast<std::ptrdiff_t>(k_summary_pictures));
-    const auto request = build_summary_request(prompt, previous, display_text(messages, self_name, utc_offset_minutes), rounds, shown);
+    std::vector<std::string> shown_notes;
+    for (auto &[row, attachment] : chat::pictures_of(store, data_dir, messages, pictures)) {
+        for (usize i = 0; i < attachment.parts.size(); ++i) {
+            shown.push_back(std::move(attachment.parts[i]));
+            shown_notes.push_back(i < attachment.notes.size() ? std::move(attachment.notes[i]) : std::string());
+        }
+    }
+    if (shown.size() > k_summary_pictures) {
+        shown.erase(shown.begin(), shown.end() - static_cast<std::ptrdiff_t>(k_summary_pictures));
+        shown_notes.erase(shown_notes.begin(), shown_notes.end() - static_cast<std::ptrdiff_t>(k_summary_pictures));
+    }
+    const auto request =
+        build_summary_request(prompt, previous, display_text(messages, self_name, utc_offset_minutes), rounds, shown, shown_notes);
     store::LlmCall call{.time = now(), .chat = chat, .model = summarizer_model, .purpose = std::string(kind) + "_summary"};
     // Past the deadline the call counts as failed; a hang must not block indexing.
     const auto items = co_await call_recorded(*summarizer, request.history, request.tools, k_summary_deadline, store, call);

@@ -19,6 +19,7 @@
 #include <lilia/calls.h>
 #include <lilia/chat/context.h>
 #include <lilia/chat/delivery.h>
+#include <lilia/image/preview.h>
 #include <lilia/learn/learner.h>
 #include <lilia/log.h>
 #include <lilia/net/codec.h>
@@ -102,19 +103,10 @@ std::vector<std::string> sticker_urls(const onebot::Message &message) {
     return urls;
 }
 
-std::vector<store::Sticker> sample(std::vector<store::Sticker> pool, usize count, std::mt19937 &rng, const Weighing &weighing) {
-    std::vector<store::Sticker> picked;
-    std::vector<double> weights;
-    for (const auto &sticker : pool) {
-        weights.push_back(store::current_heat(sticker, weighing.now, weighing.half_life_days) + 1);
-    }
-    while (picked.size() < count && picked.size() < pool.size()) {
-        std::discrete_distribution<usize> pick(weights.begin(), weights.end());
-        const auto index = pick(rng);
-        picked.push_back(pool[index]);
-        weights[index] = 0;
-    }
-    return picked;
+std::vector<store::Sticker> sample(std::vector<store::Sticker> pool, usize count, std::mt19937 &rng) {
+    std::ranges::shuffle(pool, rng);
+    if (pool.size() > count) pool.resize(count);
+    return pool;
 }
 
 std::string embedding_text(const store::Sticker &sticker) { return std::format("{}：{}", sticker.tags, sticker.description); }
@@ -133,8 +125,7 @@ std::string lexical_text(const store::Sticker &sticker) {
     return text;
 }
 
-std::vector<store::Sticker> match(std::vector<store::Sticker> pool, std::string_view feeling, usize count, std::mt19937 &rng,
-                                  const Weighing &weighing) {
+std::vector<store::Sticker> match(std::vector<store::Sticker> pool, std::string_view feeling, usize count, std::mt19937 &rng) {
     std::vector<std::string_view> words;
     for (usize i = 0; i < feeling.size();) {
         // Split at ASCII separators and the common full-width ones.
@@ -150,6 +141,7 @@ std::vector<store::Sticker> match(std::vector<store::Sticker> pool, std::string_
         if (cut > i) words.push_back(feeling.substr(i, cut - i));
         i = cut + width;
     }
+    std::ranges::shuffle(pool, rng);
     std::vector<std::pair<usize, store::Sticker>> hits;
     std::vector<store::Sticker> rest;
     for (auto &sticker : pool) {
@@ -161,14 +153,11 @@ std::vector<store::Sticker> match(std::vector<store::Sticker> pool, std::string_
             rest.push_back(std::move(sticker));
         }
     }
-    const auto heat = [&](const store::Sticker &sticker) { return store::current_heat(sticker, weighing.now, weighing.half_life_days); };
-    std::ranges::stable_sort(hits, [&](const auto &a, const auto &b) {
-        if (a.first != b.first) return a.first > b.first;
-        return heat(a.second) > heat(b.second);
-    });
+    // More matched words first; equal matches stay in the uniform random order.
+    std::ranges::stable_sort(hits, [](const auto &a, const auto &b) { return a.first > b.first; });
     std::vector<store::Sticker> out;
     for (usize i = 0; i < hits.size() && out.size() < count; ++i) out.push_back(std::move(hits[i].second));
-    for (auto &sticker : sample(std::move(rest), count - out.size(), rng, weighing)) out.push_back(std::move(sticker));
+    for (auto &sticker : sample(std::move(rest), count - out.size(), rng)) out.push_back(std::move(sticker));
     return out;
 }
 
@@ -396,11 +385,12 @@ Task<> Collector::collect(std::string url, std::string context, std::shared_ptr<
     if (*known) {
         auto sticker = **known;
         if (found) *found = sticker.id;
-        if (auto seen = store.sticker_seen(sticker.id, now(), config.half_life_days); seen.has_value()) sticker = *std::move(seen);
+        if (auto seen = store.sticker_seen(sticker.id, now()); seen.has_value()) sticker = *std::move(seen);
         if (sticker.status == "pending") {
             co_await tag(std::move(sticker), std::move(bytes), std::move(context));
         } else if (sticker.status == "spare") {
-            file_into_pool(sticker);
+            // Left over from the removed capped pool; it is a candidate now.
+            std::ignore = store.set_sticker_status(sticker.id, "registered");
         }
         co_return;
     }
@@ -423,7 +413,6 @@ Task<> Collector::collect(std::string url, std::string context, std::shared_ptr<
         .bytes = static_cast<i64>(bytes.size()),
         .first_seen = now(),
         .last_seen = now(),
-        .heat_time = now(),
     };
     auto id = store.add_sticker(sticker);
     if (id.has_error()) co_return;
@@ -434,12 +423,23 @@ Task<> Collector::collect(std::string url, std::string context, std::shared_ptr<
 
 Task<std::optional<Tagged>> Collector::describe(const store::Sticker &sticker, const std::string &bytes, std::string context) {
     if (!vision) co_return std::nullopt;
+    const auto picture = image::for_model(bytes);
+    if (!picture) co_return std::nullopt;
+    std::string extra;
+    if (!context.empty()) {
+        extra = "它是在这句话之后发的：「" + context + "」（只帮你理解用法）。";
+    }
+    if (picture->animated) {
+        if (!extra.empty()) extra += " ";
+        extra += std::format("这是一张动图，共 {} 帧；图里已按时间取帧拼在一起（从左到右、从上到下），说清帧间的动作和变化。",
+                             picture->frame_count);
+    }
     const auto text = chat::fill_template(
         prompt_override_or(prompt, {reinterpret_cast<const char *>(xmake::sticker_md.data()), xmake::sticker_md.size()}),
-        {{"context", context.empty() ? std::string() : std::format("它是在这句话之后发的：「{}」（只帮你理解用法）。", context)}});
+        {{"context", std::move(extra)}});
     provider::History history;
     history.push_back({.role = provider::Role::USER,
-                       .parts = {provider::ImagePart{.media_type = sticker.media_type, .data = net::base64_encode(bytes)},
+                       .parts = {provider::ImagePart{.media_type = picture->media_type, .data = net::base64_encode(picture->bytes)},
                                  provider::TextPart{.text = text}}});
     const auto items = co_await call_model(*this, *vision, vision_model, sticker.id, history, {}, "sticker_tagging");
     if (!items) co_return std::nullopt;
@@ -460,37 +460,13 @@ Task<> Collector::tag(store::Sticker sticker, std::string bytes, std::string con
     if (!tagged) co_return;
     sticker.description = tagged->description;
     sticker.tags = tagged->tags;
-    sticker.status = tagged->usable ? "spare" : "rejected";
+    sticker.status = tagged->usable ? "registered" : "rejected";
     std::ignore = store.describe_sticker(sticker.id, sticker.description, sticker.tags, sticker.status);
     log::info("sticker: {} [{}] {}", sticker.status == "rejected" ? "rejected" : "tagged", sticker.tags, sticker.description);
-    if (tagged->usable) {
-        file_into_pool(sticker);
-    } else {
+    if (!tagged->usable) {
         // Kept as a row (so it is not tagged again), but the image goes.
         std::error_code ec;
         std::filesystem::remove(data_dir / sticker.path, ec);
-    }
-}
-
-void Collector::file_into_pool(const store::Sticker &sticker) {
-    auto registered = store.stickers("registered");
-    if (registered.has_error()) return;
-    if (registered->size() < config.max_registered) {
-        std::ignore = store.set_sticker_status(sticker.id, "registered");
-        return;
-    }
-    // The weakest member is the coldest: seen and sent least lately, so a
-    // sticker once popular (or once sent) ages out. A sticker a person edited
-    // stays: someone cared about it. The newcomer must be hotter by a whole
-    // sighting, so only a spare seen again gets in; one seen once would
-    // otherwise displace every member seen once before it.
-    std::erase_if(*registered, [](const store::Sticker &member) { return member.modified_by == "USER"; });
-    const i64 time = now();
-    const auto heat = [&](const store::Sticker &member) { return store::current_heat(member, time, config.half_life_days); };
-    const auto weakest = std::ranges::min_element(*registered, {}, heat);
-    if (weakest != registered->end() && heat(sticker) > heat(*weakest) + 1.0) {
-        std::ignore = store.set_sticker_status(weakest->id, "spare");
-        std::ignore = store.set_sticker_status(sticker.id, "registered");
     }
 }
 

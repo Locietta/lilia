@@ -27,6 +27,8 @@ namespace {
 // self). 20: stickers.reward dropped (never written).
 // 21: llm_calls.purpose. 22: hindsight feedback dropped (addressee_labels,
 // reply_effects, addressee_models, feedback_progress, planner_turns.hint).
+// 18's stickers.heat/heat_time remain in the table but are no longer used
+// (2026-11-01: the capped, heat-ranked pool was removed without a schema bump).
 constexpr int k_schema_version = 22;
 /// Older databases are not migrated any more (the live one was at 19 when
 /// the steps up to it went, 2026-10-19).
@@ -327,6 +329,8 @@ Result<Store> initialize(Result<Database> opened, bool file_backed) {
     auto dropped = store.database.execute("DROP TABLE IF EXISTS addressee_labels; DROP TABLE IF EXISTS reply_effects; "
                                           "DROP TABLE IF EXISTS addressee_models; DROP TABLE IF EXISTS feedback_progress;");
     if (dropped.has_error()) return lighter::outcome_error(std::move(dropped).error());
+    // The capped pool is gone: every sticker tagged as usable is a candidate.
+    if (auto promoted = store.promote_spare_stickers(); promoted.has_error()) return lighter::outcome_error(std::move(promoted).error());
     auto stamped = store.database.execute("PRAGMA user_version = " + std::to_string(k_schema_version));
     if (stamped.has_error()) return lighter::outcome_error(std::move(stamped).error());
     return store;

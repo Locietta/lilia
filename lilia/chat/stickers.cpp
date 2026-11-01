@@ -26,8 +26,7 @@ Task<std::vector<store::Sticker>> find_stickers(Responder *r, std::string feelin
     auto pool = r->stickers ? r->store.stickers("registered") : Result<std::vector<store::Sticker>>(std::vector<store::Sticker>{});
     if (pool.has_error() || pool->empty()) co_return std::vector<store::Sticker>{};
     const usize count = std::max<usize>(r->config.stickers.candidates, 1);
-    const sticker::Weighing weighing{.now = r->now(), .half_life_days = r->config.stickers.half_life_days};
-    if (!r->memory) co_return sticker::match(*std::move(pool), feeling, count, r->rng, weighing);
+    if (!r->memory) co_return sticker::match(*std::move(pool), feeling, count, r->rng);
     std::vector<retrieval::Document> documents;
     for (const auto &sticker : *pool) {
         documents.push_back({.id = sticker.id, .texts = sticker::embedding_inputs(sticker), .lexical = sticker::lexical_text(sticker)});
@@ -60,7 +59,7 @@ Task<bool> send_sticker(Responder *r, store::ChatKey chat, store::Sticker sticke
         .from_self = true,
     });
     if (stored.has_error()) log::error("cannot record sent sticker: {}", stored.error().message());
-    std::ignore = r->store.sticker_used(sticker.id, r->now(), r->config.stickers.half_life_days);
+    std::ignore = r->store.sticker_used(sticker.id, r->now());
     r->chats[chat].last_sticker = r->now();
     // How the group takes it is evidence of what the sticker is for.
     if (r->stickers && chat.type == "group") r->stickers->observe_own(chat.id, sticker.id);

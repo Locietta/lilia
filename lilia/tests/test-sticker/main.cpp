@@ -1,4 +1,3 @@
-#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -11,6 +10,7 @@
 #include <lighter/async/io/loop.h>
 
 #include <lilia/archive/archiver.h>
+#include <lilia/net/codec.h>
 #include <lilia/onebot/message.h>
 #include <lilia/sticker/sticker.h>
 #include <lilia/store/store.h>
@@ -196,7 +196,7 @@ lighter::Task<> test_describe() {
         return std::optional<std::vector<provider::OutputItem>>{{test::text_answer("描述：一只猫在摇头\n标签：摇头、拒绝\n适合：是")}};
     };
     collector.vision = test::fake_provider(state);
-    const std::string gif = "GIF89a";
+    const auto gif = *net::base64_decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==");
     auto id = db->add_sticker({.sha1 = "g", .path = "stickers/g.gif", .media_type = "image/gif"});
     require(id.has_value(), "add a GIF sticker");
     const auto tagged = co_await collector.describe(**db->sticker_by_id(*id), gif, "");
@@ -248,26 +248,30 @@ void test_urls() {
 
 void test_sample() {
     std::vector<store::Sticker> pool;
-    for (i64 i = 0; i < 10; ++i) pool.push_back({.id = i, .description = "d" + std::to_string(i), .tags = "t", .heat = 1});
-    pool[3].heat = 40;
+    for (i64 i = 0; i < 10; ++i) pool.push_back({.id = i, .description = "d" + std::to_string(i), .tags = "t"});
     std::mt19937 rng(5);
-    require(sticker::sample(pool, 20, rng).size() == 10, "never more than the pool");
-    int popular = 0;
-    for (int i = 0; i < 300; ++i) popular += sticker::sample(pool, 1, rng).front().id == 3;
-    // Weight 41 against 9 others of weight 2: about 70% of single picks.
-    require(popular > 150, "hot means picked often");
+    const auto picked = sticker::sample(pool, 20, rng);
+    require(picked.size() == 10, "never more than the pool");
+    std::set<i64> ids;
+    for (const auto &sticker : picked) ids.insert(sticker.id);
+    require(ids.size() == 10, "sampled without replacement");
+    int seen = 0;
+    for (int i = 0; i < 300; ++i) seen += sticker::sample(pool, 1, rng).front().id == 3;
+    require(seen > 10 && seen < 90, "uniform sampling, not a popularity weight");
 }
 
 void test_finding() {
     std::vector<store::Sticker> pool{
-        {.id = 1, .sha1 = "a", .description = "猫在转圈", .tags = "开心、好耶", .heat = 9},
-        {.id = 2, .sha1 = "b", .description = "猫瞪眼，配字\"啊？\"", .tags = "无语、震惊", .heat = 1},
-        {.id = 3, .sha1 = "c", .description = "熊猫头摊手", .tags = "无语、无奈", .heat = 5},
-        {.id = 4, .sha1 = "d", .description = "狗狗无语", .tags = "无奈", .heat = 2},
+        {.id = 1, .sha1 = "a", .description = "猫在转圈", .tags = "开心、好耶"},
+        {.id = 2, .sha1 = "b", .description = "猫瞪眼，配字\"啊？\"", .tags = "无语、震惊"},
+        {.id = 3, .sha1 = "c", .description = "熊猫头摊手", .tags = "无语、无奈"},
+        {.id = 4, .sha1 = "d", .description = "狗狗无语", .tags = "无奈"},
     };
     std::mt19937 rng(7);
     const auto found = sticker::match(pool, "无语/震惊", 3, rng);
-    require(found.size() == 3 && found[0].id == 2 && found[1].id == 3 && found[2].id == 4, "more words matched first, then the hotter");
+    require(found.size() == 3 && found[0].id == 2, "the sticker matching more words comes first");
+    require(std::set<i64>{found[1].id, found[2].id} == std::set<i64>{3, 4},
+            "one-word matches fill the rest in random order, not by popularity");
     require(sticker::match(pool, "晚安", 2, rng).size() == 2, "nothing matched: a sample fills up");
 
     require(sticker::embedding_text(pool[1]) == "无语、震惊：猫瞪眼，配字\"啊？\"", "embedded as tags and description");
@@ -302,68 +306,59 @@ void test_resend() {
 void test_store_and_pool() {
     auto db = store::Store::open_memory();
     require(db.has_value(), "open");
-    StickerConfig config{.enabled = true, .max_registered = 2, .half_life_days = 14};
-    sticker::Collector collector(config, "data", *db, [](lighter::Task<>) {});
     constexpr i64 k_day = 86'400;
-    i64 clock = 100 * k_day;
-    collector.now = [&clock] { return clock; };
+    const i64 clock = 100 * k_day;
     std::map<std::string, i64> ids;
-    const auto add = [&](std::string sha1, double heat) {
-        auto id = db->add_sticker({.sha1 = sha1, .path = "stickers/x", .media_type = "image/png", .heat = heat, .heat_time = clock});
+    const auto add = [&](std::string sha1) {
+        auto id = db->add_sticker({.sha1 = sha1, .path = "stickers/x", .media_type = "image/png"});
         require(id.has_value(), "add sticker");
         ids[sha1] = *id;
         return **db->sticker_by_id(*id);
     };
-    const auto members = [&] {
-        std::set<std::string> out;
-        for (const auto &member : *db->stickers("registered")) out.insert(member.sha1);
-        return out;
-    };
-    const auto h0 = add("h0", 1);
-    const auto h1 = add("h1", 2);
+    const auto h0 = add("h0");
+    const auto h1 = add("h1");
     require((*db->sticker_by_hash("h1"))->id == ids["h1"] && !*db->sticker_by_hash("nope"), "look up by hash");
-    collector.file_into_pool(h0);
-    collector.file_into_pool(h1);
-    require(members() == std::set<std::string>{"h0", "h1"}, "the pool fills up");
-    collector.file_into_pool(add("h2", 3));
-    require(members() == std::set<std::string>{"h1", "h2"} && db->stickers("spare")->front().sha1 == "h0",
-            "a hotter sticker takes the place of the coldest, which becomes a spare");
-    collector.file_into_pool(add("cold", 1.5));
-    require(members() == std::set<std::string>{"h1", "h2"}, "a colder one stays out");
-    collector.file_into_pool(add("near", 2.5));
-    require(members() == std::set<std::string>{"h1", "h2"}, "hotter by less than a sighting stays out");
+    require(h0.status == "pending" && h1.status == "pending", "a new sticker starts pending");
 
-    // Every member has been sent: a hotter newcomer still gets in.
-    require(db->sticker_used(ids["h1"], clock, 14).has_value() && db->sticker_used(ids["h2"], clock, 14).has_value(), "sent");
-    require((*db->sticker_by_hash("h1"))->used == 1 && (*db->sticker_by_hash("h1"))->heat == 4, "a send counts and adds 2");
-    collector.file_into_pool(add("h3", 6));
-    require(members() == std::set<std::string>{"h2", "h3"}, "sent once is no shield");
+    // There is no pool cap: every fit sticker becomes a candidate.
+    for (int i = 2; i < 240; ++i)
+        require(db->set_sticker_status(ids[add("h" + std::to_string(i)).sha1], "registered").has_value(), "register");
+    require(db->set_sticker_status(h0.id, "registered").has_value() && db->set_sticker_status(h1.id, "registered").has_value(), "register");
+    require(db->stickers("registered")->size() == 240, "every fit sticker is registered, with no cap");
 
-    // Heat decays: two months on, h2 (5) and h3 (6) are cold next to a
-    // sticker seen three times this week.
-    clock += 60 * k_day;
-    const auto h2 = **db->sticker_by_hash("h2");
-    require(std::abs(store::current_heat(h2, clock, 14) - 5 * std::exp2(-60.0 / 14)) < 1e-9 && store::current_heat(h2, clock, 0) == 5,
-            "heat halves every half-life; 0: never");
-    auto h4 = add("h4", 0);
+    // Legacy spares are promoted at startup.
+    require(db->set_sticker_status(h0.id, "spare").has_value(), "legacy spare");
+    const auto promoted = db->promote_spare_stickers();
+    require(promoted.has_value() && *promoted == 1 && (*db->sticker_by_hash("h0"))->status == "registered",
+            "old spares become candidates again");
+
+    // Counts are kept for display only; they no longer drive a heat.
+    auto seen = **db->sticker_by_hash("h1");
     for (int i = 0; i < 3; ++i) {
-        auto seen = db->sticker_seen(h4.id, clock, 14);
-        require(seen.has_value(), "seen");
-        h4 = *seen;
+        auto next = db->sticker_seen(seen.id, clock);
+        require(next.has_value(), "seen");
+        seen = *next;
     }
-    require(h4.seen == 4 && h4.heat == 3 && h4.heat_time == clock, "each sighting adds 1");
-    collector.file_into_pool(h4);
-    require(members() == std::set<std::string>{"h3", "h4"}, "the member unseen for long loses to the recent one");
-    clock += 14 * k_day;
-    const auto again = db->sticker_seen(h4.id, clock, 14);
-    require(again.has_value() && again->heat == 2.5, "decayed before it grows: 3 halved, plus 1");
+    require(seen.seen == 4 && seen.last_seen == clock, "each sighting is counted");
+    require(db->sticker_used(seen.id, clock).has_value(), "sent");
+    require((*db->sticker_by_hash("h1"))->used == 1 && (*db->sticker_by_hash("h1"))->last_used == clock, "a send is counted");
 
-    // A sticker a person edited is never displaced, however cold.
-    require(db->edit_sticker(ids["h3"], "人工", "人工").has_value(), "edit");
-    collector.file_into_pool(add("h5", 9));
-    require(members() == std::set<std::string>{"h3", "h5"}, "an edited sticker stays; the other one makes room");
-    collector.file_into_pool(add("h6", 8));
-    require(members() == std::set<std::string>{"h3", "h5"}, "with only colder newcomers nothing moves");
+    // The main model's correction outlasts machine tagging and usage inference.
+    require(db->edit_sticker_model(ids["h1"], "人工标签、无语", "当群友犯蠢时发，表示又气又笑").has_value(), "model edit");
+    auto edited = **db->sticker_by_hash("h1");
+    require(edited.tags_by == "MODEL" && edited.modified_by == "MODEL" && edited.usage.find("犯蠢") != std::string::npos,
+            "model-edited fields are kept");
+    require(db->describe_sticker(ids["h1"], "机器描述", "机器标签", "registered").has_value(), "machine tag");
+    require(db->set_sticker_usage(ids["h1"], "自动用法", "自动标签", 10).has_value(), "machine usage");
+    edited = **db->sticker_by_hash("h1");
+    require(edited.tags == "人工标签、无语" && edited.usage.find("犯蠢") != std::string::npos,
+            "machine tagging and usage do not overwrite the model's correction");
+
+    // A person's edit is protected the same way for tags and description.
+    require(db->edit_sticker(ids["h2"], "人工", "人工").has_value(), "person edit");
+    require(db->describe_sticker(ids["h2"], "机器", "机器", "registered").has_value(), "machine tag");
+    const auto human = **db->sticker_by_hash("h2");
+    require(human.tags == "人工" && human.description == "人工", "a person's fields stay");
     require(db->describe_sticker(ids["h0"], "猫", "无语", "rejected").has_value() && (*db->sticker_by_hash("h0"))->status == "rejected",
             "tagging sets the status");
 }

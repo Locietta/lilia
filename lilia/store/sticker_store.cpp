@@ -1,7 +1,6 @@
 #include "store.h"
 
 #include <algorithm>
-#include <cmath>
 #include <format>
 #include <optional>
 #include <string>
@@ -21,7 +20,7 @@ namespace {
 
 constexpr std::string_view k_sticker_columns = "id, sha1, path, media_type, bytes, description, tags, status, seen, used, first_seen, "
                                                "last_seen, last_used, modified_by, usage, usage_count, "
-                                               "usage_inferred_count, tags_by, heat, heat_time";
+                                               "usage_inferred_count, tags_by";
 
 Sticker read_sticker(const Statement &statement) {
     return {
@@ -43,32 +42,10 @@ Sticker read_sticker(const Statement &statement) {
         .usage_count = statement.column_int(15),
         .usage_inferred_count = statement.column_int(16),
         .tags_by = statement.column_text(17),
-        .heat = statement.column_double(18),
-        .heat_time = statement.column_int(19),
     };
 }
 
-/// Adds `amount` to a sticker's heat at `time` (decayed first), along with
-/// `counts`: assignments over ?1 (the id) and ?2 (the time).
-Result<void> add_heat(Store &store, i64 id, i64 time, double amount, double half_life_days, std::string_view counts) {
-    auto sticker = store.sticker_by_id(id);
-    if (sticker.has_error()) return lighter::outcome_error(std::move(sticker).error());
-    if (!*sticker) return lighter::outcome_error(Error::storage("no sticker " + std::to_string(id)));
-    auto statement = store.database.prepare(std::format("UPDATE stickers SET {}, heat = ?3, heat_time = ?4 WHERE id = ?1", counts));
-    if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
-    statement->bind(1, id);
-    statement->bind(2, time);
-    statement->bind_double(3, current_heat(**sticker, time, half_life_days) + amount);
-    statement->bind(4, std::max(time, (*sticker)->heat_time));
-    return statement->run();
-}
-
 } // namespace
-
-double current_heat(const Sticker &sticker, i64 now, double half_life_days) {
-    if (half_life_days <= 0 || now <= sticker.heat_time) return sticker.heat;
-    return sticker.heat * std::exp2(-static_cast<double>(now - sticker.heat_time) / (half_life_days * 86'400));
-}
 
 Result<std::optional<Sticker>> Store::sticker_by_hash(std::string_view sha1) {
     auto statement = database.prepare(std::format("SELECT {} FROM stickers WHERE sha1 = ?1", k_sticker_columns));
@@ -93,8 +70,8 @@ Result<std::optional<Sticker>> Store::sticker_by_id(i64 id) {
 Result<i64> Store::add_sticker(const Sticker &sticker) {
     auto statement =
         database.prepare("INSERT INTO stickers (sha1, path, media_type, bytes, description, tags, status, seen, used, first_seen, "
-                         "last_seen, last_used, modified_by, heat, heat_time) "
-                         "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)");
+                         "last_seen, last_used, modified_by) "
+                         "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)");
     if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
     statement->bind(1, sticker.sha1);
     statement->bind(2, sticker.path);
@@ -109,16 +86,16 @@ Result<i64> Store::add_sticker(const Sticker &sticker) {
     statement->bind(11, sticker.last_seen);
     statement->bind(12, sticker.last_used);
     statement->bind(13, sticker.modified_by);
-    statement->bind_double(14, sticker.heat);
-    statement->bind(15, sticker.heat_time);
     if (auto ran = statement->run(); ran.has_error()) return lighter::outcome_error(std::move(ran).error());
     return sqlite3_last_insert_rowid(database.value);
 }
 
-Result<Sticker> Store::sticker_seen(i64 id, i64 time, double half_life_days) {
-    if (auto added = add_heat(*this, id, time, 1, half_life_days, "seen = seen + 1, last_seen = ?2"); added.has_error()) {
-        return lighter::outcome_error(std::move(added).error());
-    }
+Result<Sticker> Store::sticker_seen(i64 id, i64 time) {
+    auto statement = database.prepare("UPDATE stickers SET seen = seen + 1, last_seen = ?2 WHERE id = ?1");
+    if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
+    statement->bind(1, id);
+    statement->bind(2, time);
+    if (auto ran = statement->run(); ran.has_error()) return lighter::outcome_error(std::move(ran).error());
     auto sticker = sticker_by_id(id);
     if (sticker.has_error()) return lighter::outcome_error(std::move(sticker).error());
     if (!*sticker) return lighter::outcome_error(Error::storage("no sticker " + std::to_string(id)));
@@ -126,9 +103,10 @@ Result<Sticker> Store::sticker_seen(i64 id, i64 time, double half_life_days) {
 }
 
 Result<void> Store::describe_sticker(i64 id, std::string_view description, std::string_view tags, std::string_view status) {
-    // A person's edit outlasts machine tagging; the status still moves.
-    auto statement = database.prepare("UPDATE stickers SET description = iif(modified_by = 'USER', description, ?2), "
-                                      "tags = iif(modified_by = 'USER', tags, ?3), status = ?4 WHERE id = ?1");
+    // A person's or the chat model's edit outlasts machine tagging; the status
+    // still moves.
+    auto statement = database.prepare("UPDATE stickers SET description = iif(modified_by IN ('USER', 'MODEL'), description, ?2), "
+                                      "tags = iif(modified_by IN ('USER', 'MODEL'), tags, ?3), status = ?4 WHERE id = ?1");
     if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
     statement->bind(1, id);
     statement->bind(2, description);
@@ -150,6 +128,25 @@ Result<void> Store::edit_sticker(i64 id, std::string_view tags, std::string_view
     statement->bind(2, tags);
     statement->bind(3, description);
     return statement->run();
+}
+
+Result<void> Store::edit_sticker_model(i64 id, std::string_view tags, std::string_view usage) {
+    // The chat model owns these fields from now on: machine tagging and usage
+    // inference leave them alone, and a later model edit can still change them.
+    auto statement = database.prepare("UPDATE stickers SET tags = ?2, usage = ?3, modified_by = 'MODEL', tags_by = 'MODEL', "
+                                      "usage_inferred_count = usage_count WHERE id = ?1");
+    if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
+    statement->bind(1, id);
+    statement->bind(2, tags);
+    statement->bind(3, usage);
+    return statement->run();
+}
+
+Result<i64> Store::promote_spare_stickers() {
+    auto statement = database.prepare("UPDATE stickers SET status = 'registered' WHERE status = 'spare'");
+    if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
+    if (auto ran = statement->run(); ran.has_error()) return lighter::outcome_error(std::move(ran).error());
+    return static_cast<i64>(sqlite3_changes(database.value));
 }
 
 Result<Sticker> Store::add_sticker_evidence(i64 id, const ChatKey &chat, std::string_view snippet, bool own, i64 time, usize keep) {
@@ -201,9 +198,10 @@ Result<std::vector<StickerEvidence>> Store::sticker_evidence(i64 id, usize limit
 }
 
 Result<void> Store::set_sticker_usage(i64 id, std::optional<std::string_view> usage, std::optional<std::string_view> tags, i64 at_count) {
-    auto statement = database.prepare("UPDATE stickers SET usage = coalesce(?2, usage), usage_inferred_count = ?4, "
-                                      "tags = iif(?3 IS NULL OR modified_by = 'USER', tags, ?3), "
-                                      "tags_by = iif(?3 IS NULL OR modified_by = 'USER', tags_by, 'USAGE') WHERE id = ?1");
+    auto statement = database.prepare("UPDATE stickers SET usage = iif(modified_by = 'MODEL', usage, coalesce(?2, usage)), "
+                                      "usage_inferred_count = ?4, "
+                                      "tags = iif(?3 IS NULL OR modified_by IN ('USER', 'MODEL'), tags, ?3), "
+                                      "tags_by = iif(?3 IS NULL OR modified_by IN ('USER', 'MODEL'), tags_by, 'USAGE') WHERE id = ?1");
     if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
     statement->bind(1, id);
     if (usage) statement->bind(2, *usage);
@@ -228,8 +226,12 @@ Result<void> Store::set_sticker_status(i64 id, std::string_view status) {
     return statement->run();
 }
 
-Result<void> Store::sticker_used(i64 id, i64 time, double half_life_days) {
-    return add_heat(*this, id, time, 2, half_life_days, "used = used + 1, last_used = ?2");
+Result<void> Store::sticker_used(i64 id, i64 time) {
+    auto statement = database.prepare("UPDATE stickers SET used = used + 1, last_used = ?2 WHERE id = ?1");
+    if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
+    statement->bind(1, id);
+    statement->bind(2, time);
+    return statement->run();
 }
 
 Result<std::vector<Sticker>> Store::stickers(std::string_view status) {

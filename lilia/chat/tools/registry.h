@@ -44,6 +44,9 @@ struct Step {
     std::string receipt; ///< its result, for the model
     Next next = Next::GO_ON;
     std::string ended; ///< why the turn ended (Next::END)
+    /// Extra parts to show the model after the tool result (images from
+    /// search_history, for example). They stay in this turn's history.
+    std::vector<provider::Part> extra;
 };
 
 /// Per-turn state needed by tool handlers in run_turn.

@@ -316,7 +316,8 @@ Task<int> run_stickers(const Config &config, std::optional<std::filesystem::path
                 auto target = store->sticker_by_hash(sticker.sha1);
                 if (!target.has_value() || !*target) continue;
                 const auto &current = **target;
-                if (current.modified_by == "USER" || sticker.modified_by == "USER") {
+                if (current.modified_by == "USER" || current.modified_by == "MODEL" || sticker.modified_by == "USER" ||
+                    sticker.modified_by == "MODEL") {
                     ++kept;
                 } else if (current.tags != sticker.tags || current.description != sticker.description) {
                     std::ignore = store->describe_sticker(current.id, sticker.description, sticker.tags, current.status);
@@ -324,7 +325,7 @@ Task<int> run_stickers(const Config &config, std::optional<std::filesystem::path
                 }
             }
         }
-        std::printf("copied the tags of %zu stickers; %zu edited by a person kept\ntags after: %s\n", copied, kept,
+        std::printf("copied the tags of %zu stickers; %zu edited by a person or the model kept\ntags after: %s\n", copied, kept,
                     top_tags(registered()).c_str());
         co_return 0;
     }
@@ -351,7 +352,8 @@ Task<int> run_stickers(const Config &config, std::optional<std::filesystem::path
     for (const auto status : {"registered", "spare"}) {
         auto stickers = store->stickers(status);
         for (auto &sticker : stickers.has_value() ? *stickers : std::vector<store::Sticker>{}) {
-            if (sticker.modified_by == "USER" || (tool.gifs && sticker.media_type != "image/gif")) continue;
+            if (sticker.modified_by == "USER" || sticker.modified_by == "MODEL" || (tool.gifs && sticker.media_type != "image/gif"))
+                continue;
             if (tool.limit > 0 && todo.size() >= tool.limit) break;
             todo.push_back(std::move(sticker));
         }

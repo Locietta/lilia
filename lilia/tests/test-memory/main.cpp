@@ -129,6 +129,13 @@ void test_summaries() {
     require(parts.size() == 2 && std::get<provider::TextPart>(parts[0]).text.contains("图按出现的顺序附在下面") &&
                 std::holds_alternative<provider::ImagePart>(parts[1]),
             "the lines' pictures follow them");
+    const auto noted = memory::build_summary_request("PROMPT", {}, "[10-05 21:00] a: [图片]\n", {},
+                                                     {provider::ImagePart{.media_type = "image/jpeg", .data = "R0lG"}},
+                                                     {"（这是动图，已取帧拼成一张图）"});
+    const auto &noted_parts = noted.history.back().parts;
+    require(noted_parts.size() == 3 && std::get<provider::TextPart>(noted_parts[1]).text.contains("动图") &&
+                std::holds_alternative<provider::ImagePart>(noted_parts[2]),
+            "an animated picture's note stays with it in a summary request");
 
     provider::ToolCallItem call{.call = {.id = "t", .name = "record_summary"}};
     require(!glz::read_json(call.call.input, R"({"summary": "定了周六去成都", "recall_cues": ["聊到成都", "", "周六的安排"]})"), "parse");

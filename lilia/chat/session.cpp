@@ -93,7 +93,11 @@ provider::History render_session(std::string_view prompt, const ChatInfo &info, 
     const auto add_row = [&] {
         if (const auto found = pictures.find(rows[next].row_id); found != pictures.end()) {
             flush_lines();
-            for (const auto &picture : found->second) user.parts.push_back(picture);
+            for (usize i = 0; i < found->second.parts.size(); ++i) {
+                if (i < found->second.notes.size() && !found->second.notes[i].empty())
+                    user.parts.push_back(provider::TextPart{.text = found->second.notes[i]});
+                user.parts.push_back(found->second.parts[i]);
+            }
         }
         lines += line(next++);
     };
@@ -103,6 +107,7 @@ provider::History render_session(std::string_view prompt, const ChatInfo &info, 
         for (const auto &item : record.output) provider::append_output_item(history, item);
         // The results first: Anthropic wants them right after the calls.
         for (const auto &outcome : record.outcomes) user.parts.push_back(outcome);
+        for (const auto &part : record.extra) user.parts.push_back(part);
     }
     while (next < rows.size()) add_row();
     flush_lines();

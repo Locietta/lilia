@@ -514,9 +514,10 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                 }
                 continue;
             }
-            const auto step =
+            auto step =
                 co_await execute_tool_call(handlers, *active, std::move(parsed), turn_id, analysis, must_still_speak(), replies > 0);
             record.outcomes.push_back({.call_id = call->id, .receipt = step.receipt});
+            for (auto &part : step.extra) record.extra.push_back(std::move(part));
             if (step.next == Next::PAUSE) skipped = "没有执行：等完先看看情况，再决定要不要做。";
             if (step.next == Next::END) {
                 skipped = "没有执行：这一轮已经结束了。";

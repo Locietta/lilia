@@ -211,13 +211,10 @@ struct StickerConfig {
     bool enabled = false;
     /// Groups never collected from.
     std::vector<i64> exclude_groups;
-    /// Registered stickers she may send. Once full, a spare hotter than the
-    /// coldest member by more than one sighting takes its place; one a person
-    /// edited is never displaced.
-    usize max_registered = 200;
-    /// Heat, the popularity that ranks stickers: a sighting adds 1, her send
-    /// 2, and it halves every this many days (0: never).
-    double half_life_days = 14;
+    /// Legacy keys from the removed capped/heat-ranked pool; accepted so an
+    /// older config still loads, but ignored.
+    std::optional<usize> max_registered;
+    std::optional<double> half_life_days;
     /// Budgets: new stickers described (vision calls) and downloads per hour.
     usize descriptions_per_hour = 10;
     usize downloads_per_hour = 200;

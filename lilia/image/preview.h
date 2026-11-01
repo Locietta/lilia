@@ -17,13 +17,16 @@ using namespace lighter::types;
 struct Picture {
     std::string media_type; ///< "image/png", "image/jpeg", ...
     std::string bytes;
+    bool animated = false;
+    u32 frame_count = 1; ///< Total frames in the source GIF.
 };
 
-/// `bytes` as they are when small (each side at most `max_side`, at most
-/// `max_bytes`); otherwise decoded (PNG, JPEG, a GIF's first frame) over
-/// white, scaled to fit `max_side` and encoded as JPEG. A small WebP goes as
-/// it is (it cannot be decoded here). nullopt when it is no picture, or too
-/// large to decode.
+/// Animated GIFs become a JPEG contact sheet of up to six frames. Other
+/// pictures stay as they are when small (each side at most `max_side`, at most
+/// `max_bytes`); otherwise PNG, JPEG and one-frame GIFs are decoded over white,
+/// scaled to fit `max_side` and encoded as JPEG. A small WebP goes as it is
+/// (it cannot be decoded here). nullopt when it is no picture, or too large to
+/// decode.
 std::optional<Picture> for_model(std::string_view bytes, u32 max_side = 1024, usize max_bytes = 400 * 1024);
 
 } // namespace lilia::image

@@ -33,10 +33,21 @@ struct TurnRecord {
     std::vector<provider::OutputItem> output;
     /// One result per tool call, in call order.
     std::vector<ToolOutcome> outcomes;
+    /// Extra parts a tool returned besides its text receipt (search_history
+    /// images, for example). They follow the outcomes in the same user turn.
+    std::vector<provider::Part> extra;
+};
+
+/// What pictures one line contributes to the model's view.
+struct PictureAttachments {
+    std::vector<provider::ImagePart> parts;
+    /// Text placed before each picture; same size as `parts`, empty for a
+    /// static one. A note belongs to its own image, not the whole line.
+    std::vector<std::string> notes;
 };
 
 /// The pictures models are shown, by row (chat/pictures.h).
-using Pictures = std::map<i64, std::vector<provider::ImagePart>>;
+using Pictures = std::map<i64, PictureAttachments>;
 
 /// What the model is told per round and never kept: the newest lines,
 /// notes, facts about the new messages, the time.

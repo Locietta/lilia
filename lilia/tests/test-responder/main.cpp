@@ -15,9 +15,13 @@
 
 #include <lilia/chat/context.h>
 #include <lilia/chat/detail/responder.h>
+#include <lilia/chat/pictures.h>
 #include <lilia/chat/responder.h>
 #include <lilia/chat/trigger.h>
+#include <lilia/memory/memory.h>
+#include <lilia/net/codec.h>
 #include <lilia/onebot/message.h>
+#include <lilia/retrieval/retriever.h>
 #include <lilia/sticker/sticker.h>
 #include <lilia/tests/support/fake_provider.h>
 #include <lilia/tests/support/fake_ws_peer.h>
@@ -632,6 +636,24 @@ Task<> test_stickers() {
     require(h.outgoing.size() == 2 && h.outgoing[1].front().type == "image" &&
                 onebot::data_string(h.outgoing[1].front(), "file") == "https://multimedia.nt.qq.com.cn/cat",
             "a sticker is repeated as the same sticker");
+
+    // The main model can correct the single-shot tags/usage through call_tool.
+    h.clock += 120;
+    h.model->answer = [speechless](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return analysed("改好了", test::tool_call("stay_silent", R"({"reason":"改好了"})"));
+        return analysed(
+            "标签和用法都不够准",
+            test::tool_call(
+                "call_tool",
+                std::format(
+                    R"({{"name":"update_sticker","arguments":{{"sticker":"s{}","tags":"无语、震惊、笑死","usage":"当群友说离谱话时发，表示无语又想笑"}}}})",
+                    speechless)));
+    };
+    std::ignore = h.say(3, 20001, "小明", {onebot::text_segment("这也太离谱了")});
+    co_await h.responder->run_turn(k_chat);
+    const auto edited = **h.store.sticker_by_id(speechless);
+    require(edited.tags == "无语、震惊、笑死" && edited.usage.find("离谱") != std::string::npos && edited.modified_by == "MODEL",
+            "the main model's correction is stored and marked as MODEL");
     co_await tasks.join();
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
@@ -1237,6 +1259,105 @@ Task<> test_recall_hint() {
                 !tail.contains("芒果完整摘要包含具体细节") && !tail.contains("另一条线索"),
             "a matching old summary reaches the tail only as its first-cue pointer: " + tail);
     co_await tasks.join();
+}
+
+/// A search hit's archived picture reaches the model after the tool result.
+Task<> test_search_history_images() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("lilia-test-history-images-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir / "media");
+    const auto png = *net::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nVQAAAAASUVORK5CYII=");
+    const auto sha1 = net::sha1_hex(png);
+    const auto relative = std::filesystem::path("media") / sha1.substr(0, 2) / (sha1 + ".png");
+    std::filesystem::create_directories((dir / relative).parent_path());
+    std::ofstream(dir / relative, std::ios::binary) << png;
+    h.config.data_dir = dir.string();
+    h.config.memory.enabled = true;
+    h.config.memory.facts = false;
+
+    require(h.store
+                .add_message({.chat = k_chat,
+                              .message_id = 1,
+                              .sender_id = 20001,
+                              .sender_name = "小明",
+                              .time = h.clock,
+                              .segments_json = R"([{"type":"image","data":{"file":"a.png"}}])",
+                              .text = "[图片]"})
+                .has_value(),
+            "store an old picture");
+    const auto saved = h.store.message(k_chat, 1);
+    require(saved.has_value() && saved->has_value(), "read the old row");
+    const auto row = (*saved)->row_id;
+    require(h.store
+                .add_media({.chat = k_chat,
+                            .message_id = 1,
+                            .segment_index = 0,
+                            .kind = "image",
+                            .status = "stored",
+                            .sha1 = "missing",
+                            .path = "media/missing.png",
+                            .bytes = 7,
+                            .time = h.clock})
+                .has_value(),
+            "store a failing candidate before the valid picture");
+    require(h.store
+                .add_media({.chat = k_chat,
+                            .message_id = 1,
+                            .segment_index = 1,
+                            .kind = "image",
+                            .status = "stored",
+                            .sha1 = sha1,
+                            .path = relative.generic_string(),
+                            .bytes = static_cast<i64>(png.size()),
+                            .time = h.clock})
+                .has_value(),
+            "store the picture's media row");
+    require(h.store
+                .add_chunk({.chat = k_chat,
+                            .first_row = row,
+                            .last_row = row,
+                            .start_time = h.clock,
+                            .end_time = h.clock,
+                            .text = "[10-01 20:00] 小明: [图片]",
+                            .search_text = "小明: [图片]"})
+                .has_value(),
+            "store a searchable chunk");
+    auto range = h.store.messages_between(k_chat, row, row);
+    require(range.has_value() && !range->empty(), "read the hit's rows");
+    chat::PictureCache budget_cache;
+    chat::PictureBudget budget{.max_images = 3, .max_attempts = 1};
+    auto failed = chat::pictures_of(h.store, dir, *range, budget_cache, 48, &budget);
+    require(failed.empty() && budget.attempts == 1, "a failed decode spends the shared attempt budget");
+
+    retrieval::Retriever retriever(h.config.memory, h.store);
+    retriever.backend = [](std::vector<std::string> texts, std::string) -> Task<Result<std::vector<retrieval::Vector>>> {
+        std::vector<retrieval::Vector> vectors;
+        for (usize i = 0; i < texts.size(); ++i) vectors.push_back({1, 0});
+        co_return vectors;
+    };
+    memory::Memory memory(h.config.memory, "莉莉娅", 480, h.store, retriever);
+    memory.now = [&h] { return h.clock; };
+    h.responder->memory = &memory;
+
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return analysed("看到了", test::tool_call("stay_silent", R"({"reason":"看到了"})"));
+        return analysed("查一下那张图", test::tool_call("search_history", R"({"query":"图片"})"));
+    };
+    std::ignore = h.say(2, 20001, "小明", {onebot::text_segment("刚才那张图是什么")});
+    co_await h.responder->run_turn(k_chat);
+    require(h.model->requests.size() >= 2, "the search result comes back for another round");
+    const auto &parts = h.model->requests[1].back().parts;
+    const bool image = std::ranges::any_of(parts, [](const auto &part) { return std::holds_alternative<provider::ImagePart>(part); });
+    const bool label = std::ranges::any_of(parts, [](const auto &part) {
+        const auto *text = std::get_if<provider::TextPart>(&part);
+        return text && text->text.contains("结果 1 的图片");
+    });
+    require(image && label, "the historical picture and its label reach the model after the receipt");
+    co_await tasks.join();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
 }
 
 Task<> test_direct_reply() {
@@ -1964,6 +2085,7 @@ int main() {
                            &test_no_pokes_in_private,
                            &test_window_waits_for_its_summary,
                            &test_memory_tools,
+                           &test_search_history_images,
                            &test_recall_hint,
                            &test_rounds_survive_a_restart,
                            &test_direct_reply,

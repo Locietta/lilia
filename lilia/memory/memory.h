@@ -77,7 +77,8 @@ std::string render_recall_hint(const RecallCue &recall, i32 utc_offset_minutes);
 /// thoughts and actions about the lines (chat::render_rounds), when given;
 /// `pictures` are the lines' pictures in order (models see photos themselves).
 FactRequest build_summary_request(std::string_view prompt, const std::vector<store::ChatSummary> &previous, std::string_view lines,
-                                  std::string_view rounds = {}, const std::vector<provider::ImagePart> &pictures = {});
+                                  std::string_view rounds = {}, const std::vector<provider::ImagePart> &pictures = {},
+                                  const std::vector<std::string> &picture_notes = {});
 
 /// Reads record_summary; nullopt when the tool was not called. An empty
 /// summary is a valid "nothing new" answer.

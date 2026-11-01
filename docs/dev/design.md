@@ -78,11 +78,11 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       (2026-10-31). The list stays fixed throughout a turn.
       Deferred tools include expression search (up to 8 MMR-ranked learned
       expressions), `react`, `poke`, `recall_own_message`, `inspect_self`,
-      fact updates and deletions, reminders, and `query_onebot_action`. The
-      OneBot gateway confines group and message queries to the current chat,
-      translating `#<row_id>` to message or forward IDs. Dispatcher calls use
-      the inner tool's availability, limits and receipts, and log the inner
-      name and arguments. No call means silence.
+      fact updates and deletions, reminders, `query_onebot_action`, and
+      `update_sticker`. The OneBot gateway confines group and message queries to
+      the current chat, translating `#<row_id>` to message or forward IDs.
+      Dispatcher calls use the inner tool's availability, limits and receipts,
+      and log the inner name and arguments. No call means silence.
     - Reminders (2026-10-24) are her own timer, for what she said she would
       come back to ("十分钟后喊大家"). They are stored (`reminders`), so a
       restart keeps them; the pending ones are listed in the tail. Every 15 s
@@ -99,9 +99,18 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       group chats a wait wakes early when someone @s or replies to her
       (`state.flow.addressed`).
       Results are short ("她回复了 #n", "等了 N 秒", what a search found);
-      her bubbles show up as her own lines. Side actions are its calls too:
-      it is told that people are repeating a line or that someone poked her,
-      and decides whether to join or poke back.
+      her bubbles show up as her own lines. The chat tool step can carry extra
+      parts after the tool result (`record.extra`, following outcomes in the
+      same user turn): `search_history` loads the hit's message rows, runs
+      `chat::pictures_of`, and appends up to 3 images with short labels
+      (`结果 N 的图片：`, `#row 的图片：`) plus a closing note
+      (`（以上是搜索结果里的历史图片，结合上面的文字看。）`), making historical
+      `[图片]` visible to the model. This only covers allowed chats whose media
+      was archived; it scans at most 48 messages per hit, stops at 3 successful
+      images, and spends at most 8 decode attempts across all hits (a failed
+      decode still spends one), so a summary hit cannot load a whole history.
+      Side actions are its calls too: it is told that people are repeating a
+      line or that someone poked her, and decides whether to join or poke back.
     - Per round only a tail changes: the first new line, facts about the new
       lines (a poke, her name in a line that does not @ or quote her, 复读),
       presence, counts of visible facts about the caller and herself, matched
@@ -171,8 +180,8 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       12 lines); showing the newest is lilia's choice.
     - Limits: 16 rounds per turn, 3 waits in a row (MaiBot's), 3 replies per
       turn (lilia's), waits of 1–60 s. Per turn, 2 web searches, 3 person look-ups,
-      3 slang term look-ups, 3 expression searches, 3 sticker searches, 3 reactions, 2 self-recalls,
-      3 OneBot read-only queries and `memory.max_searches` history searches.
+      3 slang term look-ups, 3 expression searches, 3 sticker searches, 3 sticker updates (`update_sticker`),
+      3 reactions, 2 self-recalls, 3 OneBot read-only queries and `memory.max_searches` history searches.
       Replay passes waits in simulated time.
     - Each tool is one entry of a table in `chat/tools/registry.*` (2026-10-13;
       extracted from `turn.cpp` and `session.cpp` on 2026-10-26): whether
@@ -263,10 +272,30 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     (`chat/pictures`, sized by `image/preview` to fit 1024 px), in the cached
     part of its log for as long as the line is shown. A sticker the
     collection has learned reads as its learned description (`[表情: …]`);
-    one it has not learned yet goes as a picture too. A turn waits up to
-    `image_wait_seconds` for the pictures of its new messages to be fetched.
-    Before, a `vision_model` call described every picture and sticker in a
-    sentence and the models only ever saw that.
+    one it has not learned yet goes as a picture too. Animated GIFs
+    (`image::for_model`) become one JPEG contact sheet of up to 6 evenly
+    sampled frames (2 frames 2×1, 3–4 2×2, 5–6 3×2; white background, thin gray
+    border; max side 1024). `Picture` records `animated` and `frame_count`;
+    chat rendering puts a short note before the contact sheet
+    (`（这是动图，共 N 帧，已取帧拼成一张图，按从左到右、从上到下排列）`).
+    Sticker tagging also sends the contact sheet instead of the raw GIF, with a
+    prompt note that frames are ordered left-to-right/top-to-bottom. One-frame
+    GIFs keep the old behavior (kept as-is when small, or decoded/scaled to
+    JPEG). The contact sheet composites frames on the logical screen background:
+    disposal 2 restores that background colour, and the canvas is transparent
+    when the first frame's graphic control marks the background index
+    transparent. Total decoded pixels across all frames are capped at
+    `40 << 20` (about 42 M); an animated GIF's raw bytes are no longer handed to
+    the model.
+    A turn waits up to `image_wait_seconds` for the pictures of its new messages
+    to be fetched. Historical `[图片]` also become visible when `search_history`
+    returns hits from allowed chats: the tool step appends up to 3 archived
+    pictures with short labels (`结果 N 的图片：`, `#row 的图片：`) and a closing
+    note (`（以上是搜索结果里的历史图片，结合上面的文字看。）`).
+    Window summaries receive the same per-image animation notes, so their
+    contact sheets keep the frame ordering. Before, a `vision_model` call
+    described every picture and sticker in a sentence and the models only ever
+    saw that.
 - **`store/`**: SQLite in WAL mode, split by domain (2026-10-26:
   `store/types.h`, `message_store.*`, `memory_store.*`, `learn_store.*`,
   `sticker_store.*`, `telemetry_store.*`, with schema creation and migrations in
@@ -340,7 +369,11 @@ asks every configured engine and prints what each found.
    - Searchable history (done 2026-10-08, `memory/`). Allowed chats are cut
      into chunks of up to 6 messages, stored in `memory_chunks` with their
      search text; the model's `search_history` tool ranks them and the
-     summaries (below) with `retrieval/`.
+     summaries (below) with `retrieval/`. `search_history` also returns the
+     archived pictures of its hits to the model (up to 3 images per search,
+     with labels `结果 N 的图片：` and `#row 的图片：` plus a closing note)
+     alongside the text receipt, making historical `[图片]` visible for allowed
+     chats.
    - One retrieval layer (2026-10-11, `retrieval/`), after MaiBot, OpenClaw
      and LangChain, for chunks, summaries, facts, expressions and stickers:
      - Embeddings (Qwen3-VL-Embedding-2B through qvl, the sibling OpenVINO
@@ -405,16 +438,16 @@ asks every configured engine and prints what each found.
      with every version kept.
 4. **Stickers.**
    - Learn stickers from every group the account is in (`sticker/`): the
-     image (deduplicated by hash), a vision model's description and tags,
-     a capped pool of the fit ones.
-   - The pool turns over (2026-10-13). Each sticker has a heat: a sighting
-     adds 1, her send 2, and it halves every `stickers.half_life_days` (14).
-     Once the pool is full, a spare hotter than the coldest member by more
-     than one sighting takes its place, so only a spare seen again gets in;
-     a sticker a person edited stays. Before, a newcomer could only
-     replace a never-sent member and counts never decayed, so the pool froze.
-     Heat also weights the sample used without embeddings and orders word
-     matches. Schema 18 started heat at seen + 2 × used.
+     image (deduplicated by hash), a vision model's description and tags;
+     every sticker tagged as usable is registered.
+   - Pool and heat removed (2026-11-01). There is no `max_registered` cap and no
+     heat-based turnover: every sticker tagged as usable is `registered`, and
+     old `spare` rows are promoted on startup. `heat` and `heat_time` remain as
+     legacy columns but are not read or written; `seen` and `used` still count.
+     Candidate sampling and the no-embedding fallback are uniform (matched-word
+     count still ranks hits; ties are random), so popularity cannot snowball.
+     The old `stickers.max_registered` and `stickers.half_life_days` keys are
+     accepted only so an older config still loads; they are ignored.
    - Usage (2026-10-12, after MaiBot's jargon cycle; MaiBot itself freezes
      sticker tags): each sighting, hers included, keeps an anonymised snippet
      of up to 3 lines before and 3 after (within 3 minutes) in
@@ -422,7 +455,8 @@ asks every configured engine and prints what each found.
      infers what the sticker is sent for (`prompts/sticker_usage.md`, the
      previous usage as a prior, `no_info` when unclear); the usage and its
      tags are searched and shown to the model (`｜常用于：…`). A person's
-     tags stay; the usage is still learned.
+     tags stay; once edited by the model (`modified_by = 'MODEL'`), usage
+     inference leaves both tags and usage alone.
    - Privacy: like jargon evidence, snippets come from every group not
      excluded. Speakers become 群友N (hers [SELF]); their names, typed
      @mentions, numbers of 5+ digits and links are scrubbed; lines are cut at
@@ -433,16 +467,27 @@ asks every configured engine and prints what each found.
      media archiving and vector indexing remain restricted to `chat_allowed`.
    - Tagging (2026-10-12): the prompt asks for the action (for a GIF, the
      motion) and the situations it is sent in, with no example tags (the old
-     list primed 无语 onto 44% of the pool; now 16%). A person's
-     edits (`modified_by = 'USER'`, from `scripts/apply_sticker_edits.py`)
-     are never overwritten. `lilia stickers --retag --db <copy>` re-tags a copy
+     list primed 无语 onto 44% of the pool; now 16%). Sticker tagging sends
+     the JPEG contact sheet instead of the raw GIF, with a prompt note that
+     frames are ordered left-to-right/top-to-bottom. A person's edits
+     (`modified_by = 'USER'`, from `scripts/apply_sticker_edits.py`) or the
+     model's edits (`modified_by = 'MODEL'`) are never overwritten by machine
+     tagging. `lilia stickers --retag --db <copy>` re-tags a copy
      so a change can be scored with `lilia retrieval --labels` first, and
      `--apply-from` copies the winning tags.
-   - The model sends them itself (2026-10-11): `find_sticker(feeling)`
-     shows the closest few of the whole pool (`retrieval/` over tags and
-     description; words alone without memory), marking ones
-     she sent within a day; `send_sticker(s<id>)` sends the one it picks.
-     `repeat` resends someone's sticker (复读) by its URL.
+   - The model sends and corrects them itself (2026-10-11):
+     `find_sticker(feeling)` shows the closest few of the whole pool
+     (`retrieval/` over tags and description; word matching plus a uniform
+     sample without memory), marking ones she sent within a day;
+     `send_sticker(s<id>)` sends the one it picks. The main chat model now has a
+     deferred `update_sticker` tool (through `call_tool`, limit 3 per turn) with
+     `sticker` plus optional `tags` and `usage`: it can correct a machine tag or
+     usage after seeing the candidates and context. Once edited,
+     `modified_by = 'MODEL'`, `tags_by = 'MODEL'`, and machine tagging and usage
+     inference leave tags, description and usage alone; a later model edit can
+     still change them. Rejected
+     stickers are not editable. `repeat` resends someone's sticker (复读) by
+     its URL.
 5. **Historical cleanup notes (writer path removed 2026-10-30). Replace the ad hoc parts** (review against MaiBot `0f94cfa8`,
    2026-10-12). About a fifth of `chat/` and half the rules in `planner.md`
    and `writer.md` patch symptoms. Each change is measured in replay first.

@@ -27,10 +27,8 @@ namespace lilia::sticker {
 // Sticker learning, after MaiBot's emoji system: stickers posted in any group
 // the account is in are downloaded, deduplicated by content hash and counted;
 // a vision model describes and tags each (within an hourly budget) and
-// judges whether it is fit to send. Fit stickers fill a capped pool; once it
-// is full, a spare hotter than the coldest member by more than one sighting
-// takes its place (heat:
-// sightings and her sends, decayed). What a sticker is used for is learned
+// judges whether it is fit to send. Every fit sticker is a candidate; there is
+// no capped pool and no heat-based turnover. What a sticker is used for is learned
 // from the chats it turns up in (sticker/usage.h): the lines around each
 // sighting are kept as an anonymised snippet, like jargon evidence, and the
 // helper model re-infers the usage as snippets accumulate. No other text from
@@ -49,16 +47,8 @@ std::optional<Tagged> parse_tagging(std::string_view answer);
 /// Download URLs of the sticker segments (emoji-panel images and market faces).
 std::vector<std::string> sticker_urls(const onebot::Message &message);
 
-/// What sampling and matching weigh a sticker by besides its words: its heat
-/// at `now`.
-struct Weighing {
-    i64 now = 0;
-    double half_life_days = 0;
-};
-
-/// Up to `count` stickers sampled without replacement, weighted by
-/// heat + 1, so popular ones come up more.
-std::vector<store::Sticker> sample(std::vector<store::Sticker> pool, usize count, std::mt19937 &rng, const Weighing &weighing = {});
+/// Up to `count` stickers sampled uniformly without replacement.
+std::vector<store::Sticker> sample(std::vector<store::Sticker> pool, usize count, std::mt19937 &rng);
 
 /// What a sticker is embedded as: its tags and description.
 std::string embedding_text(const store::Sticker &sticker);
@@ -74,10 +64,8 @@ std::vector<std::string> embedding_inputs(const store::Sticker &sticker);
 std::string lexical_text(const store::Sticker &sticker);
 
 /// Without embeddings: stickers whose tags or description contain words of
-/// `feeling` ("无语、震惊"), most matched and hottest first, then a
-/// weighted sample to fill up to `count`.
-std::vector<store::Sticker> match(std::vector<store::Sticker> pool, std::string_view feeling, usize count, std::mt19937 &rng,
-                                  const Weighing &weighing = {});
+/// `feeling` ("无语、震惊") first, then a uniform sample to fill up to `count`.
+std::vector<store::Sticker> match(std::vector<store::Sticker> pool, std::string_view feeling, usize count, std::mt19937 &rng);
 
 /// "s12": how the model names a sticker.
 std::string handle(const store::Sticker &sticker);
@@ -125,13 +113,8 @@ struct Collector {
     lighter::Task<std::optional<Tagged>> describe(const store::Sticker &sticker, const std::string &bytes, std::string context);
 
     /// Describes and tags `sticker` within the hourly and background budgets,
-    /// then files it into the pool.
+    /// then registers it when it is fit to send.
     lighter::Task<> tag(store::Sticker sticker, std::string bytes, std::string context);
-
-    /// Registers `sticker` if the pool has room; otherwise it takes the place
-    /// of the coldest member a person has not edited when its heat now is
-    /// higher by more than 1 (one sighting), and stays a spare when not.
-    void file_into_pool(const store::Sticker &sticker);
 
     /// Reads a sticker's bytes from the data directory.
     std::optional<std::string> read(const store::Sticker &sticker) const;

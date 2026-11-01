@@ -1,6 +1,7 @@
 #include "store.h"
 
 #include <algorithm>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -77,6 +78,25 @@ Result<std::vector<StoredMessage>> Store::messages_before(const ChatKey &chat, i
     statement->bind(2, chat.id);
     statement->bind(3, before_row);
     statement->bind(4, static_cast<i64>(limit));
+    std::vector<StoredMessage> messages;
+    for (;;) {
+        auto row = statement->step();
+        if (row.has_error()) return lighter::outcome_error(std::move(row).error());
+        if (!*row) break;
+        messages.push_back(detail::read_message(*statement, chat));
+    }
+    return messages;
+}
+
+Result<std::vector<StoredMessage>> Store::messages_between(const ChatKey &chat, i64 first_row, i64 last_row, usize limit) {
+    auto statement = database.prepare("SELECT message_id, sender_id, sender_name, time, segments, text, from_self, id FROM messages "
+                                      "WHERE chat_type = ?1 AND chat_id = ?2 AND id BETWEEN ?3 AND ?4 ORDER BY id LIMIT ?5");
+    if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
+    statement->bind(1, chat.type);
+    statement->bind(2, chat.id);
+    statement->bind(3, first_row);
+    statement->bind(4, last_row);
+    statement->bind(5, limit == 0 ? std::numeric_limits<i64>::max() : static_cast<i64>(limit));
     std::vector<StoredMessage> messages;
     for (;;) {
         auto row = statement->step();
