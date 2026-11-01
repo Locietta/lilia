@@ -3,7 +3,7 @@ authors = ["Locietta <locietta@gmail.com>"]
 channels = ["conda-forge"]
 name = "lilia"
 platforms = ["win-64", "linux-64"]
-version = "0.1.0"
+version = "0.2.0"
 
 [tasks]
 setup-hooks = "python scripts/setup_hooks.py"

@@ -26,6 +26,8 @@ Task<std::vector<store::Sticker>> find_stickers(Responder *r, std::string feelin
     auto pool = r->stickers ? r->store.stickers("registered") : Result<std::vector<store::Sticker>>(std::vector<store::Sticker>{});
     if (pool.has_error() || pool->empty()) co_return std::vector<store::Sticker>{};
     const usize count = std::max<usize>(r->config.stickers.candidates, 1);
+    // Live memory is the normal path: embeddings plus BM25 over tags,
+    // description and usage. Uniform sampling is only the no-memory fallback.
     if (!r->memory) co_return sticker::match(*std::move(pool), feeling, count, r->rng);
     std::vector<retrieval::Document> documents;
     for (const auto &sticker : *pool) {

@@ -142,13 +142,6 @@ Result<void> Store::edit_sticker_model(i64 id, std::string_view tags, std::strin
     return statement->run();
 }
 
-Result<i64> Store::promote_spare_stickers() {
-    auto statement = database.prepare("UPDATE stickers SET status = 'registered' WHERE status = 'spare'");
-    if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
-    if (auto ran = statement->run(); ran.has_error()) return lighter::outcome_error(std::move(ran).error());
-    return static_cast<i64>(sqlite3_changes(database.value));
-}
-
 Result<Sticker> Store::add_sticker_evidence(i64 id, const ChatKey &chat, std::string_view snippet, bool own, i64 time, usize keep) {
     auto statement = database.prepare("INSERT INTO sticker_evidence (sticker_id, chat_type, chat_id, snippet, own, time) "
                                       "VALUES (?1, ?2, ?3, ?4, ?5, ?6)");

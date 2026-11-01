@@ -1,10 +1,8 @@
 #include "store.h"
 
 #include <filesystem>
-#include <format>
 #include <string>
 #include <string_view>
-#include <tuple>
 #include <utility>
 
 #include <lighter/types.hpp>
@@ -27,12 +25,10 @@ namespace {
 // self). 20: stickers.reward dropped (never written).
 // 21: llm_calls.purpose. 22: hindsight feedback dropped (addressee_labels,
 // reply_effects, addressee_models, feedback_progress, planner_turns.hint).
-// 18's stickers.heat/heat_time remain in the table but are no longer used
-// (2026-11-01: the capped, heat-ranked pool was removed without a schema bump).
-constexpr int k_schema_version = 22;
-/// Older databases are not migrated any more (the live one was at 19 when
-/// the steps up to it went, 2026-10-19).
-constexpr int k_oldest_schema_version = 19;
+// 23: the unused stickers.heat and heat_time columns are dropped.
+constexpr int k_schema_version = 23;
+/// Only the last released schema is migrated; older databases are rejected.
+constexpr int k_oldest_schema_version = 22;
 
 constexpr std::string_view k_schema = R"sql(
 CREATE TABLE IF NOT EXISTS messages (
@@ -223,9 +219,7 @@ CREATE TABLE IF NOT EXISTS stickers (
     usage TEXT NOT NULL DEFAULT '',
     usage_count INTEGER NOT NULL DEFAULT 0,
     usage_inferred_count INTEGER NOT NULL DEFAULT 0,
-    tags_by TEXT NOT NULL DEFAULT 'VISION',
-    heat REAL NOT NULL DEFAULT 0,
-    heat_time INTEGER NOT NULL DEFAULT 0
+    tags_by TEXT NOT NULL DEFAULT 'VISION'
 );
 CREATE INDEX IF NOT EXISTS stickers_by_status ON stickers (status, seen);
 
@@ -300,37 +294,16 @@ Result<Store> initialize(Result<Database> opened, bool file_backed) {
     }
     if (current > 0 && current < k_oldest_schema_version) {
         return lighter::outcome_error(Error::storage("database schema version " + std::to_string(current) +
-                                                     " is too old: open it once with a lilia from before 2026-10-19 to migrate it"));
+                                                     " is too old: this build reads schema 22 and migrates it to 23"));
     }
 
     auto created = store.database.execute(k_schema);
     if (created.has_error()) return lighter::outcome_error(std::move(created).error());
-    const auto has_column = [&](std::string_view table, std::string_view name) -> Result<bool> {
-        // Closed before any ALTER TABLE, which an open statement would block.
-        auto column = store.database.prepare(std::format("SELECT COUNT(*) FROM pragma_table_info('{}') WHERE name = '{}'", table, name));
-        if (column.has_error()) return lighter::outcome_error(std::move(column).error());
-        auto row = column->step();
-        if (row.has_error()) return lighter::outcome_error(std::move(row).error());
-        return *row && column->column_int(0) > 0;
-    };
-    // Each step: (table, column, wanted, statement that makes it so).
-    // 20 drops stickers.reward, 21 adds llm_calls.purpose, 22 drops planner_turns.hint.
-    for (const auto [table, name, wanted, statement] :
-         {std::tuple{"stickers", "reward", false, "ALTER TABLE stickers DROP COLUMN reward"},
-          std::tuple{"llm_calls", "purpose", true, "ALTER TABLE llm_calls ADD COLUMN purpose TEXT NOT NULL DEFAULT ''"},
-          std::tuple{"planner_turns", "hint", false, "ALTER TABLE planner_turns DROP COLUMN hint"}}) {
-        auto present = has_column(table, name);
-        if (present.has_error()) return lighter::outcome_error(std::move(present).error());
-        if (*present == wanted) continue;
-        if (auto altered = store.database.execute(statement); altered.has_error())
-            return lighter::outcome_error(std::move(altered).error());
+    if (current == 22) {
+        // The only migration kept: 22 -> 23 removes the unused heat columns.
+        auto altered = store.database.execute("ALTER TABLE stickers DROP COLUMN heat; ALTER TABLE stickers DROP COLUMN heat_time;");
+        if (altered.has_error()) return lighter::outcome_error(std::move(altered).error());
     }
-    // Schema 22: the hindsight judge and the addressee prior are gone.
-    auto dropped = store.database.execute("DROP TABLE IF EXISTS addressee_labels; DROP TABLE IF EXISTS reply_effects; "
-                                          "DROP TABLE IF EXISTS addressee_models; DROP TABLE IF EXISTS feedback_progress;");
-    if (dropped.has_error()) return lighter::outcome_error(std::move(dropped).error());
-    // The capped pool is gone: every sticker tagged as usable is a candidate.
-    if (auto promoted = store.promote_spare_stickers(); promoted.has_error()) return lighter::outcome_error(std::move(promoted).error());
     auto stamped = store.database.execute("PRAGMA user_version = " + std::to_string(k_schema_version));
     if (stamped.has_error()) return lighter::outcome_error(std::move(stamped).error());
     return store;

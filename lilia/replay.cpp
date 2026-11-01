@@ -354,7 +354,7 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
         }
         // The rest of the collection too: a sticker someone posts reads as its
         // learned description whatever its status, as live.
-        for (const auto status : {"spare", "pending", "rejected"}) {
+        for (const auto status : {"pending", "rejected"}) {
             if (auto others = source->stickers(status); others.has_value()) {
                 for (auto &sticker : *others) std::ignore = store->add_sticker(sticker);
             }

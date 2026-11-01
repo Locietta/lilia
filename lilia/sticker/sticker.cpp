@@ -329,7 +329,7 @@ void Collector::close(const Sighting &sighting) {
 
 void Collector::consider_inference(const store::Sticker &sticker) {
     if (!helper || !usage_due(sticker.usage_count, sticker.usage_inferred_count)) return;
-    if ((sticker.status != "registered" && sticker.status != "spare") || inferring.contains(sticker.id)) return;
+    if (sticker.status != "registered" || inferring.contains(sticker.id)) return;
     roll_hour();
     // Over a limit it waits for its next snippet, still due then.
     if (inferences_this_hour >= config.usage_inferences_per_hour || !within_budget()) return;
@@ -386,12 +386,7 @@ Task<> Collector::collect(std::string url, std::string context, std::shared_ptr<
         auto sticker = **known;
         if (found) *found = sticker.id;
         if (auto seen = store.sticker_seen(sticker.id, now()); seen.has_value()) sticker = *std::move(seen);
-        if (sticker.status == "pending") {
-            co_await tag(std::move(sticker), std::move(bytes), std::move(context));
-        } else if (sticker.status == "spare") {
-            // Left over from the removed capped pool; it is a candidate now.
-            std::ignore = store.set_sticker_status(sticker.id, "registered");
-        }
+        if (sticker.status == "pending") co_await tag(std::move(sticker), std::move(bytes), std::move(context));
         co_return;
     }
 

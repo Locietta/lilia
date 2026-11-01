@@ -326,12 +326,6 @@ void test_store_and_pool() {
     require(db->set_sticker_status(h0.id, "registered").has_value() && db->set_sticker_status(h1.id, "registered").has_value(), "register");
     require(db->stickers("registered")->size() == 240, "every fit sticker is registered, with no cap");
 
-    // Legacy spares are promoted at startup.
-    require(db->set_sticker_status(h0.id, "spare").has_value(), "legacy spare");
-    const auto promoted = db->promote_spare_stickers();
-    require(promoted.has_value() && *promoted == 1 && (*db->sticker_by_hash("h0"))->status == "registered",
-            "old spares become candidates again");
-
     // Counts are kept for display only; they no longer drive a heat.
     auto seen = **db->sticker_by_hash("h1");
     for (int i = 0; i < 3; ++i) {

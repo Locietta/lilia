@@ -211,10 +211,6 @@ struct StickerConfig {
     bool enabled = false;
     /// Groups never collected from.
     std::vector<i64> exclude_groups;
-    /// Legacy keys from the removed capped/heat-ranked pool; accepted so an
-    /// older config still loads, but ignored.
-    std::optional<usize> max_registered;
-    std::optional<double> half_life_days;
     /// Budgets: new stickers described (vision calls) and downloads per hour.
     usize descriptions_per_hour = 10;
     usize downloads_per_hour = 200;

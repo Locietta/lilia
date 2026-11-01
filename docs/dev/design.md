@@ -102,15 +102,13 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       her bubbles show up as her own lines. The chat tool step can carry extra
       parts after the tool result (`record.extra`, following outcomes in the
       same user turn): `search_history` loads the hit's message rows, runs
-      `chat::pictures_of`, and appends up to 3 images with short labels
+      `chat::pictures_of`, and appends every archived image with short labels
       (`结果 N 的图片：`, `#row 的图片：`) plus a closing note
       (`（以上是搜索结果里的历史图片，结合上面的文字看。）`), making historical
       `[图片]` visible to the model. This only covers allowed chats whose media
-      was archived; it scans at most 48 messages per hit, stops at 3 successful
-      images, and spends at most 8 decode attempts across all hits (a failed
-      decode still spends one), so a summary hit cannot load a whole history.
-      Side actions are its calls too: it is told that people are repeating a
-      line or that someone poked her, and decides whether to join or poke back.
+      was archived. Side actions are its calls too: it is told that people are
+      repeating a line or that someone poked her, and decides whether to join or
+      poke back.
     - Per round only a tail changes: the first new line, facts about the new
       lines (a poke, her name in a line that does not @ or quote her, 复读),
       presence, counts of visible facts about the caller and herself, matched
@@ -289,8 +287,8 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     the model.
     A turn waits up to `image_wait_seconds` for the pictures of its new messages
     to be fetched. Historical `[图片]` also become visible when `search_history`
-    returns hits from allowed chats: the tool step appends up to 3 archived
-    pictures with short labels (`结果 N 的图片：`, `#row 的图片：`) and a closing
+    returns hits from allowed chats: the tool step appends every archived
+    picture with short labels (`结果 N 的图片：`, `#row 的图片：`) and a closing
     note (`（以上是搜索结果里的历史图片，结合上面的文字看。）`).
     Window summaries receive the same per-image animation notes, so their
     contact sheets keep the frame ordering. Before, a `vision_model` call
@@ -369,11 +367,10 @@ asks every configured engine and prints what each found.
    - Searchable history (done 2026-10-08, `memory/`). Allowed chats are cut
      into chunks of up to 6 messages, stored in `memory_chunks` with their
      search text; the model's `search_history` tool ranks them and the
-     summaries (below) with `retrieval/`. `search_history` also returns the
-     archived pictures of its hits to the model (up to 3 images per search,
-     with labels `结果 N 的图片：` and `#row 的图片：` plus a closing note)
-     alongside the text receipt, making historical `[图片]` visible for allowed
-     chats.
+     summaries (below) with `retrieval/`. `search_history` also returns every
+     archived picture of its hits to the model (with labels `结果 N 的图片：` and
+     `#row 的图片：` plus a closing note) alongside the text receipt, making
+     historical `[图片]` visible for allowed chats.
    - One retrieval layer (2026-10-11, `retrieval/`), after MaiBot, OpenClaw
      and LangChain, for chunks, summaries, facts, expressions and stickers:
      - Embeddings (Qwen3-VL-Embedding-2B through qvl, the sibling OpenVINO
@@ -440,14 +437,13 @@ asks every configured engine and prints what each found.
    - Learn stickers from every group the account is in (`sticker/`): the
      image (deduplicated by hash), a vision model's description and tags;
      every sticker tagged as usable is registered.
-   - Pool and heat removed (2026-11-01). There is no `max_registered` cap and no
-     heat-based turnover: every sticker tagged as usable is `registered`, and
-     old `spare` rows are promoted on startup. `heat` and `heat_time` remain as
-     legacy columns but are not read or written; `seen` and `used` still count.
-     Candidate sampling and the no-embedding fallback are uniform (matched-word
-     count still ranks hits; ties are random), so popularity cannot snowball.
-     The old `stickers.max_registered` and `stickers.half_life_days` keys are
-     accepted only so an older config still loads; they are ignored.
+   - Pool and heat removed (2026-11-01, schema 23). There is no `max_registered`
+     cap and no heat-based turnover: every sticker tagged as usable is
+     `registered`, and the unused `heat` / `heat_time` columns are dropped.
+     Candidate lookup still uses the embedding retriever whenever memory is
+     enabled; only the no-memory fallback word-matches and fills with a uniform
+     sample (matched-word count still ranks hits; ties are random). The old
+     `stickers.max_registered` and `stickers.half_life_days` keys are rejected.
    - Usage (2026-10-12, after MaiBot's jargon cycle; MaiBot itself freezes
      sticker tags): each sighting, hers included, keeps an anonymised snippet
      of up to 3 lines before and 3 after (within 3 minutes) in

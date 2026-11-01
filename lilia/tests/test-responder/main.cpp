@@ -1314,6 +1314,20 @@ Task<> test_search_history_images() {
                             .time = h.clock})
                 .has_value(),
             "store the picture's media row");
+    for (i64 segment = 2; segment <= 4; ++segment) {
+        require(h.store
+                    .add_media({.chat = k_chat,
+                                .message_id = 1,
+                                .segment_index = segment,
+                                .kind = "image",
+                                .status = "stored",
+                                .sha1 = "copy" + std::to_string(segment),
+                                .path = relative.generic_string(),
+                                .bytes = static_cast<i64>(png.size()),
+                                .time = h.clock})
+                    .has_value(),
+                "store another picture in the same history snippet");
+    }
     require(h.store
                 .add_chunk({.chat = k_chat,
                             .first_row = row,
@@ -1326,10 +1340,10 @@ Task<> test_search_history_images() {
             "store a searchable chunk");
     auto range = h.store.messages_between(k_chat, row, row);
     require(range.has_value() && !range->empty(), "read the hit's rows");
-    chat::PictureCache budget_cache;
-    chat::PictureBudget budget{.max_images = 3, .max_attempts = 1};
-    auto failed = chat::pictures_of(h.store, dir, *range, budget_cache, 48, &budget);
-    require(failed.empty() && budget.attempts == 1, "a failed decode spends the shared attempt budget");
+    chat::PictureCache cache;
+    const auto all_pictures = chat::pictures_of(h.store, dir, *range, cache);
+    require(all_pictures.contains(row) && all_pictures.at(row).parts.size() == 4,
+            "every picture in the history snippet is loaded, not just three");
 
     retrieval::Retriever retriever(h.config.memory, h.store);
     retriever.backend = [](std::vector<std::string> texts, std::string) -> Task<Result<std::vector<retrieval::Vector>>> {
@@ -1349,12 +1363,12 @@ Task<> test_search_history_images() {
     co_await h.responder->run_turn(k_chat);
     require(h.model->requests.size() >= 2, "the search result comes back for another round");
     const auto &parts = h.model->requests[1].back().parts;
-    const bool image = std::ranges::any_of(parts, [](const auto &part) { return std::holds_alternative<provider::ImagePart>(part); });
+    const auto images = std::ranges::count_if(parts, [](const auto &part) { return std::holds_alternative<provider::ImagePart>(part); });
     const bool label = std::ranges::any_of(parts, [](const auto &part) {
         const auto *text = std::get_if<provider::TextPart>(&part);
         return text && text->text.contains("结果 1 的图片");
     });
-    require(image && label, "the historical picture and its label reach the model after the receipt");
+    require(images == 4 && label, "all historical pictures and their labels reach the model after the receipt");
     co_await tasks.join();
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);

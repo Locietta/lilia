@@ -11,11 +11,10 @@ namespace lilia::store {
 using namespace lighter::types;
 
 /// A sticker seen in any group. `status`: "pending" (not described yet),
-/// "registered" (may be sent) or "rejected". "spare" is legacy from the
-/// removed capped pool; startup promotes those rows. `path` is relative to
-/// the data directory. `modified_by` is "USER" after a person edits the tags
-/// or description and "MODEL" after the chat model edits them; machine
-/// tagging then leaves those fields alone.
+/// "registered" (may be sent) or "rejected". `path` is relative to the data
+/// directory. `modified_by` is "USER" after a person edits the tags or
+/// description and "MODEL" after the chat model edits them; machine tagging
+/// then leaves those fields alone.
 struct Sticker {
     i64 id = 0;
     std::string sha1;

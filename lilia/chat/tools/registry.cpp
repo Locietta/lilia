@@ -49,9 +49,6 @@ constexpr usize k_max_look_ups = 3;
 constexpr usize k_max_jargon_look_ups = 3;
 constexpr usize k_max_sticker_finds = 3;
 constexpr usize k_max_sticker_updates = 3;
-constexpr usize k_max_history_images = 3;
-constexpr usize k_max_history_attempts = 8;
-constexpr usize k_max_history_scan_messages = 48;
 constexpr usize k_max_expression_finds = 3;
 constexpr usize k_max_reacts = 3;
 constexpr usize k_max_own_recalls = 2;
@@ -854,17 +851,13 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
         .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
             const auto hits = co_await ctx.responder->memory->search(ctx.chat, string_field(call.input, "query"));
             Step step{.receipt = memory::render_hits(hits)};
-            // The receipt names a picture as [图片]; the picture itself follows
-            // the tool result, a few at most, so old photos stay understandable.
-            PictureBudget budget{.max_images = k_max_history_images, .max_attempts = k_max_history_attempts};
-            for (usize i = 0; i < hits.size() && budget.images < k_max_history_images; ++i) {
-                // A summary hit can span many rows; only scan a bounded slice,
-                // and only attempt a bounded number of decodes across all hits.
-                auto messages = ctx.responder->store.messages_between(ctx.chat, hits[i].chunk.first_row, hits[i].chunk.last_row,
-                                                                      k_max_history_scan_messages);
+            // Every picture in the returned history segments is shown; the
+            // receipt names them as [图片], so keep the images and their labels.
+            bool any = false;
+            for (usize i = 0; i < hits.size(); ++i) {
+                auto messages = ctx.responder->store.messages_between(ctx.chat, hits[i].chunk.first_row, hits[i].chunk.last_row);
                 if (messages.has_error() || messages->empty()) continue;
-                auto found = pictures_of(ctx.responder->store, ctx.responder->config.data_dir, *messages, ctx.responder->picture_cache,
-                                         k_max_history_scan_messages, &budget);
+                auto found = pictures_of(ctx.responder->store, ctx.responder->config.data_dir, *messages, ctx.responder->picture_cache);
                 if (found.empty()) continue;
                 bool heading = false;
                 for (auto &[row, attachment] : found) {
@@ -872,6 +865,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                         if (!heading) {
                             step.extra.push_back(provider::TextPart{.text = std::format("结果 {} 的图片：", i + 1)});
                             heading = true;
+                            any = true;
                         }
                         step.extra.push_back(provider::TextPart{.text = std::format("#{} 的图片：", row)});
                         if (p < attachment.notes.size() && !attachment.notes[p].empty())
@@ -880,7 +874,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                     }
                 }
             }
-            if (budget.images == 0) co_return step;
+            if (!any) co_return step;
             step.extra.push_back(provider::TextPart{.text = "（以上是搜索结果里的历史图片，结合上面的文字看。）"});
             co_return step;
         },

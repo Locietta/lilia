@@ -52,8 +52,6 @@ void test_messages() {
     auto between = db.messages_between({.type = "group", .id = 42}, (*all)[1].row_id, (*all)[3].row_id);
     require(between.has_value() && between->size() == 3 && (*between)[0].text == "m2" && (*between)[2].text == "m4",
             "messages_between is the inclusive row range, oldest first");
-    auto limited = db.messages_between({.type = "group", .id = 42}, (*all)[1].row_id, (*all)[3].row_id, 2);
-    require(limited.has_value() && limited->size() == 2, "a bounded range stops after the limit");
 
     auto own = db.message({.type = "group", .id = 42}, -77);
     require(own.has_value() && *own && (*own)->from_self && (*own)->row_id > 0, "one message by its QQ id, with its row");
@@ -141,49 +139,30 @@ void test_migration() {
     {
         auto db = store::Store::open(path);
         require(db.has_value(), "create");
+        require(count(db->database, "PRAGMA user_version") == 23 &&
+                    count(db->database, "SELECT COUNT(*) FROM pragma_table_info('stickers') WHERE name = 'heat'") == 0,
+                "a new database is schema 23 without heat columns");
         require(db->add_sticker({.sha1 = "s", .path = "stickers/s.gif", .media_type = "image/gif", .status = "registered"}).has_value(),
                 "add a sticker");
-        require(
-            db->database.execute("ALTER TABLE stickers ADD COLUMN reward REAL NOT NULL DEFAULT 0; PRAGMA user_version = 19;").has_value(),
-            "back to schema 19");
+    }
+    {
+        auto db = store::Store::open(path);
+        require(db.has_value(), "prepare schema 22");
+        require(db->database
+                    .execute("ALTER TABLE stickers ADD COLUMN heat REAL NOT NULL DEFAULT 0; "
+                             "ALTER TABLE stickers ADD COLUMN heat_time INTEGER NOT NULL DEFAULT 0; "
+                             "PRAGMA user_version = 22;")
+                    .has_value(),
+                "back to schema 22 with the legacy columns");
     }
     {
         auto db = store::Store::open(path);
         require(db.has_value(), db ? std::string() : db.error().message());
-        require(count(db->database, "PRAGMA user_version") == 22 &&
-                    count(db->database, "SELECT COUNT(*) FROM pragma_table_info('stickers') WHERE name = 'reward'") == 0 &&
+        require(count(db->database, "PRAGMA user_version") == 23 &&
+                    count(db->database, "SELECT COUNT(*) FROM pragma_table_info('stickers') WHERE name IN ('heat', 'heat_time')") == 0 &&
                     *db->sticker_by_hash("s"),
-                "schema 20 drops stickers.reward and keeps the rows");
-        require(db->add_llm_call({.model = "old", .purpose = "planner"}).has_value(), "old call");
-        require(db->database.execute("ALTER TABLE llm_calls DROP COLUMN purpose; PRAGMA user_version = 20;").has_value(),
-                "back to schema 20");
-    }
-    {
-        auto db = store::Store::open(path);
-        require(db.has_value(), "migrate schema 20");
-        require(count(db->database, "PRAGMA user_version") == 22 &&
-                    count(db->database, "SELECT COUNT(*) FROM llm_calls WHERE purpose = ''") == 1,
-                "old calls keep empty purpose");
-        require(db->add_planner_turn({.chat = {.type = "group", .id = 1}, .tool = "reply"}).has_value(), "a turn");
-        require(
-            db->database
-                .execute("ALTER TABLE planner_turns ADD COLUMN hint TEXT NOT NULL DEFAULT ''; "
-                         "CREATE TABLE addressee_labels (id INTEGER PRIMARY KEY); CREATE TABLE reply_effects (id INTEGER PRIMARY KEY); "
-                         "CREATE TABLE addressee_models (id INTEGER PRIMARY KEY); CREATE TABLE feedback_progress (id INTEGER PRIMARY KEY); "
-                         "PRAGMA user_version = 21;")
-                .has_value(),
-            "back to schema 21");
-    }
-    {
-        auto db = store::Store::open(path);
-        require(db.has_value(), "migrate schema 21");
-        require(count(db->database, "PRAGMA user_version") == 22 &&
-                    count(db->database, "SELECT COUNT(*) FROM pragma_table_info('planner_turns') WHERE name = 'hint'") == 0 &&
-                    count(db->database, "SELECT COUNT(*) FROM planner_turns") == 1 &&
-                    count(db->database, "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('addressee_labels', 'reply_effects', "
-                                        "'addressee_models', 'feedback_progress')") == 0,
-                "schema 22 drops the hindsight tables and planner_turns.hint, keeping the turns");
-        require(db->database.execute("PRAGMA user_version = 11").has_value(), "pretend schema 11");
+                "schema 23 drops the legacy heat columns and keeps the rows");
+        require(db->database.execute("PRAGMA user_version = 21").has_value(), "pretend schema 21");
     }
     auto old = store::Store::open(path);
     require(!old.has_value() && old.error().message().contains("too old"), "an older schema is refused");
@@ -222,9 +201,8 @@ void test_config() {
     require(parse_config(R"({"model":{"planner_writes":false}})").has_error(), "removed model key is rejected");
     auto typo = parse_config(R"({"chat": {"grups": []}})");
     require(typo.has_error(), "unknown keys must be rejected");
-    auto legacy_pool = parse_config(R"({"stickers": {"max_registered": 200, "half_life_days": 14}})");
-    require(legacy_pool.has_value() && legacy_pool->stickers.max_registered == 200 && legacy_pool->stickers.half_life_days == 14,
-            "the removed pool keys are accepted for older configs and ignored");
+    require(parse_config(R"({"stickers": {"max_registered": 200, "half_life_days": 14}})").has_error(),
+            "the removed pool keys are rejected");
 
     require(parsed->model.provider == "anthropic" && parsed->model.chat_provider.empty(), "endpoints are Anthropic by default");
     auto opencode = parse_config(R"({"model": {"chat_base_url": "https://opencode.ai/inference/go", "chat_provider": "opencode",

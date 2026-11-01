@@ -1,7 +1,6 @@
 #pragma once
 
 #include <filesystem>
-#include <limits>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -26,21 +25,11 @@ struct PictureCache {
     std::unordered_map<std::string, std::optional<image::Picture>> by_sha1;
 };
 
-/// A search's shared picture budget: successful pictures and actual cache-miss
-/// decode attempts. Failed decodes still spend an attempt, so a pile of
-/// corrupt candidates cannot make the handler read forever.
-struct PictureBudget {
-    usize max_images = std::numeric_limits<usize>::max();
-    usize max_attempts = std::numeric_limits<usize>::max();
-    usize images = 0;
-    usize attempts = 0;
-};
-
 /// The pictures of `rows` models should be shown, by row: the stored photos,
 /// and stickers stored without a description (hers have none: what she
 /// sends is not archived, but a replay may give her lines with pictures). Read
 /// from the archive under `data_dir`, sized by image::for_model.
 Pictures pictures_of(store::Store &store, const std::filesystem::path &data_dir, const std::vector<store::StoredMessage> &rows,
-                     PictureCache &cache, usize max_rows = std::numeric_limits<usize>::max(), PictureBudget *budget = nullptr);
+                     PictureCache &cache);
 
 } // namespace lilia::chat

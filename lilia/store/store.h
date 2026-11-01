@@ -141,9 +141,8 @@ struct Store {
     /// oldest first (with row_id set).
     Result<std::vector<StoredMessage>> messages_before(const ChatKey &chat, i64 before_row, usize limit);
     /// The messages of `chat` whose rows are in [first_row, last_row], oldest
-    /// first (with row_id set). A memory chunk's exact range; `limit` 0 means
-    /// no limit (a summary may cover many rows).
-    Result<std::vector<StoredMessage>> messages_between(const ChatKey &chat, i64 first_row, i64 last_row, usize limit = 0);
+    /// first (with row_id set). A memory chunk's exact range.
+    Result<std::vector<StoredMessage>> messages_between(const ChatKey &chat, i64 first_row, i64 last_row);
 
     Result<void> add_chunk(const MemoryChunk &chunk);
 
@@ -180,8 +179,6 @@ struct Store {
     Result<void> edit_sticker(i64 id, std::string_view tags, std::string_view description);
     /// The chat model's tags and usage, kept from machine updates from then on.
     Result<void> edit_sticker_model(i64 id, std::string_view tags, std::string_view usage);
-    /// Promotes rows left in the removed "spare" pool; returns how many moved.
-    Result<i64> promote_spare_stickers();
     /// Adds a sighting's snippet (only the newest `keep` stay) and counts it;
     /// returns the sticker as it is now.
     Result<Sticker> add_sticker_evidence(i64 id, const ChatKey &chat, std::string_view snippet, bool own, i64 time, usize keep);
