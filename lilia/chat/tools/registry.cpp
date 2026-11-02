@@ -49,7 +49,29 @@ constexpr usize k_max_look_ups = 3;
 constexpr usize k_max_jargon_look_ups = 3;
 constexpr usize k_max_sticker_finds = 3;
 constexpr usize k_max_sticker_updates = 3;
+constexpr usize k_max_sticker_merges = 3;
 constexpr usize k_max_expression_finds = 3;
+
+std::vector<std::string_view> split_handles(std::string_view text) {
+    std::vector<std::string_view> out;
+    while (!text.empty()) {
+        usize best_pos = std::string_view::npos;
+        usize delim_len = 0;
+        constexpr std::string_view delims[] = {",", "，", "、", ";", "；", " ", "\t", "\r", "\n"};
+        for (const auto d : delims) {
+            const auto at = text.find(d);
+            if (at != std::string_view::npos && (best_pos == std::string_view::npos || at < best_pos)) {
+                best_pos = at;
+                delim_len = d.size();
+            }
+        }
+        auto item = trim(best_pos == std::string_view::npos ? text : text.substr(0, best_pos));
+        if (!item.empty()) out.push_back(item);
+        if (best_pos == std::string_view::npos) break;
+        text = text.substr(best_pos + delim_len);
+    }
+    return out;
+}
 constexpr usize k_max_reacts = 3;
 constexpr usize k_max_own_recalls = 2;
 constexpr usize k_max_onebot_queries = 3;
@@ -275,6 +297,17 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
                                             {"usage", property("string", "可选，新的用法，一句话：当……时发，表示……（四十字以内）")}},
                              .required = {"sticker"}},
         });
+        tools.push_back({
+            .name = "merge_stickers",
+            .description = "合并去重表情包：当候选表情包中有完全相同或只有细微变体（画质/微小裁剪/水印等且用法无意义区别）的重复项时，"
+                           "保留一张作为主表情包，将重复表情包合并进来并剔除，合并其使用数据和标签",
+            .input_schema = {.properties = {{"sticker", property("string", "要保留的主表情包编号，例如 \"s12\"")},
+                                            {"duplicate",
+                                             property("string", "要剔除并合并到主表情包的重复表情包编号，例如 \"s15\"（支持多个编号）")},
+                                            {"tags", property("string", "可选，合并后的标签，最多 5 个，用顿号分开")},
+                                            {"usage", property("string", "可选，合并后的用法，一句话（四十字以内）")}},
+                             .required = {"sticker", "duplicate"}},
+        });
     }
     tools.push_back({
         .name = "repeat",
@@ -385,9 +418,9 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
 constexpr std::string_view k_core_names[] = {"reply",          "stay_silent",  "wait",       "repeat",
                                              "find_sticker",   "send_sticker", "search_web", "search_history",
                                              "look_up_person", "look_up_term", "remember"};
-constexpr std::string_view k_deferred_names[] = {"find_expressions",    "react",           "poke",          "recall_own_message",
-                                                 "query_onebot_action", "update_fact",     "forget_fact",   "inspect_self",
-                                                 "set_reminder",        "cancel_reminder", "update_sticker"};
+constexpr std::string_view k_deferred_names[] = {"find_expressions",    "react",           "poke",           "recall_own_message",
+                                                 "query_onebot_action", "update_fact",     "forget_fact",    "inspect_self",
+                                                 "set_reminder",        "cancel_reminder", "update_sticker", "merge_stickers"};
 
 std::vector<std::string> required_arguments(const provider::ToolDefinition &tool) {
     if (!tool.raw_schema) return tool.input_schema.required;
@@ -612,6 +645,12 @@ std::expected<Plan, std::string> parse_call(const provider::ToolCall &call, cons
         return Plan{.target = target->message_id, .repeat = call.name == "repeat", .poke = call.name == "poke"};
     }
     if (call.name == "send_sticker" || call.name == "update_sticker") return Plan{.sticker = string_field(input, "sticker")};
+    if (call.name == "merge_stickers") {
+        auto target = string_field(input, "sticker");
+        if (target.empty()) target = string_field(input, "keep");
+        if (target.empty()) target = string_field(input, "target");
+        return Plan{.sticker = std::move(target)};
+    }
     if (call.name == "wait") {
         // A number, or a string that starts with one ("5秒"). MaiBot waits 30
         // seconds without one; the model is told instead.
@@ -771,6 +810,122 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
             log::info("{} updated sticker {}: [{}] {}", detail::describe(ctx.chat), sticker::handle(sticker), tags, usage);
             co_return Step{.receipt = std::format("已更新 {}：标签：{}｜用法：{}。以后自动打标不会再覆盖这两个字段。",
                                                   sticker::handle(sticker), tags, usage.empty() ? "（还没记下）" : usage)};
+        },
+    });
+
+    handlers.push_back(ToolHandler{
+        .name = "merge_stickers",
+        .available = offered.stickers,
+        .limit = k_max_sticker_merges,
+        .run = [&ctx](const provider::ToolCall &call, Plan plan, i64) -> Task<Step> {
+            auto target_handle = plan.sticker;
+            if (target_handle.empty()) target_handle = string_field(call.input, "sticker");
+            if (target_handle.empty()) target_handle = string_field(call.input, "keep");
+            if (target_handle.empty()) target_handle = string_field(call.input, "target");
+
+            const auto target_id = sticker::parse_handle(target_handle);
+            if (!target_id) {
+                co_return Step{.receipt = "没有这个表情包编号；sticker 填写要保留的主表情包编号，比如 s12。"};
+            }
+
+            std::vector<std::string> raw_duplicates;
+            const auto *dup_field = field(call.input, "duplicate");
+            if (!dup_field) dup_field = field(call.input, "duplicates");
+            if (dup_field) {
+                if (dup_field->is_string()) {
+                    raw_duplicates.push_back(dup_field->get_string());
+                } else if (dup_field->is_array()) {
+                    for (const auto &item : dup_field->get_array()) {
+                        if (item.is_string()) raw_duplicates.push_back(item.get_string());
+                    }
+                }
+            }
+
+            std::vector<i64> dup_ids;
+            for (std::string_view raw : raw_duplicates) {
+                for (const auto part : split_handles(raw)) {
+                    const auto id = sticker::parse_handle(part);
+                    if (!id) {
+                        co_return Step{.receipt = std::format("无法解析重复表情包编号「{}」；请填写如 s15。", part)};
+                    }
+                    if (std::ranges::find(dup_ids, *id) == dup_ids.end()) {
+                        dup_ids.push_back(*id);
+                    }
+                }
+            }
+
+            if (dup_ids.empty()) {
+                co_return Step{.receipt = "没有填写要合并的重复表情包编号；duplicate 填写要剔除的表情包编号，比如 s15。"};
+            }
+
+            for (const auto dup_id : dup_ids) {
+                if (dup_id == *target_id) {
+                    co_return Step{.receipt = "不能将表情包与自身合并。"};
+                }
+            }
+
+            auto target_found = ctx.responder->store.sticker_by_id(*target_id);
+            if (target_found.has_error() || !*target_found) {
+                co_return Step{.receipt = "没有找到要保留的表情包编号。"};
+            }
+            const auto target_sticker = **target_found;
+            if (target_sticker.status != "registered") {
+                co_return Step{.receipt = "要保留的表情包必须是已登记（registered）状态。"};
+            }
+
+            std::vector<store::Sticker> dup_stickers;
+            for (const auto dup_id : dup_ids) {
+                auto dup_found = ctx.responder->store.sticker_by_id(dup_id);
+                if (dup_found.has_error() || !*dup_found) {
+                    co_return Step{.receipt = std::format("没有找到重复表情包 s{}。", dup_id)};
+                }
+                if ((*dup_found)->status == "rejected") {
+                    co_return Step{.receipt = std::format("表情包 s{} 已经被剔除（rejected），无需再次合并。", dup_id)};
+                }
+                dup_stickers.push_back(**dup_found);
+            }
+
+            auto merged = ctx.responder->store.merge_stickers(*target_id, dup_ids);
+            if (merged.has_error()) {
+                co_return Step{.receipt = "合并表情包失败。"};
+            }
+
+            for (const auto &dup : dup_stickers) {
+                if (!dup.path.empty() && dup.path != target_sticker.path) {
+                    std::error_code ec;
+                    const auto file_path = std::filesystem::path(ctx.responder->config.data_dir) / dup.path;
+                    if (std::filesystem::exists(file_path, ec)) {
+                        std::filesystem::remove(file_path, ec);
+                    }
+                }
+            }
+
+            auto tags = std::string(trim(string_field(call.input, "tags")));
+            auto usage = std::string(trim(string_field(call.input, "usage")));
+            if (tags.size() > 300) tags = bounded_utf8(tags, 300);
+            if (usage.size() > 300) usage = bounded_utf8(usage, 300);
+            if (!tags.empty() || !usage.empty()) {
+                auto updated = ctx.responder->store.sticker_by_id(*target_id);
+                if (updated.has_value() && *updated) {
+                    if (tags.empty()) tags = (*updated)->tags;
+                    if (usage.empty()) usage = (*updated)->usage;
+                    std::ignore = ctx.responder->store.edit_sticker_model(*target_id, tags, usage);
+                }
+            }
+
+            std::string dup_names;
+            for (const auto &dup : dup_stickers) {
+                if (!dup_names.empty()) dup_names += "、";
+                dup_names += sticker::handle(dup);
+            }
+            const auto target_name = sticker::handle(target_sticker);
+            log::info("{} merged sticker(s) {} into {}", detail::describe(ctx.chat), dup_names, target_name);
+
+            std::string receipt = std::format("已将表情包 {} 合并到 {}，并从候选库中剔除 {}。", dup_names, target_name, dup_names);
+            if (!tags.empty() || !usage.empty()) {
+                receipt += std::format(" 已更新 {} 的标签与用法。", target_name);
+            }
+            co_return Step{.receipt = std::move(receipt)};
         },
     });
 

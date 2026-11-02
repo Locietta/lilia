@@ -400,4 +400,94 @@ Result<std::vector<Sticker>> Store::stickers(std::string_view status) {
     return stickers;
 }
 
+Result<void> Store::merge_stickers(i64 target_id, i64 duplicate_id) { return merge_stickers(target_id, std::vector<i64>{duplicate_id}); }
+
+Result<void> Store::merge_stickers(i64 target_id, const std::vector<i64> &duplicate_ids) {
+    if (duplicate_ids.empty()) return {};
+
+    for (const auto dup_id : duplicate_ids) {
+        if (dup_id == target_id) {
+            return lighter::outcome_error(Error::storage("cannot merge sticker into itself"));
+        }
+    }
+
+    if (auto begun = database.execute("BEGIN"); begun.has_error()) return begun;
+
+    const auto rollback = [&](Error err) -> Result<void> {
+        (void) database.execute("ROLLBACK");
+        return lighter::outcome_error(std::move(err));
+    };
+
+    auto target_res = sticker_by_id(target_id);
+    if (target_res.has_error()) return rollback(std::move(target_res).error());
+    if (!*target_res) return rollback(Error::storage("no sticker " + std::to_string(target_id)));
+    if ((*target_res)->status != "registered") {
+        return rollback(Error::storage("target sticker " + std::to_string(target_id) + " is not registered"));
+    }
+    auto target = **target_res;
+
+    for (const auto dup_id : duplicate_ids) {
+        auto dup_res = sticker_by_id(dup_id);
+        if (dup_res.has_error()) return rollback(std::move(dup_res).error());
+        if (!*dup_res) return rollback(Error::storage("no sticker " + std::to_string(dup_id)));
+        const auto &dup = **dup_res;
+        if (dup.status == "rejected") {
+            return rollback(Error::storage("sticker " + std::to_string(dup_id) + " is already rejected"));
+        }
+
+        target.seen += dup.seen;
+        target.used += dup.used;
+        if (target.first_seen == 0) {
+            target.first_seen = dup.first_seen;
+        } else if (dup.first_seen != 0) {
+            target.first_seen = std::min(target.first_seen, dup.first_seen);
+        }
+        target.last_seen = std::max(target.last_seen, dup.last_seen);
+        target.last_used = std::max(target.last_used, dup.last_used);
+        target.usage_count += dup.usage_count;
+        target.usage_inferred_count += dup.usage_count;
+        target.tags = merge_tags(target.tags, dup.tags);
+        if (target.usage.empty() && !dup.usage.empty()) {
+            target.usage = dup.usage;
+        }
+
+        std::string new_dup_desc = dup.description.starts_with(std::format("[duplicate of s{}]", target_id)) ?
+                                       dup.description :
+                                       std::format("[duplicate of s{}] {}", target_id, dup.description);
+
+        auto update_dup = database.prepare("UPDATE stickers SET status = 'rejected', description = ?2 WHERE id = ?1");
+        if (update_dup.has_error()) return rollback(std::move(update_dup).error());
+        update_dup->bind(1, dup_id);
+        update_dup->bind(2, new_dup_desc);
+        if (auto ran = update_dup->run(); ran.has_error()) return rollback(std::move(ran).error());
+
+        auto del_ev = database.prepare("DELETE FROM sticker_evidence WHERE sticker_id = ?1");
+        if (del_ev.has_error()) return rollback(std::move(del_ev).error());
+        del_ev->bind(1, dup_id);
+        if (auto ran = del_ev->run(); ran.has_error()) return rollback(std::move(ran).error());
+
+        auto del_bnd = database.prepare("DELETE FROM sticker_evidence_boundaries WHERE sticker_id = ?1");
+        if (del_bnd.has_error()) return rollback(std::move(del_bnd).error());
+        del_bnd->bind(1, dup_id);
+        if (auto ran = del_bnd->run(); ran.has_error()) return rollback(std::move(ran).error());
+    }
+
+    auto update_target = database.prepare("UPDATE stickers SET seen = ?2, used = ?3, first_seen = ?4, last_seen = ?5, last_used = ?6, "
+                                          "usage_count = ?7, usage_inferred_count = ?8, tags = ?9, usage = ?10 WHERE id = ?1");
+    if (update_target.has_error()) return rollback(std::move(update_target).error());
+    update_target->bind(1, target.id);
+    update_target->bind(2, target.seen);
+    update_target->bind(3, target.used);
+    update_target->bind(4, target.first_seen);
+    update_target->bind(5, target.last_seen);
+    update_target->bind(6, target.last_used);
+    update_target->bind(7, target.usage_count);
+    update_target->bind(8, target.usage_inferred_count);
+    update_target->bind(9, target.tags);
+    update_target->bind(10, target.usage);
+    if (auto ran = update_target->run(); ran.has_error()) return rollback(std::move(ran).error());
+
+    return database.execute("COMMIT");
+}
+
 } // namespace lilia::store

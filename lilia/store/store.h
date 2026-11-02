@@ -196,6 +196,10 @@ struct Store {
     Result<void> sticker_used(i64 id, i64 time);
     /// Stickers with this status, most seen first.
     Result<std::vector<Sticker>> stickers(std::string_view status);
+    /// Merges one or more duplicate stickers into a target sticker, setting duplicate
+    /// status to "rejected" and pruning their evidence.
+    Result<void> merge_stickers(i64 target_id, i64 duplicate_id);
+    Result<void> merge_stickers(i64 target_id, const std::vector<i64> &duplicate_ids);
 
     Result<void> add_fact(const PersonFact &fact);
 
