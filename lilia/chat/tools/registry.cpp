@@ -276,14 +276,16 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
                              .required = {"action"}},
         });
     }
-    if (set.stickers) {
+    if (set.stickers || set.archive) {
         tools.push_back({
             .name = "view_sticker",
-            .description = "查看表情包的实际画面和当前描述、标签、用法，再修正或判断重复；动图显示取帧拼图，每轮最多两次",
-            .input_schema = {.properties = {{"sticker",
-                                             property("string", "表情包编号，如 s12；与 message 必须填一个，都填时优先 sticker")},
+            .description = "查看表情包的实际画面和当前描述、标签、用法，再修正或判断重复；GIF 动图显示取帧拼图，WebP 暂不支持查看，"
+                           "每次回复最多看两次",
+            .input_schema = {.properties = {{"sticker", property("string", "表情包编号，如 s12；与 message 必须且只能填一个")},
                                             {"message", property("string", "当前聊天中的消息编号，如 #123 或 123，查看其中归档的表情")}}},
         });
+    }
+    if (set.stickers) {
         // Tools of their own, like MaiBot's send_emoji: buried in reply, a
         // sticker was never picked. The model sees the candidates and
         // chooses itself.
@@ -774,7 +776,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
 
     handlers.push_back(ToolHandler{
         .name = "view_sticker",
-        .available = offered.stickers,
+        .available = offered.stickers || offered.archive,
         .limit = k_max_sticker_views,
         .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
             const auto unavailable = [] { return Step{.receipt = "这枚表情的图现在看不了（文件缺失或格式/大小不支持）"}; };
@@ -783,6 +785,9 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
             std::string prefix;
             std::string label;
             const auto handle = string_field(call.input, "sticker");
+            const auto message = string_field(call.input, "message");
+            if (handle.empty() == message.empty())
+                co_return Step{.receipt = "sticker 和 message 必须且只能填一个：sticker 填 s12，message 填 #123。"};
             if (!handle.empty()) {
                 const auto id = sticker::parse_handle(handle);
                 if (!id) co_return Step{.receipt = "没有这个表情包编号；请填写 s12 这样的编号。"};
@@ -794,8 +799,6 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                 bytes = ctx.responder->stickers->read(*chosen);
                 label = sticker::handle(*chosen) + " 的画面：";
             } else {
-                const auto message = string_field(call.input, "message");
-                if (message.empty()) co_return Step{.receipt = "请填写 sticker（如 s12）或 message（如 #123），两者选一个。"};
                 const auto *row = find_target(message, ctx.rows);
                 if (!row) co_return Step{.receipt = "没找到这个编号的消息。"};
                 auto media = ctx.responder->store.message_media(ctx.chat, row->message_id);
@@ -820,6 +823,8 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
             if (!bytes) co_return unavailable();
             const auto picture = image::for_model(*bytes);
             if (!picture) co_return unavailable();
+            if (picture->media_type == "image/webp")
+                co_return Step{.receipt = "这是 WebP 表情；当前查看工具只支持 GIF/PNG/JPEG，WebP 看不了。"};
             const auto current = [](const std::string &value) -> std::string_view {
                 if (value.empty()) return "（还没有）";
                 return value;
@@ -830,6 +835,8 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
             step.extra.push_back(provider::TextPart{.text = std::move(label)});
             if (picture->animated) step.extra.push_back(provider::TextPart{.text = image::animation_note(*picture)});
             step.extra.push_back(provider::ImagePart{.media_type = picture->media_type, .data = net::base64_encode(picture->bytes)});
+            // Ending on text keeps the stable part of the history explicitly cached.
+            step.extra.push_back(provider::TextPart{.text = "（以上是表情画面，结合上面的描述、标签和用法看。）"});
             log::info("{} viewed sticker {}", detail::describe(ctx.chat), chosen->id);
             co_return step;
         },

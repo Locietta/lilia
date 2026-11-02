@@ -587,6 +587,7 @@ Task<> test_view_sticker() {
     gif += gif.substr(19);
     gif += ';';
     std::ofstream(dir / "a.gif", std::ios::binary) << gif;
+    std::ofstream(dir / "b.gif", std::ios::binary) << *net::base64_decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==");
     h.config.data_dir = dir.string();
     sticker::Collector collector(h.config.stickers, dir, h.store, [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
     h.responder->stickers = &collector;
@@ -596,6 +597,7 @@ Task<> test_view_sticker() {
     std::ignore = h.store.describe_sticker(rejected, "", "", "rejected");
     std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("表情")});
     std::ignore = h.say(2, 20001, "小明", {onebot::text_segment("没有表情")});
+    std::ignore = h.say(3, 20001, "小明", {onebot::text_segment("归档表情")});
     auto rows = *h.store.recent_messages(k_chat, 10);
     require(h.store
                 .add_media({.chat = k_chat,
@@ -604,9 +606,20 @@ Task<> test_view_sticker() {
                             .kind = "sticker",
                             .status = "stored",
                             .sha1 = "view",
-                            .path = "a.gif"})
+                            .path = "b.gif"})
                 .has_value(),
             "archive the sticker");
+    require(h.store
+                .add_media({.chat = k_chat,
+                            .message_id = 3,
+                            .segment_index = 0,
+                            .kind = "sticker",
+                            .status = "stored",
+                            .sha1 = "archived-only",
+                            .path = "b.gif",
+                            .description = "群友发的猫"})
+                .has_value(),
+            "archive a sticker with no collection row");
     const chat::ChatInfo info{};
     const auto deferred = chat::deferred_tools({.stickers = true});
     usize waits = 0;
@@ -621,25 +634,57 @@ Task<> test_view_sticker() {
     auto handlers = chat::build_tool_handlers(ctx, {.stickers = true});
     auto it = std::ranges::find(handlers, std::string_view("view_sticker"), &chat::ToolHandler::name);
     require(it != handlers.end() && it->available && it->limit == 2, "view_sticker is offered with a two-call limit");
+    require(std::ranges::any_of(chat::deferred_tools({.archive = true}), [](const auto &tool) { return tool.name == "view_sticker"; }),
+            "view_sticker is deferred for archived media");
+    auto archive_handlers = chat::build_tool_handlers(ctx, {.archive = true});
+    const auto archive_it = std::ranges::find(archive_handlers, std::string_view("view_sticker"), &chat::ToolHandler::name);
+    require(archive_it != archive_handlers.end() && archive_it->available,
+            "view_sticker is available for archived media without a registered pool");
     const auto view = [&](std::string_view json) -> Task<chat::Step> {
         auto output = test::tool_call("view_sticker", json);
         const auto &call = std::get<provider::ToolCallItem>(output).call;
         co_return co_await it->run(call, {}, 0);
     };
-    const auto shown = co_await view(std::format(R"({{"sticker":"s{}","message":"#0"}})", id));
-    require(shown.extra.size() == 3 &&
-                std::get<provider::TextPart>(shown.extra[1]).text == "（这是动图，共 2 帧，已取帧拼成一张图，按从左到右、从上到下排列）" &&
-                std::get<provider::ImagePart>(shown.extra[2]).media_type == "image/jpeg" && shown.receipt.contains("猫转圈"),
-            "handle takes precedence and returns a contact sheet plus the animation note and current fields: " + shown.receipt +
-                (shown.extra.size() > 1 && std::holds_alternative<provider::TextPart>(shown.extra[1]) ?
-                     std::get<provider::TextPart>(shown.extra[1]).text :
-                     " (no animation note)"));
     const auto row = std::ranges::find(rows, i64{1}, &store::StoredMessage::message_id)->row_id;
+    const auto both = co_await view(std::format(R"({{"sticker":"s{}","message":"#{}"}})", id, row));
+    require(both.extra.empty() && both.receipt.contains("只能填一个"), "both inputs are refused");
+    const auto shown = co_await view(std::format(R"({{"sticker":"s{}"}})", id));
+    require(shown.extra.size() == 4 &&
+                std::get<provider::TextPart>(shown.extra[1]).text == "（这是动图，共 2 帧，已取帧拼成一张图，按从左到右、从上到下排列）" &&
+                std::get<provider::ImagePart>(shown.extra[2]).media_type == "image/jpeg" &&
+                std::get<provider::TextPart>(shown.extra[3]).text.contains("以上是表情画面") && shown.receipt.contains("猫转圈"),
+            "handle returns a contact sheet, animation note, closing text and current fields: " + shown.receipt);
+    const std::deque<chat::TurnRecord> records{{.after_row = rows.back().row_id, .extra = shown.extra}};
+    const auto history = chat::render_session("test", info, rows, records, {});
+    const auto &parts = history.back().parts;
+    require(parts.size() >= 2 && std::get<provider::TextPart>(parts[parts.size() - 2]).cache &&
+                std::get<provider::TextPart>(parts[parts.size() - 2]).text.contains("以上是表情画面") &&
+                !std::get<provider::TextPart>(parts.back()).cache,
+            "the closing text marks the stable history cache breakpoint before the changing tail");
     for (const auto message : {std::format("#{}", row), std::to_string(row)}) {
         const auto archived = co_await view(std::format(R"({{"message":"{}"}})", message));
-        require(archived.extra.size() == 3 && archived.receipt.contains(std::format("的表情 s{}", id)),
-                "archived sticker resolves by message with or without #");
+        require(archived.extra.size() == 3 && std::holds_alternative<provider::ImagePart>(archived.extra[1]) &&
+                    archived.receipt.contains(std::format("的表情 s{}", id)),
+                "archived sticker uses its static archive file rather than the animated collection file, with or without #");
     }
+    const auto archived_row = std::ranges::find(rows, i64{3}, &store::StoredMessage::message_id)->row_id;
+    h.responder->stickers = nullptr;
+    const auto archive_output = test::tool_call("view_sticker", std::format(R"({{"message":"#{}"}})", archived_row));
+    const auto archived_only = co_await archive_it->run(std::get<provider::ToolCallItem>(archive_output).call, {}, 0);
+    h.responder->stickers = &collector;
+    require(archived_only.extra.size() == 3 && archived_only.receipt.contains("（未入库）") && archived_only.receipt.contains("群友发的猫"),
+            "an archived sticker with no collection row is shown with its media description");
+    const std::string webp = std::string("RIFF\x10\x00\x00\x00WEBPVP8 ", 16) + std::string(20, 'x');
+    std::ofstream(dir / "c.webp", std::ios::binary) << webp;
+    const auto webp_id = *h.store.add_sticker({.sha1 = "webp", .path = "c.webp", .media_type = "image/webp"});
+    std::ignore = h.store.describe_sticker(webp_id, "猫", "开心", "registered");
+    const auto webp_view = co_await view(std::format(R"({{"sticker":"s{}"}})", webp_id));
+    require(webp_view.extra.empty() && webp_view.receipt.contains("WebP"), "WebP is not sent to the model");
+    std::ofstream(dir / "c.webp", std::ios::binary | std::ios::trunc)
+        << std::string("RIFF\x10\x00\x00\x00WEBPVP8X", 16) + std::string("\x0a\x00\x00\x00\x02", 5) + std::string(20, '\0');
+    const auto animated_webp = co_await view(std::format(R"({{"sticker":"s{}"}})", webp_id));
+    require(animated_webp.extra.empty() && animated_webp.receipt.contains("WebP"),
+            "WebP with the animation flag is declined without a still image or animation note");
     const auto refused = co_await view(std::format(R"({{"sticker":"s{}"}})", rejected));
     require(refused.extra.empty() && refused.receipt.contains("筛掉"), "rejected handle is refused");
     std::ignore = h.store.describe_sticker(id, "", "", "rejected");
@@ -660,6 +705,7 @@ Task<> test_view_sticker() {
     const auto unsupported = co_await view(std::format(R"({{"sticker":"s{}"}})", id));
     require(unsupported.extra.empty() && unsupported.receipt.contains("格式/大小不支持"), "unsupported file is text only");
     std::filesystem::remove(dir / "a.gif");
+    std::filesystem::remove(dir / "b.gif");
     for (const auto input :
          {std::string("{}"), std::string(R"({"sticker":""})"), std::string(R"({"sticker":"bad"})"), std::string(R"({"message":"#0"})"),
           std::string(R"({"sticker":"s999999"})"), std::format(R"({{"sticker":"s{}"}})", id), std::format(R"({{"message":"{}"}})", row)}) {

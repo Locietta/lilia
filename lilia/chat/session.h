@@ -104,6 +104,7 @@ struct TurnToolSet {
     bool people = false;      ///< look_up_person
     bool web = false;         ///< search_web
     bool stickers = false;    ///< find_sticker and send_sticker
+    bool archive = false;     ///< view_sticker for archived message media
     bool poke = false;        ///< poke (groups only)
     bool expressions = false; ///< find_expressions
     bool react = false;       ///< react (groups only)

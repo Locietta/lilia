@@ -224,6 +224,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                               .people = knows_people,
                               .web = config.model.web_search,
                               .stickers = has_stickers,
+                              .archive = archiver != nullptr,
                               .poke = chat.type == "group",
                               .expressions = config.learning.enabled,
                               .react = chat.type == "group",
