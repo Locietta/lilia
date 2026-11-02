@@ -40,19 +40,20 @@ void PictureCache::remember(const std::string &sha1, const std::optional<image::
     cache.emplace(sha1, picture);
 }
 
-void PictureCache::remember_chat_failure(const std::filesystem::path &path, Clock::time_point now) {
-    std::erase_if(chat_failures, [now](const auto &entry) { return entry.second <= now; });
+void PictureCache::remember_chat_failure(const std::filesystem::path &path) {
+    const auto inserted_at = now();
+    std::erase_if(chat_failures, [inserted_at](const auto &entry) { return entry.second <= inserted_at; });
     if (chat_failures.size() >= 256 && !chat_failures.contains(path)) {
         const auto oldest = std::ranges::min_element(chat_failures, {}, [](const auto &entry) { return entry.second; });
         chat_failures.erase(oldest);
     }
-    chat_failures.insert_or_assign(path, now + std::chrono::minutes(1));
+    chat_failures.insert_or_assign(path, inserted_at + std::chrono::minutes(1));
 }
 
 Pictures pictures_of(store::Store &store, const std::filesystem::path &data_dir, const std::vector<store::StoredMessage> &rows,
                      PictureCache &cache) {
     Pictures out;
-    const auto now = PictureCache::Clock::now();
+    const auto now = cache.now();
     std::erase_if(cache.chat_failures, [now](const auto &entry) { return entry.second <= now; });
     for (const auto &row : rows) {
         auto media = store.message_media(row.chat, row.message_id);
@@ -65,14 +66,20 @@ Pictures pictures_of(store::Store &store, const std::filesystem::path &data_dir,
             if (found != cache.by_sha1.end()) {
                 picture = found->second;
             } else {
-                const auto path = std::filesystem::absolute(data_dir / record.path).lexically_normal();
-                if (cache.chat_failures.contains(path)) continue;
+                const auto path = data_dir / record.path;
+                // Keep the original spelling for I/O. In particular, symlink/..
+                // must be resolved by the filesystem, not lexical normalization.
+                const auto key = path.is_absolute() ? path : std::filesystem::current_path() / path;
+                if (const auto failed = cache.chat_failures.find(key); failed != cache.chat_failures.end()) {
+                    if (failed->second > cache.now()) continue;
+                    cache.chat_failures.erase(failed);
+                }
                 picture = load(path);
                 if (!picture) {
-                    cache.remember_chat_failure(path, now);
+                    cache.remember_chat_failure(key);
                     continue;
                 }
-                cache.chat_failures.erase(path);
+                cache.chat_failures.erase(key);
                 cache.remember(record.sha1, picture);
             }
             if (!picture) continue;

@@ -8,6 +8,8 @@
 #include <variant>
 #include <vector>
 
+#include <sqlite3.h>
+
 #include <lighter/async/io/loop.h>
 
 #include <lilia/chat/addressee.h>
@@ -67,10 +69,15 @@ void test_picture_cache() {
     require(!cache.validated_by_sha1.contains("webp"), "unusable WebP previews never enter the viewer cache");
     cache.remember("webp", webp);
     require(cache.by_sha1.contains("webp"), "chat retains its small-WebP passthrough behavior");
-    const auto now = chat::PictureCache::Clock::now();
-    for (int i = 0; i < 257; ++i) cache.remember_chat_failure(std::to_string(i), now + std::chrono::milliseconds(i));
+    auto now = chat::PictureCache::Clock::now();
+    cache.now = [&now] { return now; };
+    for (int i = 0; i < 257; ++i) {
+        now += std::chrono::milliseconds(1);
+        cache.remember_chat_failure(std::to_string(i));
+    }
     require(cache.chat_failures.size() == 256 && !cache.chat_failures.contains("0"), "chat failures evict the oldest at 256 paths");
-    cache.remember_chat_failure("fresh", now + std::chrono::minutes(2));
+    now += std::chrono::minutes(2);
+    cache.remember_chat_failure("fresh");
     require(cache.chat_failures.size() == 1, "expired chat failures are removed before insertion");
 }
 
@@ -116,6 +123,82 @@ void test_picture_failures() {
     cache.chat_failures.at(broken) = chat::PictureCache::Clock::now() - std::chrono::seconds(1);
     require(chat::pictures_of(*db, dir, rows, cache).size() == 3 && !cache.chat_failures.contains(broken),
             "expiry retries the repaired path and removes its failure without a timing sleep");
+#ifndef _WIN32
+    // POSIX resolves the symlink before '..'; lexical normalization would open
+    // source/image.gif instead of target/image.gif and reuse its failure key.
+    std::filesystem::create_directories(dir / "source");
+    std::filesystem::create_directories(dir / "target" / "nested");
+    std::filesystem::create_directory_symlink(dir / "target" / "nested", dir / "source" / "link");
+    std::ofstream(dir / "source" / "image.gif", std::ios::binary) << "invalid";
+    std::ofstream(dir / "target" / "image.gif", std::ios::binary) << gif;
+    require(db->add_message({.chat = chat, .message_id = 4, .text = "[图片]"}).has_value(), "store symlink picture message");
+    for (i64 index = 0; index < 2; ++index)
+        require(db->add_media({.chat = chat,
+                               .message_id = 4,
+                               .segment_index = index,
+                               .kind = "image",
+                               .status = "stored",
+                               .sha1 = "symlink-copy",
+                               .path = index == 0 ? "source/image.gif" : "source/link/../image.gif"})
+                    .has_value(),
+                "store paths that differ after filesystem resolution");
+    const auto symlink_row = **db->message(chat, 4);
+    const auto through_link = chat::pictures_of(*db, dir, {symlink_row}, cache);
+    require(through_link.contains(symlink_row.row_id) && through_link.at(symlink_row.row_id).parts.size() == 1,
+            "a symlink followed by '..' preserves both the original file and a distinct failure key");
+#endif
+    std::filesystem::remove_all(dir);
+}
+
+void test_picture_failure_timing() {
+    auto db = store::Store::open_memory();
+    require(db.has_value(), "open timing test store");
+    const store::ChatKey chat{.type = "group", .id = k_group};
+    const auto dir = std::filesystem::temp_directory_path() /
+                     std::format("lilia-picture-timing-{}", chat::PictureCache::Clock::now().time_since_epoch().count());
+    std::filesystem::create_directories(dir);
+    for (i64 id = 0; id < 257; ++id) {
+        require(db->add_message({.chat = chat, .message_id = id, .text = "[图片]"}).has_value(), "store timing message");
+        require(db->add_media({.chat = chat,
+                               .message_id = id,
+                               .kind = "image",
+                               .status = "stored",
+                               .sha1 = std::to_string(id),
+                               .path = std::to_string(id)})
+                    .has_value(),
+                "store missing picture candidate");
+    }
+    const auto rows = *db->recent_messages(chat, 300);
+    chat::PictureCache cache;
+    const auto started = chat::PictureCache::Clock::now();
+    auto now = started;
+    cache.now = [&now] { return now; };
+    // Advance the clock as production pictures_of queries each message's media.
+    // The second query simulates 30 seconds of work since the first failure.
+    struct PassClock {
+        chat::PictureCache::Clock::time_point &now;
+        usize queries = 0;
+    } pass{now};
+    const auto advance = [](unsigned, void *context, void *statement, void *) -> int {
+        const std::string_view sql = sqlite3_sql(static_cast<sqlite3_stmt *>(statement));
+        if (sql.contains("FROM media")) {
+            auto &pass = *static_cast<PassClock *>(context);
+            ++pass.queries;
+            pass.now += pass.queries == 2 ? std::chrono::milliseconds(30'000) : std::chrono::milliseconds(1);
+        }
+        return 0;
+    };
+    sqlite3_trace_v2(db->database.value, SQLITE_TRACE_STMT, advance, &pass);
+    const auto pictures = chat::pictures_of(*db, dir, rows, cache);
+    sqlite3_trace_v2(db->database.value, 0, nullptr, nullptr);
+    require(pictures.empty() && pass.queries == 257, "production picture pass checks all missing files");
+    require(cache.chat_failures.size() == 256 && !cache.chat_failures.contains(dir / "0") && cache.chat_failures.contains(dir / "256"),
+            "production insertion evicts the actual oldest failure and retains the newest");
+    require(cache.chat_failures.at(dir / "1") == started + std::chrono::milliseconds(30'001) + std::chrono::minutes(1) &&
+                cache.chat_failures.at(dir / "256") == now + std::chrono::minutes(1),
+            "failures recorded during a slow production pass each retain a full minute from insertion");
+    require(cache.chat_failures.at(dir / "1") < cache.chat_failures.at(dir / "256"),
+            "production failures have independently sampled deadlines rather than a shared pass timestamp");
     std::filesystem::remove_all(dir);
 }
 
@@ -862,6 +945,7 @@ int main() {
     try {
         test_picture_cache();
         test_picture_failures();
+        test_picture_failure_timing();
         test_triggers();
         test_planner();
         test_addressee();

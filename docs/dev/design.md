@@ -284,6 +284,8 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     frame has transparency, or restores the background colour otherwise. The
     canvas starts transparent whenever the first frame has transparency,
     regardless of its transparent index or the background index.
+    When there is no global palette or the background index is outside it,
+    the background remains transparent, including for opaque frames' disposal 2.
     Total decoded pixels across all frames are capped at
     `40 << 20` (about 42 M); an animated GIF's raw bytes are no longer handed to
     the model.
@@ -448,8 +450,11 @@ asks every configured engine and prints what each found.
      distinct file attempts per view. Failed decodes skip only that path;
      another copy with the same hash remains eligible. Handle and message
      views share usable PNG/JPEG previews by hash; WebP and failures never enter
-     the viewer cache. Chat picture failures are cached separately by normalized
-     absolute path for one minute, with at most 256 entries (oldest evicted first).
+     the viewer cache. Chat picture failures use absolute path keys that preserve
+     `..` and symlink spelling; I/O always uses the original configured path.
+     Each failure expires one minute after it is recorded, with at most 256
+     entries (earliest deadline evicted first). The clock is read separately for
+     each insertion, so slow passes do not shorten later failures' lifetimes.
      Expiry permits repaired files to be retried; another path with the same hash
      remains eligible. Viewers ignore chat failures, including after archive waits.
      The successful viewer and chat previews share a 64 MiB byte budget and 256-entry
