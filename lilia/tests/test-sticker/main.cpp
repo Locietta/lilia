@@ -150,6 +150,30 @@ void test_usage_store() {
     for (const auto &item : *isolated) {
         require(item.snippet.starts_with("new_g3_"), "strictly no pre-correction snippets leaked");
     }
+
+    // Test conservative fallback and upgrade backfill for pre-existing corrected stickers
+    auto id3 = db->add_sticker({.sha1 = "u3", .path = "stickers/u3.png", .media_type = "image/png", .tags = "猫3", .status = "registered"});
+    require(id3.has_value(), "add id3");
+    for (int i = 0; i < 5; ++i) {
+        std::ignore = db->add_sticker_evidence(*id3, {.type = "group", .id = 1}, "pre_upgrade_" + std::to_string(i), false, 100 + i, 50);
+    }
+    // Simulate pre-upgrade sticker edited by USER without a record in sticker_evidence_boundaries
+    require(db->edit_sticker(*id3, "预升级人工标签", "预升级描述").has_value(), "edit id3");
+    // Manually remove boundary record to simulate a pre-upgrade database state
+    require(db->database.execute("DELETE FROM sticker_evidence_boundaries WHERE sticker_id = " + std::to_string(*id3)).has_value(),
+            "delete boundary record");
+    // Querying boundary must conservatively fallback to max existing evidence id
+    auto fallback_bound = db->sticker_evidence_boundary(*id3);
+    require(fallback_bound.has_value() && *fallback_bound > 0, "conservative fallback boundary found");
+    // Add new post-upgrade evidence
+    for (int i = 0; i < 3; ++i) {
+        std::ignore = db->add_sticker_evidence(*id3, {.type = "group", .id = 2}, "post_upgrade_" + std::to_string(i), false, 200 + i, 50);
+    }
+    auto post_upgrade_evidence = db->sticker_evidence(*id3, 20, *fallback_bound);
+    require(post_upgrade_evidence.has_value() && post_upgrade_evidence->size() == 3, "fallback boundary isolates pre-upgrade snippets");
+    for (const auto &item : *post_upgrade_evidence) {
+        require(item.snippet.starts_with("post_upgrade_"), "no pre-upgrade snippets leaked");
+    }
 }
 
 onebot::MessageEvent group_message(i64 group, i64 user, std::string name, onebot::Message message) {

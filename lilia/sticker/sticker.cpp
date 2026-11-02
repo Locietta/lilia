@@ -343,8 +343,16 @@ void Collector::consider_inference(const store::Sticker &sticker) {
 
 Task<> Collector::infer_usage(store::Sticker sticker) {
     const bool edited = sticker.modified_by == "USER" || sticker.modified_by == "MODEL";
-    auto bound = edited ? store.sticker_evidence_boundary(sticker.id) : Result<i64>(i64{0});
-    const i64 boundary = bound.has_value() ? *bound : 0;
+    i64 boundary = 0;
+    if (edited) {
+        auto bound = store.sticker_evidence_boundary(sticker.id);
+        if (bound.has_error()) {
+            log::error("failed to query sticker evidence boundary for sticker {}: {}", sticker.id, bound.error().message());
+            inferring.erase(sticker.id);
+            co_return;
+        }
+        boundary = *bound;
+    }
     auto evidence = store.sticker_evidence(sticker.id, std::max<usize>(config.usage_evidence, 1), boundary);
     if (evidence.has_error() || evidence->empty() || !helper) {
         inferring.erase(sticker.id);

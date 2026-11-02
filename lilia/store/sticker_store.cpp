@@ -156,49 +156,89 @@ Result<void> Store::describe_sticker(i64 id, std::string_view description, std::
     if (auto ran = statement->run(); ran.has_error()) return ran;
     // A rejected sticker is never sent: its usage snippets go too.
     if (status != "rejected") return {};
+    if (auto begun = database.execute("BEGIN"); begun.has_error()) return begun;
     auto evidence = database.prepare("DELETE FROM sticker_evidence WHERE sticker_id = ?1");
-    if (evidence.has_error()) return lighter::outcome_error(std::move(evidence).error());
-    evidence->bind(1, id);
-    if (auto ran = evidence->run(); ran.has_error()) return ran;
-    auto bound = database.prepare("DELETE FROM sticker_evidence_boundaries WHERE sticker_id = ?1");
-    if (bound.has_value()) {
-        bound->bind(1, id);
-        std::ignore = bound->run();
+    if (evidence.has_error()) {
+        (void) database.execute("ROLLBACK");
+        return lighter::outcome_error(std::move(evidence).error());
     }
-    return {};
+    evidence->bind(1, id);
+    if (auto ran = evidence->run(); ran.has_error()) {
+        (void) database.execute("ROLLBACK");
+        return ran;
+    }
+    auto bound = database.prepare("DELETE FROM sticker_evidence_boundaries WHERE sticker_id = ?1");
+    if (bound.has_error()) {
+        (void) database.execute("ROLLBACK");
+        return lighter::outcome_error(std::move(bound).error());
+    }
+    bound->bind(1, id);
+    if (auto ran = bound->run(); ran.has_error()) {
+        (void) database.execute("ROLLBACK");
+        return ran;
+    }
+    return database.execute("COMMIT");
 }
 
 Result<void> Store::edit_sticker(i64 id, std::string_view tags, std::string_view description) {
+    if (auto begun = database.execute("BEGIN"); begun.has_error()) return begun;
     auto statement = database.prepare("UPDATE stickers SET tags = ?2, description = ?3, modified_by = 'USER', "
                                       "usage_inferred_count = usage_count WHERE id = ?1");
-    if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
+    if (statement.has_error()) {
+        (void) database.execute("ROLLBACK");
+        return lighter::outcome_error(std::move(statement).error());
+    }
     statement->bind(1, id);
     statement->bind(2, tags);
     statement->bind(3, description);
-    if (auto ran = statement->run(); ran.has_error()) return ran;
+    if (auto ran = statement->run(); ran.has_error()) {
+        (void) database.execute("ROLLBACK");
+        return ran;
+    }
     auto bound = database.prepare("INSERT INTO sticker_evidence_boundaries (sticker_id, evidence_id) "
                                   "VALUES (?1, coalesce((SELECT max(id) FROM sticker_evidence WHERE sticker_id = ?1), 0)) "
                                   "ON CONFLICT(sticker_id) DO UPDATE SET evidence_id = excluded.evidence_id");
-    if (bound.has_error()) return lighter::outcome_error(std::move(bound).error());
+    if (bound.has_error()) {
+        (void) database.execute("ROLLBACK");
+        return lighter::outcome_error(std::move(bound).error());
+    }
     bound->bind(1, id);
-    return bound->run();
+    if (auto ran = bound->run(); ran.has_error()) {
+        (void) database.execute("ROLLBACK");
+        return ran;
+    }
+    return database.execute("COMMIT");
 }
 
 Result<void> Store::edit_sticker_model(i64 id, std::string_view tags, std::string_view usage) {
     // Start a fresh evidence window after an explicit correction.
+    if (auto begun = database.execute("BEGIN"); begun.has_error()) return begun;
     auto statement = database.prepare("UPDATE stickers SET tags = ?2, usage = ?3, modified_by = 'MODEL', tags_by = 'MODEL', "
                                       "usage_inferred_count = usage_count WHERE id = ?1");
-    if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
+    if (statement.has_error()) {
+        (void) database.execute("ROLLBACK");
+        return lighter::outcome_error(std::move(statement).error());
+    }
     statement->bind(1, id);
     statement->bind(2, tags);
     statement->bind(3, usage);
-    if (auto ran = statement->run(); ran.has_error()) return ran;
+    if (auto ran = statement->run(); ran.has_error()) {
+        (void) database.execute("ROLLBACK");
+        return ran;
+    }
     auto bound = database.prepare("INSERT INTO sticker_evidence_boundaries (sticker_id, evidence_id) "
                                   "VALUES (?1, coalesce((SELECT max(id) FROM sticker_evidence WHERE sticker_id = ?1), 0)) "
                                   "ON CONFLICT(sticker_id) DO UPDATE SET evidence_id = excluded.evidence_id");
-    if (bound.has_error()) return lighter::outcome_error(std::move(bound).error());
+    if (bound.has_error()) {
+        (void) database.execute("ROLLBACK");
+        return lighter::outcome_error(std::move(bound).error());
+    }
     bound->bind(1, id);
-    return bound->run();
+    if (auto ran = bound->run(); ran.has_error()) {
+        (void) database.execute("ROLLBACK");
+        return ran;
+    }
+    return database.execute("COMMIT");
 }
 
 Result<Sticker> Store::add_sticker_evidence(i64 id, const ChatKey &chat, std::string_view snippet, bool own, i64 time, usize keep) {
@@ -256,8 +296,28 @@ Result<i64> Store::sticker_evidence_boundary(i64 id) {
     statement->bind(1, id);
     auto row = statement->step();
     if (row.has_error()) return lighter::outcome_error(std::move(row).error());
-    if (!*row) return i64{0};
-    return statement->column_int(0);
+    if (*row) return statement->column_int(0);
+
+    // If missing from the boundaries table, check if the sticker is modified by USER or MODEL.
+    // If so, conservatively establish boundary at existing max evidence id so pre-upgrade evidence never leaks.
+    auto sticker = sticker_by_id(id);
+    if (sticker.has_error()) return lighter::outcome_error(std::move(sticker).error());
+    if (sticker->has_value() && (sticker->value().modified_by == "USER" || sticker->value().modified_by == "MODEL")) {
+        auto fallback_stmt = database.prepare("SELECT coalesce(max(id), 0) FROM sticker_evidence WHERE sticker_id = ?1");
+        if (fallback_stmt.has_error()) return lighter::outcome_error(std::move(fallback_stmt).error());
+        fallback_stmt->bind(1, id);
+        auto fallback_row = fallback_stmt->step();
+        if (fallback_row.has_error()) return lighter::outcome_error(std::move(fallback_row).error());
+        const i64 fallback_boundary = *fallback_row ? fallback_stmt->column_int(0) : 0;
+        auto persist = database.prepare("INSERT OR REPLACE INTO sticker_evidence_boundaries (sticker_id, evidence_id) VALUES (?1, ?2)");
+        if (persist.has_value()) {
+            persist->bind(1, id);
+            persist->bind(2, fallback_boundary);
+            std::ignore = persist->run();
+        }
+        return fallback_boundary;
+    }
+    return i64{0};
 }
 
 Result<void> Store::set_sticker_usage(i64 id, std::optional<std::string_view> usage, std::optional<std::string_view> tags, i64 at_count) {

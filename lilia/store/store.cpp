@@ -309,6 +309,12 @@ Result<Store> initialize(Result<Database> opened, bool file_backed) {
         auto altered = store.database.execute("ALTER TABLE stickers DROP COLUMN heat; ALTER TABLE stickers DROP COLUMN heat_time;");
         if (altered.has_error()) return lighter::outcome_error(std::move(altered).error());
     }
+    // Backfill evidence boundaries for pre-existing corrected stickers (e.g. from an upgrade).
+    auto backfill = store.database.execute("INSERT OR IGNORE INTO sticker_evidence_boundaries (sticker_id, evidence_id) "
+                                           "SELECT s.id, coalesce(max(e.id), 0) FROM stickers s "
+                                           "LEFT JOIN sticker_evidence e ON e.sticker_id = s.id "
+                                           "WHERE s.modified_by IN ('USER', 'MODEL') GROUP BY s.id;");
+    if (backfill.has_error()) return lighter::outcome_error(std::move(backfill).error());
     auto stamped = store.database.execute("PRAGMA user_version = " + std::to_string(k_schema_version));
     if (stamped.has_error()) return lighter::outcome_error(std::move(stamped).error());
     return store;

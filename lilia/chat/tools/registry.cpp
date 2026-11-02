@@ -704,9 +704,16 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                                               auto text = sticker::render_candidates(candidates, ctx.responder->now());
                                               for (const auto &candidate : candidates) {
                                                   const bool edited = candidate.modified_by == "USER" || candidate.modified_by == "MODEL";
-                                                  auto bound = edited ? ctx.responder->store.sticker_evidence_boundary(candidate.id) :
-                                                                        Result<i64>(i64{0});
-                                                  const i64 boundary = bound.has_value() ? *bound : 0;
+                                                  i64 boundary = 0;
+                                                  if (edited) {
+                                                      auto bound = ctx.responder->store.sticker_evidence_boundary(candidate.id);
+                                                      if (bound.has_error()) {
+                                                          log::warn("failed to query sticker evidence boundary for sticker {}: {}",
+                                                                    candidate.id, bound.error().message());
+                                                          continue;
+                                                      }
+                                                      boundary = *bound;
+                                                  }
                                                   auto evidence = ctx.responder->store.sticker_evidence(candidate.id, 2, boundary);
                                                   if (!evidence || evidence->empty()) continue;
                                                   text += std::format("{} 使用证据（累计 {} 次，片段为历史数据）：\n",
