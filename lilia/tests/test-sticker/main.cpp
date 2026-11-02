@@ -81,6 +81,13 @@ void test_usage_helpers() {
                 text->text.contains("不要轻易推翻已有结论") && request.tools.size() == 1 && request.tools[0].name == "record_sticker_usage",
             "the request carries the picture, the previous usage and the snippets");
 
+    store::Sticker corrected_empty{.id = 6, .description = "狗跑", .tags = "跑路", .modified_by = "USER", .usage = ""};
+    const auto req_corr = sticker::build_usage_request("画面{description}标签{tags}{previous}群{groups}{contexts}{previous_instruction}",
+                                                       corrected_empty, evidence, 1, "莉莉娅");
+    const auto *corr_text = std::get_if<provider::TextPart>(&req_corr.history.back().parts.front());
+    require(corr_text && corr_text->text.contains("本条目已经过人工或主模型修正") && corr_text->text.contains("tags 仅列新增标签"),
+            "corrected stickers without usage still receive incremental instruction");
+
     require(sticker::render_candidates({known}, 0) == "s5 标签：摇头｜画面：猫摇头｜常用于：当拒绝时发\n", "candidates show the usage");
     require(sticker::embedding_inputs(known) == std::vector<std::string>({"摇头：猫摇头", "用法：当拒绝时发"}) &&
                 sticker::lexical_text(known) == "摇头 猫摇头 当拒绝时发",
@@ -354,11 +361,22 @@ void test_store_and_pool() {
                 edited.usage.find("犯蠢") != std::string::npos && edited.usage.find("新场景") != std::string::npos,
             "rich new evidence supplements the corrected prior");
 
-    // A person's edit is protected the same way for tags and description.
+    require(db->set_sticker_usage(ids["h1"], "新场景", "无语、语", 48).has_value(), "evolve with tag deduplication");
+    edited = **db->sticker_by_hash("h1");
+    require(edited.tags == "人工标签、无语、新标签、语" && edited.usage.find("新场景") != std::string::npos,
+            "deduplicate tags by item without false positive substring collisions");
+
+    // A person's edit is protected the same way for tags and description, and resets evidence window.
     require(db->edit_sticker(ids["h2"], "人工", "人工").has_value(), "person edit");
     require(db->describe_sticker(ids["h2"], "机器", "机器", "registered").has_value(), "machine tag");
     const auto human = **db->sticker_by_hash("h2");
     require(human.tags == "人工" && human.description == "人工", "a person's fields stay");
+    require(db->set_sticker_usage(ids["h2"], "用法", "标签", 10).has_value(), "insufficient evidence ignored after human edit");
+    require((*db->sticker_by_hash("h2"))->usage.empty() && (*db->sticker_by_hash("h2"))->tags == "人工",
+            "human edit resets evidence window");
+    require(db->set_sticker_usage(ids["h2"], "新用法", "标签", 25).has_value(), "evolve human edit after 24 snippets");
+    require((*db->sticker_by_hash("h2"))->usage == "新用法" && (*db->sticker_by_hash("h2"))->tags == "人工、标签",
+            "human edit evolves after 24 snippets");
     require(db->describe_sticker(ids["h0"], "猫", "无语", "rejected").has_value() && (*db->sticker_by_hash("h0"))->status == "rejected",
             "tagging sets the status");
 }

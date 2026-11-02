@@ -13,10 +13,51 @@
 #include <lighter/types.hpp>
 
 #include <lilia/error.h>
+#include <lilia/text.h>
 
 namespace lilia::store {
 
 namespace {
+
+std::vector<std::string_view> split_tags(std::string_view text) {
+    std::vector<std::string_view> out;
+    while (!text.empty()) {
+        const auto at = text.find("、");
+        auto item = trim(at == std::string_view::npos ? text : text.substr(0, at));
+        if (!item.empty()) out.push_back(item);
+        if (at == std::string_view::npos) break;
+        text = text.substr(at + std::string_view("、").size());
+    }
+    return out;
+}
+
+std::string merge_tags(std::string_view existing, std::string_view incoming) {
+    auto current = split_tags(existing);
+    auto additions = split_tags(incoming);
+    std::string result(existing);
+    for (const auto &add : additions) {
+        bool exists = false;
+        for (const auto &cur : current) {
+            if (cur == add) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) {
+            if (!result.empty()) result += "、";
+            result.append(add.data(), add.size());
+            current.push_back(add);
+        }
+    }
+    return result;
+}
+
+std::string merge_usage(std::string_view existing, std::string_view incoming) {
+    if (existing.empty()) return std::string(incoming);
+    if (incoming.empty()) return std::string(existing);
+    if (existing.find(incoming) != std::string_view::npos) return std::string(existing);
+    return std::format("{}；{}", existing, incoming);
+}
 
 constexpr std::string_view k_sticker_columns = "id, sha1, path, media_type, bytes, description, tags, status, seen, used, first_seen, "
                                                "last_seen, last_used, modified_by, usage, usage_count, "
@@ -122,7 +163,8 @@ Result<void> Store::describe_sticker(i64 id, std::string_view description, std::
 }
 
 Result<void> Store::edit_sticker(i64 id, std::string_view tags, std::string_view description) {
-    auto statement = database.prepare("UPDATE stickers SET tags = ?2, description = ?3, modified_by = 'USER' WHERE id = ?1");
+    auto statement = database.prepare("UPDATE stickers SET tags = ?2, description = ?3, modified_by = 'USER', "
+                                      "usage_inferred_count = usage_count WHERE id = ?1");
     if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
     statement->bind(1, id);
     statement->bind(2, tags);
@@ -190,18 +232,43 @@ Result<std::vector<StickerEvidence>> Store::sticker_evidence(i64 id, usize limit
 }
 
 Result<void> Store::set_sticker_usage(i64 id, std::optional<std::string_view> usage, std::optional<std::string_view> tags, i64 at_count) {
-    auto statement = database.prepare(
-        "UPDATE stickers SET usage = iif(modified_by IN ('USER', 'MODEL') AND usage != '', usage || iif(?2 IS NULL OR instr(usage, ?2) > "
-        "0, '', '；' || ?2), coalesce(?2, usage)), "
-        "usage_inferred_count = ?4, "
-        "tags = iif(?3 IS NULL, tags, iif(modified_by IN ('USER', 'MODEL'), tags || iif(instr(tags, ?3) > 0, '', '、' || ?3), ?3)), "
-        "tags_by = iif(?3 IS NULL OR modified_by IN ('USER', 'MODEL'), tags_by, 'USAGE') WHERE id = ?1 AND status = 'registered' AND (?4 > "
-        "usage_inferred_count) AND (modified_by NOT IN ('USER', 'MODEL') OR ?4 - usage_inferred_count >= 24)");
+    auto found = sticker_by_id(id);
+    if (found.has_error()) return lighter::outcome_error(std::move(found).error());
+    if (!*found) return {};
+    const auto &sticker = **found;
+    if (sticker.status != "registered") return {};
+    if (at_count <= sticker.usage_inferred_count) return {};
+    const bool corrected = sticker.modified_by == "USER" || sticker.modified_by == "MODEL";
+    if (corrected && at_count - sticker.usage_inferred_count < 24) return {};
+
+    std::string new_usage = sticker.usage;
+    std::string new_tags = sticker.tags;
+    std::string new_tags_by = sticker.tags_by;
+
+    if (corrected) {
+        if (usage && !usage->empty()) {
+            new_usage = merge_usage(sticker.usage, *usage);
+        }
+        if (tags && !tags->empty()) {
+            new_tags = merge_tags(sticker.tags, *tags);
+        }
+    } else {
+        if (usage) {
+            new_usage = *usage;
+        }
+        if (tags) {
+            new_tags = *tags;
+            new_tags_by = "USAGE";
+        }
+    }
+
+    auto statement = database.prepare("UPDATE stickers SET usage = ?2, usage_inferred_count = ?3, tags = ?4, tags_by = ?5 WHERE id = ?1");
     if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
     statement->bind(1, id);
-    if (usage) statement->bind(2, *usage);
-    if (tags) statement->bind(3, *tags);
-    statement->bind(4, at_count);
+    statement->bind(2, new_usage);
+    statement->bind(3, at_count);
+    statement->bind(4, new_tags);
+    statement->bind(5, new_tags_by);
     return statement->run();
 }
 
