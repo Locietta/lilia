@@ -328,7 +328,10 @@ void Collector::close(const Sighting &sighting) {
 }
 
 void Collector::consider_inference(const store::Sticker &sticker) {
-    if (!helper || !usage_due(sticker.usage_count, sticker.usage_inferred_count)) return;
+    const bool edited = sticker.modified_by == "USER" || sticker.modified_by == "MODEL";
+    if (!helper) return;
+    if (edited ? sticker.usage_count - sticker.usage_inferred_count < 24 : !usage_due(sticker.usage_count, sticker.usage_inferred_count))
+        return;
     if (sticker.status != "registered" || inferring.contains(sticker.id)) return;
     roll_hour();
     // Over a limit it waits for its next snippet, still due then.

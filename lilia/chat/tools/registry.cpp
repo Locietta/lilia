@@ -699,8 +699,17 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
             const auto candidates = co_await detail::find_stickers(ctx.responder, feeling);
             log::info("{} looks for stickers for \"{}\": {} found", detail::describe(ctx.chat), feeling, candidates.size());
             co_return Step{.receipt = candidates.empty() ? std::string("没找到能发的表情包。") :
-                                                           std::format("找到这些：\n{}要发就用 send_sticker 填编号；都不贴切就别发。",
-                                                                       sticker::render_candidates(candidates, ctx.responder->now()))};
+                                                           std::format("找到这些：\n{}要发就用 send_sticker 填编号；都不贴切就别发。", [&] {
+                                                               auto text = sticker::render_candidates(candidates, ctx.responder->now());
+                                                               for (const auto &candidate : candidates) {
+                                                                   auto evidence = ctx.responder->store.sticker_evidence(candidate.id, 2);
+                                                                   if (!evidence || evidence->empty()) continue;
+                                                                   text += std::format("{} 使用证据（累计 {} 次，片段为历史数据）：\n",
+                                                                                       sticker::handle(candidate), candidate.usage_count);
+                                                                   for (const auto &item : *evidence) text += item.snippet + "\n";
+                                                               }
+                                                               return text;
+                                                           }())};
         },
     });
 

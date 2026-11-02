@@ -177,7 +177,7 @@ struct Store {
     Result<void> describe_sticker(i64 id, std::string_view description, std::string_view tags, std::string_view status);
     /// A person's tags and description, kept from then on.
     Result<void> edit_sticker(i64 id, std::string_view tags, std::string_view description);
-    /// The chat model's tags and usage, kept from machine updates from then on.
+    /// The chat model's correction; resets the evidence window for additive learning.
     Result<void> edit_sticker_model(i64 id, std::string_view tags, std::string_view usage);
     /// Adds a sighting's snippet (only the newest `keep` stay) and counts it;
     /// returns the sticker as it is now.
@@ -185,7 +185,7 @@ struct Store {
     /// The newest `limit` snippets of a sticker, oldest first.
     Result<std::vector<StickerEvidence>> sticker_evidence(i64 id, usize limit);
     /// The usage inferred at `at_count` snippets (nullopt: unchanged), and its
-    /// tags unless a person edited them.
+    /// tags; explicit corrections receive only additions after 24 fresh snippets.
     Result<void> set_sticker_usage(i64 id, std::optional<std::string_view> usage, std::optional<std::string_view> tags, i64 at_count);
     /// Forgets a group's snippets; returns how many went.
     Result<i64> delete_sticker_evidence_of_group(i64 chat_id);

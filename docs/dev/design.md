@@ -452,7 +452,7 @@ asks every configured engine and prints what each found.
      previous usage as a prior, `no_info` when unclear); the usage and its
      tags are searched and shown to the model (`｜常用于：…`). A person's
      tags stay; once edited by the model (`modified_by = 'MODEL'`), usage
-     inference leaves both tags and usage alone.
+     inference waits for 24 fresh snippets, then adds supported scenarios while retaining the corrected tags and usage.
    - Privacy: like jargon evidence, snippets come from every group not
      excluded. Speakers become 群友N (hers [SELF]); their names, typed
      @mentions, numbers of 5+ digits and links are scrubbed; lines are cut at
@@ -480,7 +480,7 @@ asks every configured engine and prints what each found.
      `sticker` plus optional `tags` and `usage`: it can correct a machine tag or
      usage after seeing the candidates and context. Once edited,
      `modified_by = 'MODEL'`, `tags_by = 'MODEL'`, and machine tagging and usage
-     inference leave tags, description and usage alone; a later model edit can
+     inference preserve the correction; usage learning may append scenarios after 24 new snippets. Candidate results include two recent anonymised evidence snippets. A later model edit can
      still change them. Rejected
      stickers are not editable. `repeat` resends someone's sticker (复读) by
      its URL.

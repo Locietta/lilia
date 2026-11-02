@@ -131,8 +131,7 @@ Result<void> Store::edit_sticker(i64 id, std::string_view tags, std::string_view
 }
 
 Result<void> Store::edit_sticker_model(i64 id, std::string_view tags, std::string_view usage) {
-    // The chat model owns these fields from now on: machine tagging and usage
-    // inference leave them alone, and a later model edit can still change them.
+    // Start a fresh evidence window after an explicit correction.
     auto statement = database.prepare("UPDATE stickers SET tags = ?2, usage = ?3, modified_by = 'MODEL', tags_by = 'MODEL', "
                                       "usage_inferred_count = usage_count WHERE id = ?1");
     if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
@@ -191,10 +190,13 @@ Result<std::vector<StickerEvidence>> Store::sticker_evidence(i64 id, usize limit
 }
 
 Result<void> Store::set_sticker_usage(i64 id, std::optional<std::string_view> usage, std::optional<std::string_view> tags, i64 at_count) {
-    auto statement = database.prepare("UPDATE stickers SET usage = iif(modified_by = 'MODEL', usage, coalesce(?2, usage)), "
-                                      "usage_inferred_count = ?4, "
-                                      "tags = iif(?3 IS NULL OR modified_by IN ('USER', 'MODEL'), tags, ?3), "
-                                      "tags_by = iif(?3 IS NULL OR modified_by IN ('USER', 'MODEL'), tags_by, 'USAGE') WHERE id = ?1");
+    auto statement = database.prepare(
+        "UPDATE stickers SET usage = iif(modified_by IN ('USER', 'MODEL') AND usage != '', usage || iif(?2 IS NULL OR instr(usage, ?2) > "
+        "0, '', '；' || ?2), coalesce(?2, usage)), "
+        "usage_inferred_count = ?4, "
+        "tags = iif(?3 IS NULL, tags, iif(modified_by IN ('USER', 'MODEL'), tags || iif(instr(tags, ?3) > 0, '', '、' || ?3), ?3)), "
+        "tags_by = iif(?3 IS NULL OR modified_by IN ('USER', 'MODEL'), tags_by, 'USAGE') WHERE id = ?1 AND status = 'registered' AND (?4 > "
+        "usage_inferred_count) AND (modified_by NOT IN ('USER', 'MODEL') OR ?4 - usage_inferred_count >= 24)");
     if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
     statement->bind(1, id);
     if (usage) statement->bind(2, *usage);

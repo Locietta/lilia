@@ -76,9 +76,9 @@ void test_usage_helpers() {
     const auto request = sticker::build_usage_request("画面{description}标签{tags}{previous}群{groups}{contexts}{previous_instruction}",
                                                       known, evidence, 2, "莉莉娅");
     const auto *text = std::get_if<provider::TextPart>(&request.history.back().parts.front());
-    require(text && text->text.contains("画面猫摇头") && text->text.contains("上一次总结的用法（仅供参考）：当拒绝时发") &&
-                text->text.contains("群2") && text->text.contains("【片段 2（她自己发的）】") && text->text.contains("以多数片段为准") &&
-                request.tools.size() == 1 && request.tools[0].name == "record_sticker_usage",
+    require(text && text->text.contains("画面猫摇头") && text->text.contains("已有用法（高质量先验，保留核心含义）：当拒绝时发") &&
+                text->text.contains("群2") && text->text.contains("【片段 2（她自己发的）】") &&
+                text->text.contains("不要轻易推翻已有结论") && request.tools.size() == 1 && request.tools[0].name == "record_sticker_usage",
             "the request carries the picture, the previous usage and the snippets");
 
     require(sticker::render_candidates({known}, 0) == "s5 标签：摇头｜画面：猫摇头｜常用于：当拒绝时发\n", "candidates show the usage");
@@ -109,7 +109,7 @@ void test_usage_store() {
     require(db->edit_sticker(*id, "人工", "人工描述").has_value() && db->set_sticker_usage(*id, "新用法", "机器标签", 7).has_value(),
             "edit");
     sticker = **db->sticker_by_id(*id);
-    require(sticker.tags == "人工" && sticker.usage == "新用法", "a person's tags stay; the usage is still learned");
+    require(sticker.tags == "人工" && sticker.usage == "当……时发", "fresh corrections wait for sufficient new evidence");
     auto forgotten = db->delete_sticker_evidence_of_group(8);
     require(forgotten.has_value() && *forgotten == 1 && db->sticker_evidence(*id, 10)->size() == 2, "forget a group");
     require(db->describe_sticker(*id, "x", "y", "rejected").has_value() && db->sticker_evidence(*id, 10)->empty(),
@@ -347,6 +347,12 @@ void test_store_and_pool() {
     edited = **db->sticker_by_hash("h1");
     require(edited.tags == "人工标签、无语" && edited.usage.find("犯蠢") != std::string::npos,
             "machine tagging and usage do not overwrite the model's correction");
+
+    require(db->set_sticker_usage(ids["h1"], "新场景", "新标签", 24).has_value(), "evolve corrected prior");
+    edited = **db->sticker_by_hash("h1");
+    require(edited.tags.find("人工标签") != std::string::npos && edited.tags.find("新标签") != std::string::npos &&
+                edited.usage.find("犯蠢") != std::string::npos && edited.usage.find("新场景") != std::string::npos,
+            "rich new evidence supplements the corrected prior");
 
     // A person's edit is protected the same way for tags and description.
     require(db->edit_sticker(ids["h2"], "人工", "人工").has_value(), "person edit");

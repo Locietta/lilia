@@ -102,17 +102,19 @@ learn::LearnerRequest build_usage_request(std::string_view prompt, const store::
     }
     const bool previous = !sticker.usage.empty();
     learn::LearnerRequest request;
-    provider::append_user(request.history,
-                          chat::fill_template(prompt, {{"description", sticker.description},
-                                                       {"tags", sticker.tags},
-                                                       {"previous", previous ? "\n上一次总结的用法（仅供参考）：" + sticker.usage : ""},
-                                                       {"groups", std::to_string(std::max<usize>(groups, 1))},
-                                                       {"name", self_name},
-                                                       {"contexts", contexts},
-                                                       {"previous_instruction",
-                                                        previous ? "\n- 参考上一次的总结，结合新的片段给出更准确的总结；新片段和上一次的"
-                                                                   "总结矛盾时，以多数片段为准。" :
-                                                                   ""}}));
+    provider::append_user(
+        request.history,
+        chat::fill_template(prompt,
+                            {{"description", sticker.description},
+                             {"tags", sticker.tags},
+                             {"previous", previous ? "\n已有用法（高质量先验，保留核心含义）：" + sticker.usage : ""},
+                             {"groups", std::to_string(std::max<usize>(groups, 1))},
+                             {"name", self_name},
+                             {"contexts", contexts},
+                             {"previous_instruction", previous ? "\n- 参考上一次的总结，结合新的片段给出更准确的总结；新片段和上一次的"
+                                                                 "总结矛盾时，不要轻易推翻已有结论。对人工或主模型修正过的条目，仅提交多个"
+                                                                 "片段支持的新场景补充，tags 仅列新增标签；无新增信息则 no_info=true。" :
+                                                                 ""}}));
     provider::SchemaProperty no_info{.type = "boolean", .description = "片段太少或者太杂、看不出固定用法时为 true"};
     request.tools.push_back({
         .name = "record_sticker_usage",
