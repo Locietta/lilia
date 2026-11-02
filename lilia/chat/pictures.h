@@ -22,7 +22,7 @@ namespace lilia::chat {
 // goes as a picture too.
 
 /// Successful pictures read from the media archive, shared by content hash.
-/// Chat failures are scoped to absolute paths; viewers do not consult them.
+/// Chat failures use the original native path spelling; viewers do not consult them.
 struct PictureCache {
     using Clock = std::chrono::steady_clock;
     std::copyable_function<Clock::time_point()> now = &Clock::now;
@@ -30,7 +30,7 @@ struct PictureCache {
     /// Viewer previews always contain re-encoded pixels, unlike passthrough pictures.
     std::unordered_map<std::string, std::optional<image::Picture>> validated_by_sha1;
     /// At most 256 chat failures, expiring after one minute to allow repairs.
-    std::unordered_map<std::filesystem::path, Clock::time_point> chat_failures;
+    std::unordered_map<std::filesystem::path::string_type, Clock::time_point> chat_failures;
 
     /// Both success caches share a 64 MiB payload budget and a 256-entry limit.
     /// Validated entries must be usable viewer previews (PNG/JPEG only).

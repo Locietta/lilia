@@ -41,13 +41,14 @@ void PictureCache::remember(const std::string &sha1, const std::optional<image::
 }
 
 void PictureCache::remember_chat_failure(const std::filesystem::path &path) {
+    const auto &key = path.native();
     const auto inserted_at = now();
     std::erase_if(chat_failures, [inserted_at](const auto &entry) { return entry.second <= inserted_at; });
-    if (chat_failures.size() >= 256 && !chat_failures.contains(path)) {
+    if (chat_failures.size() >= 256 && !chat_failures.contains(key)) {
         const auto oldest = std::ranges::min_element(chat_failures, {}, [](const auto &entry) { return entry.second; });
         chat_failures.erase(oldest);
     }
-    chat_failures.insert_or_assign(path, inserted_at + std::chrono::minutes(1));
+    chat_failures.insert_or_assign(key, inserted_at + std::chrono::minutes(1));
 }
 
 Pictures pictures_of(store::Store &store, const std::filesystem::path &data_dir, const std::vector<store::StoredMessage> &rows,
@@ -67,16 +68,17 @@ Pictures pictures_of(store::Store &store, const std::filesystem::path &data_dir,
                 picture = found->second;
             } else {
                 const auto path = data_dir / record.path;
-                // Keep the original spelling for I/O. In particular, symlink/..
-                // must be resolved by the filesystem, not lexical normalization.
-                const auto key = path.is_absolute() ? path : std::filesystem::current_path() / path;
+                // Native string equality preserves UNC, drive-relative and
+                // extended-length separator spellings, as well as symlink/..
+                // semantics. Use the original path for I/O too.
+                const auto &key = path.native();
                 if (const auto failed = cache.chat_failures.find(key); failed != cache.chat_failures.end()) {
                     if (failed->second > cache.now()) continue;
                     cache.chat_failures.erase(failed);
                 }
                 picture = load(path);
                 if (!picture) {
-                    cache.remember_chat_failure(key);
+                    cache.remember_chat_failure(path);
                     continue;
                 }
                 cache.chat_failures.erase(key);

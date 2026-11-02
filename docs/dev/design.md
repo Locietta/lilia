@@ -450,8 +450,10 @@ asks every configured engine and prints what each found.
      distinct file attempts per view. Failed decodes skip only that path;
      another copy with the same hash remains eligible. Handle and message
      views share usable PNG/JPEG previews by hash; WebP and failures never enter
-     the viewer cache. Chat picture failures use absolute path keys that preserve
-     `..` and symlink spelling; I/O always uses the original configured path.
+     the viewer cache. Chat picture failures use the original path's native string
+     as the key, with exact string hashing and equality. UNC, drive-relative,
+     extended-length Windows paths, separator spellings and `..` stay distinct;
+     I/O always uses the original configured path.
      Each failure expires one minute after it is recorded, with at most 256
      entries (earliest deadline evicted first). The clock is read separately for
      each insertion, so slow passes do not shorten later failures' lifetimes.

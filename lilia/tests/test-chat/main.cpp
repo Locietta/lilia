@@ -75,7 +75,8 @@ void test_picture_cache() {
         now += std::chrono::milliseconds(1);
         cache.remember_chat_failure(std::to_string(i));
     }
-    require(cache.chat_failures.size() == 256 && !cache.chat_failures.contains("0"), "chat failures evict the oldest at 256 paths");
+    require(cache.chat_failures.size() == 256 && !cache.chat_failures.contains(std::filesystem::path("0").native()),
+            "chat failures evict the oldest at 256 paths");
     now += std::chrono::minutes(2);
     cache.remember_chat_failure("fresh");
     require(cache.chat_failures.size() == 1, "expired chat failures are removed before insertion");
@@ -101,9 +102,9 @@ void test_picture_failures() {
     chat::PictureCache cache;
     require(chat::pictures_of(*db, dir, rows, cache).empty() && cache.chat_failures.size() == 1,
             "repeated damaged pictures create one path-scoped failure");
-    const auto deadline = cache.chat_failures.at(broken);
+    const auto deadline = cache.chat_failures.at(broken.native());
     std::ofstream(broken, std::ios::binary | std::ios::trunc) << gif;
-    require(chat::pictures_of(*db, dir, rows, cache).empty() && cache.chat_failures.at(broken) == deadline,
+    require(chat::pictures_of(*db, dir, rows, cache).empty() && cache.chat_failures.at(broken.native()) == deadline,
             "later rounds skip the failed path until expiry without extending its TTL");
     std::ofstream(dir / "healthy.gif", std::ios::binary) << gif;
     require(db->add_media({.chat = chat,
@@ -120,8 +121,8 @@ void test_picture_failures() {
             "a failed chat path cannot hide a healthy copy with the same SHA-1");
     require(chat::pictures_of(*db, dir, rows, cache).size() == 3, "successful cross-path previews take precedence over path failures");
     cache.by_sha1.clear();
-    cache.chat_failures.at(broken) = chat::PictureCache::Clock::now() - std::chrono::seconds(1);
-    require(chat::pictures_of(*db, dir, rows, cache).size() == 3 && !cache.chat_failures.contains(broken),
+    cache.chat_failures.at(broken.native()) = chat::PictureCache::Clock::now() - std::chrono::seconds(1);
+    require(chat::pictures_of(*db, dir, rows, cache).size() == 3 && !cache.chat_failures.contains(broken.native()),
             "expiry retries the repaired path and removes its failure without a timing sleep");
 #ifndef _WIN32
     // POSIX resolves the symlink before '..'; lexical normalization would open
@@ -192,15 +193,102 @@ void test_picture_failure_timing() {
     const auto pictures = chat::pictures_of(*db, dir, rows, cache);
     sqlite3_trace_v2(db->database.value, 0, nullptr, nullptr);
     require(pictures.empty() && pass.queries == 257, "production picture pass checks all missing files");
-    require(cache.chat_failures.size() == 256 && !cache.chat_failures.contains(dir / "0") && cache.chat_failures.contains(dir / "256"),
+    require(cache.chat_failures.size() == 256 && !cache.chat_failures.contains((dir / "0").native()) &&
+                cache.chat_failures.contains((dir / "256").native()),
             "production insertion evicts the actual oldest failure and retains the newest");
-    require(cache.chat_failures.at(dir / "1") == started + std::chrono::milliseconds(30'001) + std::chrono::minutes(1) &&
-                cache.chat_failures.at(dir / "256") == now + std::chrono::minutes(1),
+    require(cache.chat_failures.at((dir / "1").native()) == started + std::chrono::milliseconds(30'001) + std::chrono::minutes(1) &&
+                cache.chat_failures.at((dir / "256").native()) == now + std::chrono::minutes(1),
             "failures recorded during a slow production pass each retain a full minute from insertion");
-    require(cache.chat_failures.at(dir / "1") < cache.chat_failures.at(dir / "256"),
+    require(cache.chat_failures.at((dir / "1").native()) < cache.chat_failures.at((dir / "256").native()),
             "production failures have independently sampled deadlines rather than a shared pass timestamp");
     std::filesystem::remove_all(dir);
 }
+
+#ifdef _WIN32
+void test_picture_windows_keys() {
+    chat::PictureCache cache;
+    const std::vector<std::filesystem::path> spellings{
+        LR"(\\server\share\image.gif)", LR"(C:\server\share\image.gif)", LR"(D:relative\image.gif)",  LR"(D:\relative\image.gif)",
+        LR"(C:relative\image.gif)",     LR"(\\?\C:\cache\image.gif)",    LR"(\\?\C:/cache/image.gif)"};
+    for (const auto &path : spellings) cache.remember_chat_failure(path);
+    require(cache.chat_failures.size() == spellings.size(),
+            "UNC, local, cross-drive and extended-length separator spellings have distinct native string keys");
+    for (const auto &path : spellings) {
+        require(cache.chat_failures.contains(path.native()), "the native key is stored verbatim");
+        cache.remember_chat_failure(path);
+    }
+    require(cache.chat_failures.size() == spellings.size(), "the exact same native path deduplicates");
+
+    auto db = store::Store::open_memory();
+    require(db.has_value(), "open Windows path test store");
+    const store::ChatKey chat{.type = "group", .id = k_group};
+    const auto dir = std::filesystem::temp_directory_path() /
+                     std::format("lilia-picture-windows-{}", chat::PictureCache::Clock::now().time_since_epoch().count());
+    std::filesystem::create_directories(dir);
+    auto local = dir / "image.gif";
+    local.make_preferred();
+    const auto gif = *net::base64_decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==");
+    std::ofstream(local, std::ios::binary) << gif;
+    // Only drive-rooted temp directories can form this UNC/local collision.
+    if (local.root_name().native().size() == 2 && local.root_name().native()[1] == L':') {
+        const std::filesystem::path unc(L"\\" + local.native().substr(2));
+        const std::filesystem::path cross_drive(local.root_name() == L"D:" ? LR"(C:relative\image.gif)" : LR"(D:relative\image.gif)");
+        chat::PictureCache paths;
+        // Seed failed spellings so this test never accesses a network share or
+        // needs to create a file on another drive.
+        paths.remember_chat_failure(unc);
+        paths.remember_chat_failure(cross_drive);
+        require(db->add_message({.chat = chat, .message_id = 1, .text = "[图片]"}).has_value(), "store Windows path message");
+        const std::vector<std::filesystem::path> candidates{unc, cross_drive, local};
+        for (usize index = 0; index < candidates.size(); ++index)
+            require(db->add_media({.chat = chat,
+                                   .message_id = 1,
+                                   .segment_index = static_cast<i64>(index),
+                                   .kind = "image",
+                                   .status = "stored",
+                                   .sha1 = "windows-copy",
+                                   .path = candidates[index].string()})
+                        .has_value(),
+                    "store UNC, cross-drive and local candidates");
+        const auto row = **db->message(chat, 1);
+        const auto shown = chat::pictures_of(*db, {}, {row}, paths);
+        require(shown.contains(row.row_id) && shown.at(row.row_id).parts.size() == 1 && paths.chat_failures.size() == 2 &&
+                    paths.chat_failures.contains(unc.native()) && paths.chat_failures.contains(cross_drive.native()),
+                "production lookup deduplicates original UNC/cross-drive keys without suppressing the healthy local copy");
+
+        const std::filesystem::path extended(L"\\\\?\\" + local.native());
+        auto slash_native = extended.native();
+        slash_native[slash_native.find_last_of(L'\\')] = L'/';
+        const std::filesystem::path slash(slash_native);
+        if (std::ifstream(extended, std::ios::binary).is_open() && !std::ifstream(slash, std::ios::binary).is_open()) {
+            require(db->add_message({.chat = chat, .message_id = 2, .text = "[图片]"}).has_value(), "store extended path message");
+            const std::vector<std::filesystem::path> variants{slash, extended};
+            for (usize index = 0; index < variants.size(); ++index)
+                require(db->add_media({.chat = chat,
+                                       .message_id = 2,
+                                       .segment_index = static_cast<i64>(index),
+                                       .kind = "image",
+                                       .status = "stored",
+                                       .sha1 = "extended-copy",
+                                       .path = variants[index].string()})
+                            .has_value(),
+                        "store extended-length separator variants");
+            const auto extended_row = **db->message(chat, 2);
+            chat::PictureCache extended_cache;
+            const auto extended_shown = chat::pictures_of(*db, {}, {extended_row}, extended_cache);
+            require(extended_shown.contains(extended_row.row_id) && extended_shown.at(extended_row.row_id).parts.size() == 1 &&
+                        extended_cache.chat_failures.contains(slash.native()) && !extended_cache.chat_failures.contains(extended.native()),
+                    "a failed extended-length slash spelling cannot suppress the healthy backslash spelling");
+        } else {
+            std::fputs("SKIP: filesystem does not distinguish extended-length slash/backslash I/O; native key assertions still ran.\n",
+                       stderr);
+        }
+    } else {
+        std::fputs("SKIP: temporary directory is not drive-rooted; native Windows key assertions still ran.\n", stderr);
+    }
+    std::filesystem::remove_all(dir);
+}
+#endif
 
 void test_triggers() {
     ChatConfig config{.groups = {k_group}, .private_users = {30003}, .aliases = {"Lilia", "莉莉娅"}};
@@ -946,6 +1034,9 @@ int main() {
         test_picture_cache();
         test_picture_failures();
         test_picture_failure_timing();
+#ifdef _WIN32
+        test_picture_windows_keys();
+#endif
         test_triggers();
         test_planner();
         test_addressee();
