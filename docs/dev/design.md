@@ -443,7 +443,10 @@ asks every configured engine and prints what each found.
      re-encodes decoded pixels as PNG when transparent and JPEG otherwise;
      uncertain original bytes never reach the model. Message candidates are
      deduplicated by hash/path, with at most three distinct file attempts per
-     view and a separate validated preview cache by hash (up to 256 entries).
+     view. Handle and message views share the validated preview cache by hash;
+     it and the chat preview cache share a 64 MiB byte budget and 256-entry
+     limit, clearing together when either limit would be exceeded. Unopened
+     archive candidates remain eligible after the wait.
      If none is usable, pending archiving gets up to 500 ms before rows are
      reread, including when an earlier sticker row already failed.
      `image::for_model(bytes, max_side, max_bytes, validate_small, max_pixels)`
@@ -452,6 +455,9 @@ asks every configured engine and prints what each found.
      `Collector::describe`) use `false, max_pixels` after the size limits.
      The default is `image::default_max_pixels` (40 Mi pixels, summed across
      GIF canvas frames); both validation and contact sheets use that budget.
+     GIFs also have a 4096-frame work cap, checked during the block walk before
+     decoding. Still GIF validation restores the logical background outside a
+     partial first frame, including transparent canvases.
    - Learn stickers from every group the account is in (`sticker/`): the
      image (deduplicated by hash), a vision model's description and tags;
      every sticker tagged as usable is registered.

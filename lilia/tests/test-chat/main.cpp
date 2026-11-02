@@ -13,6 +13,7 @@
 #include <lilia/chat/context.h>
 #include <lilia/chat/delivery.h>
 #include <lilia/chat/flow.h>
+#include <lilia/chat/pictures.h>
 #include <lilia/chat/session.h>
 #include <lilia/chat/tools/registry.h>
 #include <lilia/chat/trigger.h>
@@ -40,6 +41,19 @@ onebot::MessageEvent group_message(onebot::Message message, i64 user = 20002) {
         .sender = {.user_id = user, .nickname = "魔王"},
         .message = std::move(message),
     };
+}
+
+void test_picture_cache() {
+    chat::PictureCache cache;
+    image::Picture preview{.media_type = "image/png", .bytes = std::string(4 * 1024 * 1024, 'x')};
+    for (int i = 0; i < 16; ++i) cache.remember(std::to_string(i), preview, i % 2 == 0);
+    require(cache.by_sha1.size() + cache.validated_by_sha1.size() == 16, "cache retains 64 MiB across both preview kinds");
+    cache.remember("overflow", preview, true);
+    require(cache.by_sha1.empty() && cache.validated_by_sha1.size() == 1, "cache clears both kinds when the byte budget is exceeded");
+    cache.remember("chat", preview);
+    require(cache.by_sha1.contains("chat") && cache.validated_by_sha1.contains("overflow"), "chat previews still cache after clearing");
+    for (int i = 0; i < 256; ++i) cache.remember(std::to_string(i), std::nullopt, true);
+    require(cache.by_sha1.size() + cache.validated_by_sha1.size() <= 256, "negative entries obey the shared count cap");
 }
 
 void test_triggers() {
@@ -783,6 +797,7 @@ lighter::Task<> test_memory_id_labels() {
 
 int main() {
     try {
+        test_picture_cache();
         test_triggers();
         test_planner();
         test_addressee();

@@ -663,6 +663,8 @@ Task<> test_view_sticker() {
     require(empty_both.extra.empty() && empty_both.receipt.contains("只能填一个"), "an empty supplied string cannot bypass exclusivity");
     const auto nullable = co_await view(std::format(R"({{"sticker":null,"message":"#{}"}})", row));
     require(!nullable.extra.empty(), "null is an absent argument");
+    // This synthetic fixture uses different bytes for the same hash across paths.
+    h.responder->picture_cache.validated_by_sha1.clear();
     const auto shown = co_await view(std::format(R"({{"sticker":"s{}"}})", id));
     require(shown.extra.size() == 4 &&
                 std::get<provider::TextPart>(shown.extra[1]).text == "（这是动图，共 2 帧，已取帧拼成一张图，按从左到右、从上到下排列）" &&
@@ -676,6 +678,16 @@ Task<> test_view_sticker() {
                 std::get<provider::TextPart>(parts[parts.size() - 2]).text.contains("以上是表情画面") &&
                 !std::get<provider::TextPart>(parts.back()).cache,
             "the closing text marks the stable history cache breakpoint before the changing tail");
+    require(h.responder->picture_cache.validated_by_sha1.contains("view"), "handle previews populate the shared hash cache");
+    std::ofstream(dir / "a.gif", std::ios::binary | std::ios::trunc) << "invalid";
+    const auto reused_handle = co_await view(std::format(R"({{"sticker":"s{}"}})", id));
+    require(reused_handle.extra.size() == 4, "handle preview reuses validated pixels without rereading the file");
+    const auto reused_message = co_await view(std::format(R"({{"message":"#{}"}})", row));
+    require(reused_message.extra.size() == 4 &&
+                std::get<provider::ImagePart>(reused_message.extra[2]).data == std::get<provider::ImagePart>(shown.extra[2]).data,
+            "message views reuse the same validated SHA-1 entry as handle views");
+    std::ofstream(dir / "a.gif", std::ios::binary | std::ios::trunc) << gif;
+    h.responder->picture_cache.validated_by_sha1.clear();
     for (const auto message : {std::format("#{}", row), std::to_string(row)}) {
         const auto archived = co_await view(std::format(R"({{"message":"{}"}})", message));
         require(archived.extra.size() == 3 && std::holds_alternative<provider::ImagePart>(archived.extra[1]) &&
@@ -821,10 +833,40 @@ Task<> test_view_sticker() {
     archiver.pending.at({k_chat.type, k_chat.id, 4})->set();
     co_await view_done.wait();
     require(settled && settled->extra.size() == 3, "the message viewer waits for a pending archive even outside a realtime turn");
+    // Preserve coverage of a failed row followed by a pending distinct sticker.
+    std::ignore = h.say(10, 20001, "小明", {onebot::text_segment("部分失败归档")});
+    rows = *h.store.recent_messages(k_chat, 20);
+    const auto failed_row = std::ranges::find(rows, i64{10}, &store::StoredMessage::message_id)->row_id;
+    std::ignore = h.store.add_media({.chat = k_chat, .message_id = 10, .segment_index = 0, .kind = "sticker", .status = "failed"});
+    archiver.track(k_chat, 10);
+    std::optional<chat::Step> failed_partial;
+    lighter::Event failed_done;
+    const auto failed_view = [&]() -> Task<> {
+        failed_partial = co_await view(std::format(R"({{"message":"#{}"}})", failed_row));
+        failed_done.set();
+    };
+    tasks.spawn(failed_view());
+    require(!failed_partial, "a failed first archive row still waits for the pending second sticker");
+    std::ignore = h.store.add_media({.chat = k_chat,
+                                     .message_id = 10,
+                                     .segment_index = 1,
+                                     .kind = "sticker",
+                                     .status = "stored",
+                                     .sha1 = "failed-partial-valid",
+                                     .path = "b.gif"});
+    archiver.pending.at({k_chat.type, k_chat.id, 10})->set();
+    co_await failed_done.wait();
+    require(failed_partial && failed_partial->extra.size() == 3, "failed partial archive is reread after a distinct sticker arrives");
     std::ignore = h.say(8, 20001, "小明", {onebot::text_segment("部分归档")});
     rows = *h.store.recent_messages(k_chat, 20);
     const auto partial_row = std::ranges::find(rows, i64{8}, &store::StoredMessage::message_id)->row_id;
-    std::ignore = h.store.add_media({.chat = k_chat, .message_id = 8, .segment_index = 0, .kind = "sticker", .status = "failed"});
+    std::ignore = h.store.add_media({.chat = k_chat,
+                                     .message_id = 8,
+                                     .segment_index = 0,
+                                     .kind = "sticker",
+                                     .status = "stored",
+                                     .sha1 = "partial-valid",
+                                     .path = "restored.gif"});
     archiver.track(k_chat, 8);
     std::optional<chat::Step> partial;
     lighter::Event partial_done;
@@ -833,14 +875,15 @@ Task<> test_view_sticker() {
         partial_done.set();
     };
     tasks.spawn(partial_view());
-    require(!partial, "a failed first archive row still waits for the pending second sticker");
+    require(!partial, "a missing content-addressed file waits for the pending second occurrence");
+    std::ofstream(dir / "restored.gif", std::ios::binary) << *net::base64_decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==");
     std::ignore = h.store.add_media({.chat = k_chat,
                                      .message_id = 8,
                                      .segment_index = 1,
                                      .kind = "sticker",
                                      .status = "stored",
                                      .sha1 = "partial-valid",
-                                     .path = "b.gif"});
+                                     .path = "restored.gif"});
     archiver.pending.at({k_chat.type, k_chat.id, 8})->set();
     co_await partial_done.wait();
     require(partial && partial->extra.size() == 3, "partial archive is reread after the second sticker arrives");
@@ -860,6 +903,7 @@ Task<> test_view_sticker() {
         require(n < 2 ? !step.extra.empty() : (step.extra.empty() && step.receipt.contains("已经用过 2 次")),
                 "dispatcher enforces two views per turn");
     }
+    h.responder->picture_cache.validated_by_sha1.clear();
     std::ofstream(dir / "a.gif", std::ios::binary | std::ios::trunc) << "not an image";
     const auto unsupported = co_await view(std::format(R"({{"sticker":"s{}"}})", id));
     require(unsupported.extra.empty() && unsupported.receipt.contains("格式/大小不支持"), "unsupported file is text only");

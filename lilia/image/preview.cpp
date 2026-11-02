@@ -110,7 +110,7 @@ std::optional<GifInfo> gif_info(std::string_view bytes, u64 pixels_per_frame, u6
             // A transparent index equal to the background means the screen
             // starts transparent, not with the palette colour.
             if (info.frames.front().control.transparent && info.frames.front().control.transparent_index == background_index)
-                info.background[3] = 0;
+                info.background = {};
             return info;
         }
         if (tag == 0x21) {
@@ -137,7 +137,7 @@ std::optional<GifInfo> gif_info(std::string_view bytes, u64 pixels_per_frame, u6
             const u8 local_flags = byte(at + 8);
             at += 9;
             const usize count = info.frames.size() + 1;
-            if (count > 1 && pixels_per_frame > max_pixels / count) return std::nullopt;
+            if (count > 4096 || (count > 1 && pixels_per_frame > max_pixels / count)) return std::nullopt;
             if ((local_flags & 0x80) && !skip(3 * (usize{2} << (local_flags & 7)))) return std::nullopt;
             if (!skip(1) || !skip_blocks()) return std::nullopt;
             frame.end = at;
@@ -292,9 +292,27 @@ std::optional<Picture> for_model(std::string_view bytes, u32 max_side, usize max
 
     if (gif && gif->frames.size() > 1) return gif_contact_sheet(bytes.substr(0, static_cast<usize>(size)), *gif, width, height, max_side);
 
+    // Start the independent still decode transparent, then restore the logical
+    // background outside its image rectangle ourselves (as for animations).
+    std::string still;
+    if (gif) {
+        still = bytes.substr(0, static_cast<usize>(size));
+        still[11] = 0;
+        data = reinterpret_cast<const stbi_uc *>(still.data());
+    }
     std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> rgba(stbi_load_from_memory(data, size, &width, &height, &channels, 4),
                                                               &stbi_image_free);
     if (!rgba) return std::nullopt;
+    if (gif) {
+        const auto &frame = gif->frames.front();
+        if (frame.left + frame.width > width || frame.top + frame.height > height) return std::nullopt;
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                if (x < frame.left || x >= frame.left + frame.width || y < frame.top || y >= frame.top + frame.height)
+                    std::copy_n(gif->background.data(), 4, rgba.get() + (static_cast<usize>(y) * width + x) * 4);
+            }
+        }
+    }
     const usize pixels = static_cast<usize>(width) * static_cast<usize>(height);
     if (validate_small) {
         bool alpha = false;

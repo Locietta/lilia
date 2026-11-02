@@ -782,7 +782,6 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
         .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
             const auto unavailable = [] { return Step{.receipt = "这枚表情的图现在看不了（文件缺失或格式/大小不支持）"}; };
             std::optional<store::Sticker> chosen;
-            std::optional<std::string> bytes;
             std::optional<image::Picture> picture;
             std::string prefix;
             std::string label;
@@ -808,7 +807,17 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                 chosen = **found;
                 if (chosen->status == "rejected") co_return Step{.receipt = "这张表情包被筛掉了（不适合发），不查看。"};
                 if (!ctx.responder->stickers) co_return unavailable();
-                bytes = ctx.responder->stickers->read(*chosen);
+                auto &cache = ctx.responder->picture_cache;
+                const auto cached = cache.validated_by_sha1.find(chosen->sha1);
+                if (cached != cache.validated_by_sha1.end()) {
+                    picture = cached->second;
+                } else {
+                    const auto bytes = ctx.responder->stickers->read(*chosen);
+                    if (bytes) {
+                        picture = image::for_model(*bytes, 1024, 400 * 1024, true);
+                        cache.remember(chosen->sha1, picture, true);
+                    }
+                }
                 label = sticker::handle(*chosen) + " 的画面：";
             } else {
                 const auto *row = find_target(message, ctx.rows);
@@ -830,8 +839,6 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                             continue;
                         }
                         if (std::ranges::contains(seen_hashes, record.sha1) || std::ranges::contains(seen_paths, record.path)) continue;
-                        seen_hashes.push_back(record.sha1);
-                        seen_paths.push_back(record.path);
                         reason = "文件缺失或格式/大小不支持";
                         auto found = ctx.responder->store.sticker_by_hash(record.sha1);
                         if (!found) continue;
@@ -846,19 +853,22 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                         auto cached = cache.find(record.sha1);
                         if (cached != cache.end()) {
                             picture = cached->second;
+                            seen_hashes.push_back(record.sha1);
+                            seen_paths.push_back(record.path);
                         } else {
                             if (attempts == 3) {
                                 reason = "已达到本次查看的候选检查上限";
                                 continue;
                             }
-                            ++attempts;
                             std::ifstream file(path, std::ios::binary);
                             if (!file) continue;
+                            ++attempts;
+                            seen_hashes.push_back(record.sha1);
+                            seen_paths.push_back(record.path);
                             std::ostringstream buffer;
                             buffer << file.rdbuf();
                             picture = image::for_model(buffer.str(), 1024, 400 * 1024, true);
-                            if (cache.size() >= 256) cache.clear();
-                            cache.emplace(record.sha1, picture);
+                            ctx.responder->picture_cache.remember(record.sha1, picture, true);
                         }
                         if (!picture) continue;
                         if (picture->media_type == "image/webp") {
@@ -883,7 +893,6 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                 prefix = std::format("#{} 的表情 ", row->row_id);
                 label = std::format("#{} 的表情画面：", row->row_id);
             }
-            if (!picture && bytes) picture = image::for_model(*bytes, 1024, 400 * 1024, true);
             if (!picture) co_return unavailable();
             if (picture->media_type == "image/webp")
                 co_return Step{.receipt = "这是 WebP 表情；当前查看工具只支持 GIF/PNG/JPEG，WebP 看不了。"};

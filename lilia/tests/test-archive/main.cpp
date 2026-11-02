@@ -1,4 +1,15 @@
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
+#include <cstring>
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -129,6 +140,35 @@ std::optional<std::pair<int, int>> jpeg_size(std::string_view bytes) {
     return std::nullopt;
 }
 
+/// End the supplied bytes exactly at a no-access page: an unchecked palette
+/// lookup must fault even without ASan (ordinary strings have spare capacity).
+void check_guarded_palette(std::string_view bytes) {
+#ifdef _WIN32
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    const usize page = info.dwPageSize;
+    auto *memory = static_cast<char *>(VirtualAlloc(nullptr, page * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    require(memory != nullptr, "allocate guarded GIF");
+    DWORD old = 0;
+    require(VirtualProtect(memory + page, page, PAGE_NOACCESS, &old), "protect GIF guard page");
+#else
+    const usize page = static_cast<usize>(sysconf(_SC_PAGESIZE));
+    auto *memory = static_cast<char *>(mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(memory != MAP_FAILED, "allocate guarded GIF");
+    require(mprotect(memory + page, page, PROT_NONE) == 0, "protect GIF guard page");
+#endif
+    require(bytes.size() < page, "fixture fits guarded page");
+    auto *start = memory + page - bytes.size();
+    std::memcpy(start, bytes.data(), bytes.size());
+    const auto result = image::for_model(std::string_view(start, bytes.size()), 1024, 400 * 1024, true);
+#ifdef _WIN32
+    VirtualFree(memory, 0, MEM_RELEASE);
+#else
+    munmap(memory, page * 2);
+#endif
+    require(!result, "truncated palette is rejected at a guard page");
+}
+
 void test_preview() {
     std::array<Rgb, 256> palette{};
     for (int i = 0; i < 256; ++i) palette[static_cast<usize>(i)] = {static_cast<u8>(i), static_cast<u8>(255 - i), static_cast<u8>(i * 7)};
@@ -140,6 +180,25 @@ void test_preview() {
     truncated_palette[11] = static_cast<char>(255);
     require(!image::for_model(truncated_palette, 1024, 400 * 1024, true),
             "a truncated global palette is rejected before its background is read");
+    for (const auto flags : {0x80, 0x87}) {
+        for (const auto background : {1, 255}) {
+            auto truncated = truncated_palette;
+            truncated[10] = static_cast<char>(flags);
+            truncated[11] = static_cast<char>(background);
+            check_guarded_palette(truncated);
+            if (flags == 0x80 && background == 255) {
+                truncated.append(6, '\0'); // A complete two-colour table with an invalid background index.
+                check_guarded_palette(truncated);
+            }
+        }
+    }
+    auto local = make_gif(1, 1, std::vector<GifFrame>{{.pixels = {1}, .local_palette = true}}, palette);
+    // Header + global table + GCE + descriptor, but no local table.
+    local.resize(13 + 768 + 8 + 10);
+    for (const auto background : {1, 255}) {
+        local[11] = static_cast<char>(background);
+        check_guarded_palette(local);
+    }
     require(!image::for_model(small, 1024, 400 * 1024, true, 1), "validation uses the explicit fifth-argument pixel budget");
     const auto validated = image::for_model(small, 1024, 400 * 1024, true);
     require(validated && validated->media_type == "image/jpeg" && validated->bytes != small, "viewer re-encodes small opaque images");
@@ -158,6 +217,27 @@ void test_preview() {
     auto alpha_gif = make_gif(1, 1, std::vector<GifFrame>{{.pixels = {0}, .transparent = true}}, palette);
     const auto alpha = image::for_model(alpha_gif, 1024, 400 * 1024, true);
     require(alpha && alpha->media_type == "image/png", "viewer preserves alpha in PNG");
+    auto partial_still =
+        make_gif(2, 1, std::vector<GifFrame>{{.pixels = {10}, .transparent = true, .transparent_index = 20, .width = 1}}, palette);
+    partial_still[11] = 20;
+    const auto partial_clean = image::for_model(partial_still, 1024, 400 * 1024, true);
+    const auto coalesced =
+        image::for_model(make_gif(2, 1, std::vector<GifFrame>{{.pixels = {10, 20}, .transparent = true, .transparent_index = 20}}, palette),
+                         1024, 400 * 1024, true);
+    require(partial_clean && coalesced && partial_clean->media_type == "image/png" && partial_clean->bytes == coalesced->bytes,
+            "a partial still GIF preserves its transparent canvas like a coalesced decode");
+    auto million = *net::base64_decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==");
+    // Complete three-bit clear/pixel/end codes: 4, 1, 5 -> 0x4c, 0x01.
+    // Each valid frame block is 15 bytes, so the source is about 15 MB.
+    auto block = million.substr(19, 10);
+    block.append("\x02\x02\x4c\x01\x00", 5);
+    million.resize(19);
+    million.reserve(19 + 1'000'000 * block.size() + 1);
+    for (int i = 0; i < 1'000'000; ++i) million += block;
+    million += ';';
+    const auto started = std::chrono::steady_clock::now();
+    require(!image::for_model(million, 1024, 400 * 1024, true), "one million tiny frames exceed the work cap");
+    require(std::chrono::steady_clock::now() - started < std::chrono::milliseconds(200), "tiny-frame rejection fails fast");
     const auto wide = make_gif(2400, 30, std::vector<u8>(2400 * 30, 7), palette);
     const auto scaled = image::for_model(wide);
     require(scaled && scaled->media_type == "image/jpeg" && !scaled->animated && scaled->frame_count == 1 &&

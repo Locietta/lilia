@@ -35,7 +35,8 @@ std::string animation_note(const Picture &picture, bool tagging = false);
 /// decode.
 /// `validate_small` returns a clean encoding of decoded pixels (PNG for alpha,
 /// JPEG otherwise), including small pictures. `max_pixels` bounds decoded
-/// pixels, counted across all canvas frames for animations.
+/// pixels, counted across all canvas frames for animations. GIFs with more
+/// than 4096 frames are rejected before decoding regardless of canvas size.
 std::optional<Picture> for_model(std::string_view bytes, u32 max_side = 1024, usize max_bytes = 400 * 1024, bool validate_small = false,
                                  u64 max_pixels = default_max_pixels);
 
