@@ -433,22 +433,34 @@ void test_preview() {
     require(nonzero_sheet && nonzero_expected && nonzero_sheet->bytes == nonzero_expected->bytes,
             "the graphic control extension selects the transparent palette index");
 
-    // A partial first frame starts on the opaque logical background, but the
-    // standalone stb decode must not paint that background itself.
-    auto red_with_patch = red;
+    // A transparent partial first frame starts transparent even when its
+    // transparent index (0) differs from the red logical background (10).
+    std::vector<u8> white_with_patch(canvas_side * canvas_side, 255);
     for (int y = 8; y < 24; ++y) {
-        for (int x = 8; x < 16; ++x) red_with_patch[static_cast<usize>(y) * canvas_side + x] = 20;
+        for (int x = 8; x < 16; ++x) white_with_patch[static_cast<usize>(y) * canvas_side + x] = 20;
     }
     const std::vector<GifFrame> partial_first{
         {.pixels = patch, .transparent = true, .left = 8, .top = 8, .width = rect_side, .height = rect_side},
         {.pixels = invisible, .transparent = true}};
     auto background_gif = make_gif(canvas_side, canvas_side, partial_first, palette);
     background_gif[11] = 10;
-    const std::vector<GifFrame> background_reference(2, GifFrame{.pixels = red_with_patch});
+    const std::vector<GifFrame> background_reference(2, GifFrame{.pixels = white_with_patch});
     const auto background_sheet = image::for_model(background_gif);
     const auto background_expected = image::for_model(make_gif(canvas_side, canvas_side, background_reference, palette));
     require(background_sheet && background_expected && background_sheet->bytes == background_expected->bytes,
-            "a partial first frame starts on the opaque logical background");
+            "a transparent partial first frame flattens its surroundings and transparent pixels to white");
+
+    // The same policy applies to transparent pixels inside a full-canvas
+    // first frame, rather than only to the area outside a partial rectangle.
+    auto full_first = white_with_patch;
+    std::replace(full_first.begin(), full_first.end(), u8{255}, u8{0});
+    const std::vector<GifFrame> transparent_first{{.pixels = full_first, .transparent = true, .transparent_index = 0},
+                                                  {.pixels = invisible, .transparent = true}};
+    auto red_background_gif = make_gif(canvas_side, canvas_side, transparent_first, palette);
+    red_background_gif[11] = 10;
+    const auto red_background_sheet = image::for_model(red_background_gif);
+    require(red_background_sheet && background_expected && red_background_sheet->bytes == background_expected->bytes,
+            "background index 10 does not fill transparent index 0 in the first frame");
 
     // Disposal follows the disposed frame's transparency, even when it
     // differs from the first frame. Transparent disposal flattens to white;

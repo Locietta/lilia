@@ -185,7 +185,7 @@ std::optional<Picture> gif_contact_sheet(std::string_view bytes, const GifInfo &
     auto initial_background = gif.background;
     // The first frame controls only the initial canvas transparency.
     const auto &first = gif.frames.front().control;
-    if (first.transparent && first.transparent_index == static_cast<u8>(bytes[11])) initial_background[3] = 0;
+    if (first.transparent) initial_background[3] = 0;
     for (usize i = 0; i < pixels; ++i) std::copy_n(initial_background.data(), 4, canvas.data() + i * 4);
     std::vector<u8> previous;
 
