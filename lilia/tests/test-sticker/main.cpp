@@ -121,6 +121,26 @@ void test_usage_store() {
     require(forgotten.has_value() && *forgotten == 1 && db->sticker_evidence(*id, 10)->size() == 2, "forget a group");
     require(db->describe_sticker(*id, "x", "y", "rejected").has_value() && db->sticker_evidence(*id, 10)->empty(),
             "a rejected sticker loses its snippets");
+
+    // Test evidence window isolation when retention limit > 24 (e.g. 48)
+    auto id2 = db->add_sticker({.sha1 = "u2", .path = "stickers/u2.png", .media_type = "image/png", .tags = "猫2", .status = "registered"});
+    require(id2.has_value(), "add id2");
+    for (int i = 0; i < 10; ++i) {
+        std::ignore = db->add_sticker_evidence(*id2, {.type = "group", .id = 1}, "old_" + std::to_string(i), false, 200 + i, 50);
+    }
+    require(db->edit_sticker(*id2, "人工标签", "人工描述").has_value(), "edit id2");
+    for (int i = 0; i < 24; ++i) {
+        std::ignore = db->add_sticker_evidence(*id2, {.type = "group", .id = 1}, "new_" + std::to_string(i), false, 300 + i, 50);
+    }
+    auto s2 = **db->sticker_by_id(*id2);
+    require(s2.usage_count == 34 && s2.usage_inferred_count == 10, "34 total, 24 fresh");
+    const usize fresh_count = static_cast<usize>(s2.usage_count - s2.usage_inferred_count);
+    const usize eval_limit = std::min(fresh_count, usize{48});
+    auto isolated = db->sticker_evidence(*id2, eval_limit);
+    require(isolated.has_value() && isolated->size() == 24, "reads exactly 24 fresh snippets despite limit 48");
+    for (const auto &item : *isolated) {
+        require(item.snippet.starts_with("new_"), "no pre-correction snippets leaked into fresh window");
+    }
 }
 
 onebot::MessageEvent group_message(i64 group, i64 user, std::string name, onebot::Message message) {

@@ -342,7 +342,11 @@ void Collector::consider_inference(const store::Sticker &sticker) {
 }
 
 Task<> Collector::infer_usage(store::Sticker sticker) {
-    auto evidence = store.sticker_evidence(sticker.id, std::max<usize>(config.usage_evidence, 1));
+    const bool edited = sticker.modified_by == "USER" || sticker.modified_by == "MODEL";
+    const usize fresh =
+        edited ? static_cast<usize>(std::max<i64>(0, sticker.usage_count - sticker.usage_inferred_count)) : config.usage_evidence;
+    const usize limit = std::min(fresh, std::max<usize>(config.usage_evidence, 1));
+    auto evidence = store.sticker_evidence(sticker.id, limit);
     if (evidence.has_error() || evidence->empty() || !helper) {
         inferring.erase(sticker.id);
         co_return;
