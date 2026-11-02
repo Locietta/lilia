@@ -10,6 +10,8 @@
 #include <variant>
 #include <vector>
 
+#include <sqlite3.h>
+
 #include <lighter/async/io/loop.h>
 #include <lighter/async/runtime/task_group.h>
 
@@ -686,7 +688,22 @@ Task<> test_view_sticker() {
     require(reused_message.extra.size() == 4 &&
                 std::get<provider::ImagePart>(reused_message.extra[2]).data == std::get<provider::ImagePart>(shown.extra[2]).data,
             "message views reuse the same validated SHA-1 entry as handle views");
+    h.responder->picture_cache.validated_by_sha1.clear();
+    const auto damaged_handle = co_await view(std::format(R"({{"sticker":"s{}"}})", id));
+    require(damaged_handle.extra.empty() && !h.responder->picture_cache.validated_by_sha1.contains("view"),
+            "a damaged handle file does not cache a shared failure");
+    const auto healthy_archive = co_await view(std::format(R"({{"message":"#{}"}})", row));
+    require(healthy_archive.extra.size() == 3, "a damaged collection copy cannot hide a healthy archive with the same SHA-1");
     std::ofstream(dir / "a.gif", std::ios::binary | std::ios::trunc) << gif;
+    h.responder->picture_cache.validated_by_sha1.clear();
+    std::ofstream(dir / "b.gif", std::ios::binary | std::ios::trunc) << "invalid";
+    const auto damaged_archive = co_await view(std::format(R"({{"message":"#{}"}})", row));
+    require(damaged_archive.extra.empty() && !h.responder->picture_cache.validated_by_sha1.contains("view"),
+            "a damaged archive does not cache a shared failure");
+    const auto healthy_handle = co_await view(std::format(R"({{"sticker":"s{}"}})", id));
+    require(healthy_handle.extra.size() == 4, "a damaged archive cannot hide a healthy collection copy with the same SHA-1");
+    std::ofstream(dir / "b.gif", std::ios::binary | std::ios::trunc)
+        << *net::base64_decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==");
     h.responder->picture_cache.validated_by_sha1.clear();
     for (const auto message : {std::format("#{}", row), std::to_string(row)}) {
         const auto archived = co_await view(std::format(R"({{"message":"{}"}})", message));
@@ -760,9 +777,40 @@ Task<> test_view_sticker() {
                                      .sha1 = "duplicate-valid",
                                      .path = "b.gif"});
     const auto duplicate_view = co_await view(std::format(R"({{"message":"#{}"}})", duplicate_row));
-    require(duplicate_view.extra.size() == 3 && h.responder->picture_cache.validated_by_sha1.contains("broken") &&
+    require(duplicate_view.extra.size() == 3 && !h.responder->picture_cache.validated_by_sha1.contains("broken") &&
                 h.responder->picture_cache.validated_by_sha1.contains("duplicate-valid"),
-            "five duplicate invalid references leave budget for the next distinct candidate and cache both outcomes");
+            "five duplicate invalid references leave budget for the next distinct candidate and cache only the success");
+    // A different path with the same hash must still be tried in this view.
+    std::ignore = h.store.add_media(
+        {.chat = k_chat, .message_id = 5, .segment_index = 5, .kind = "sticker", .status = "stored", .sha1 = "broken", .path = "b.gif"});
+    const auto healthy_duplicate = co_await view(std::format(R"({{"message":"#{}"}})", duplicate_row));
+    require(healthy_duplicate.extra.size() == 3 && h.responder->picture_cache.validated_by_sha1.contains("broken"),
+            "a damaged path cannot hide a healthy path with the same SHA-1 within one view");
+    // Count real database lookups, without adding production instrumentation.
+    usize candidate_checks = 0;
+    const auto count_candidates = [](unsigned, void *context, void *statement, void *) -> int {
+        const std::string_view sql = sqlite3_sql(static_cast<sqlite3_stmt *>(statement));
+        if (sql.contains("FROM stickers WHERE sha1")) ++*static_cast<usize *>(context);
+        return 0;
+    };
+    std::ignore = h.say(11, 20001, "小明", {onebot::text_segment("缺失和拒绝的重复表情")});
+    rows = *h.store.recent_messages(k_chat, 20);
+    const auto missing_row = std::ranges::find(rows, i64{11}, &store::StoredMessage::message_id)->row_id;
+    for (i64 index = 0; index < 10; ++index) {
+        const bool missing = index < 5;
+        std::ignore = h.store.add_media({.chat = k_chat,
+                                         .message_id = 11,
+                                         .segment_index = index,
+                                         .kind = "sticker",
+                                         .status = "stored",
+                                         .sha1 = missing ? "missing-copy" : "rejected",
+                                         .path = missing ? "missing.gif" : "a.gif"});
+    }
+    sqlite3_trace_v2(h.store.database.value, SQLITE_TRACE_STMT, count_candidates, &candidate_checks);
+    const auto missing_duplicates = co_await view(std::format(R"({{"message":"#{}"}})", missing_row));
+    sqlite3_trace_v2(h.store.database.value, 0, nullptr, nullptr);
+    require(missing_duplicates.extra.empty() && missing_duplicates.receipt.contains("10 个表情") && candidate_checks == 2,
+            "missing and rejected duplicate candidates each perform one database lookup per pass");
     for (const auto first : {"rejected", "oversized"}) {
         auto huge = *net::base64_decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==");
         huge[6] = huge[8] = 0;
@@ -867,6 +915,13 @@ Task<> test_view_sticker() {
                                      .status = "stored",
                                      .sha1 = "partial-valid",
                                      .path = "restored.gif"});
+    std::ignore = h.store.add_media({.chat = k_chat,
+                                     .message_id = 8,
+                                     .segment_index = 1,
+                                     .kind = "sticker",
+                                     .status = "stored",
+                                     .sha1 = "partial-valid",
+                                     .path = "restored.gif"});
     archiver.track(k_chat, 8);
     std::optional<chat::Step> partial;
     lighter::Event partial_done;
@@ -874,8 +929,11 @@ Task<> test_view_sticker() {
         partial = co_await view(std::format(R"({{"message":"#{}"}})", partial_row));
         partial_done.set();
     };
+    candidate_checks = 0;
+    sqlite3_trace_v2(h.store.database.value, SQLITE_TRACE_STMT, count_candidates, &candidate_checks);
     tasks.spawn(partial_view());
     require(!partial, "a missing content-addressed file waits for the pending second occurrence");
+    require(candidate_checks == 1, "duplicate unopened candidates are checked only once before waiting");
     std::ofstream(dir / "restored.gif", std::ios::binary) << *net::base64_decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==");
     std::ignore = h.store.add_media({.chat = k_chat,
                                      .message_id = 8,
@@ -886,7 +944,9 @@ Task<> test_view_sticker() {
                                      .path = "restored.gif"});
     archiver.pending.at({k_chat.type, k_chat.id, 8})->set();
     co_await partial_done.wait();
+    sqlite3_trace_v2(h.store.database.value, 0, nullptr, nullptr);
     require(partial && partial->extra.size() == 3, "partial archive is reread after the second sticker arrives");
+    require(candidate_checks == 2, "an unopened duplicate is retried once after the archive wait");
     std::ignore = h.say(9, 20001, "小明", {onebot::text_segment("归档超时")});
     rows = *h.store.recent_messages(k_chat, 20);
     const auto timeout_row = std::ranges::find(rows, i64{9}, &store::StoredMessage::message_id)->row_id;

@@ -19,8 +19,8 @@ namespace lilia::chat {
 // has learned read as their description instead; one it has not learned yet
 // goes as a picture too.
 
-/// Pictures read from the media archive, by content hash; nullopt for a file
-/// that cannot be shown (missing, not a picture, too large).
+/// Successful pictures read from the media archive, shared by content hash.
+/// Failed local copies are never cached across paths.
 struct PictureCache {
     std::unordered_map<std::string, std::optional<image::Picture>> by_sha1;
     /// Viewer previews always contain re-encoded pixels, unlike passthrough pictures.

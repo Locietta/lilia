@@ -7,6 +7,7 @@
 #include <format>
 #include <fstream>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <tuple>
 #include <utility>
@@ -826,10 +827,12 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                 if (!media) co_return unavailable();
                 usize count = 0;
                 usize attempts = 0;
-                std::vector<std::string> seen_hashes;
-                std::vector<std::string> seen_paths;
+                std::set<std::string> attempted_paths;
                 std::string reason;
                 for (int pass = 0; pass < 2; ++pass) {
+                    // Missing/rejected duplicates get one check per pass;
+                    // unopened files can become available during the archive wait.
+                    std::set<std::pair<std::string, std::string>> seen_candidates;
                     count = 0;
                     for (const auto &record : *media) {
                         if (record.kind != "sticker") continue;
@@ -838,7 +841,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                             if (reason.empty()) reason = "文件缺失或格式/大小不支持";
                             continue;
                         }
-                        if (std::ranges::contains(seen_hashes, record.sha1) || std::ranges::contains(seen_paths, record.path)) continue;
+                        if (attempted_paths.contains(record.path) || !seen_candidates.emplace(record.sha1, record.path).second) continue;
                         reason = "文件缺失或格式/大小不支持";
                         auto found = ctx.responder->store.sticker_by_hash(record.sha1);
                         if (!found) continue;
@@ -853,8 +856,6 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                         auto cached = cache.find(record.sha1);
                         if (cached != cache.end()) {
                             picture = cached->second;
-                            seen_hashes.push_back(record.sha1);
-                            seen_paths.push_back(record.path);
                         } else {
                             if (attempts == 3) {
                                 reason = "已达到本次查看的候选检查上限";
@@ -863,8 +864,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                             std::ifstream file(path, std::ios::binary);
                             if (!file) continue;
                             ++attempts;
-                            seen_hashes.push_back(record.sha1);
-                            seen_paths.push_back(record.path);
+                            attempted_paths.insert(record.path);
                             std::ostringstream buffer;
                             buffer << file.rdbuf();
                             picture = image::for_model(buffer.str(), 1024, 400 * 1024, true);

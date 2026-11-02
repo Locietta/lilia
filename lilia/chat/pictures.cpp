@@ -21,8 +21,10 @@ std::optional<image::Picture> load(const std::filesystem::path &file) {
 } // namespace
 
 void PictureCache::remember(const std::string &sha1, const std::optional<image::Picture> &picture, bool validated) {
+    // A failed local copy says nothing about other files with the same hash.
+    if (!picture) return;
     constexpr usize budget = 64 * 1024 * 1024;
-    const usize incoming = picture ? picture->bytes.size() : 0;
+    const usize incoming = picture->bytes.size();
     if (incoming > budget) return;
     auto &cache = validated ? validated_by_sha1 : by_sha1;
     cache.erase(sha1);

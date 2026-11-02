@@ -53,7 +53,13 @@ void test_picture_cache() {
     cache.remember("chat", preview);
     require(cache.by_sha1.contains("chat") && cache.validated_by_sha1.contains("overflow"), "chat previews still cache after clearing");
     for (int i = 0; i < 256; ++i) cache.remember(std::to_string(i), std::nullopt, true);
-    require(cache.by_sha1.size() + cache.validated_by_sha1.size() <= 256, "negative entries obey the shared count cap");
+    cache.remember("chat", std::nullopt);
+    cache.remember("overflow", std::nullopt, true);
+    require(cache.by_sha1.size() == 1 && cache.validated_by_sha1.size() == 1,
+            "failed previews neither populate the shared caches nor evict healthy previews");
+    const image::Picture small{.media_type = "image/png", .bytes = "preview"};
+    for (int i = 0; i < 256; ++i) cache.remember(std::to_string(i), small, true);
+    require(cache.by_sha1.size() + cache.validated_by_sha1.size() <= 256, "successful entries obey the shared count cap");
 }
 
 void test_triggers() {

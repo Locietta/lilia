@@ -230,6 +230,15 @@ void test_preview() {
     const auto different_background = image::for_model(partial_still, 1024, 400 * 1024, true);
     require(different_background && different_background->bytes == coalesced->bytes,
             "a transparent partial still starts transparent even when its background index differs");
+    auto zero_transparent =
+        make_gif(2, 1, std::vector<GifFrame>{{.pixels = {1}, .transparent = true, .transparent_index = 0, .width = 1}}, palette);
+    zero_transparent[11] = 1;
+    const auto zero_clean = image::for_model(zero_transparent, 1024, 400 * 1024, true);
+    const auto zero_coalesced =
+        image::for_model(make_gif(2, 1, std::vector<GifFrame>{{.pixels = {1, 0}, .transparent = true, .transparent_index = 0}}, palette),
+                         1024, 400 * 1024, true);
+    require(zero_clean && zero_coalesced && zero_clean->media_type == "image/png" && zero_clean->bytes == zero_coalesced->bytes,
+            "a 2x1 still with a 1x1 opaque frame, transparent index 0 and background index 1 preserves its transparent canvas");
     auto million = *net::base64_decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==");
     // Complete three-bit clear/pixel/end codes: 4, 1, 5 -> 0x4c, 0x01.
     // Each valid frame block is 15 bytes, so the source is about 15 MB.

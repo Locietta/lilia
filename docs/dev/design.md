@@ -442,9 +442,11 @@ asks every configured engine and prints what each found.
      picture path keeps its existing small-WebP passthrough). Viewer validation
      re-encodes decoded pixels as PNG when transparent and JPEG otherwise;
      uncertain original bytes never reach the model. Message candidates are
-     deduplicated by hash/path, with at most three distinct file attempts per
-     view. Handle and message views share the validated preview cache by hash;
-     it and the chat preview cache share a 64 MiB byte budget and 256-entry
+     deduplicated by hash/path within each archive pass, with at most three
+     distinct file attempts per view. Failed decodes skip only that path;
+     another copy with the same hash remains eligible. Handle and message
+     views share successful validated previews by hash; failures are not cached.
+     The viewer and chat preview caches share a 64 MiB byte budget and 256-entry
      limit, clearing together when either limit would be exceeded. Unopened
      archive candidates remain eligible after the wait.
      If none is usable, pending archiving gets up to 500 ms before rows are
