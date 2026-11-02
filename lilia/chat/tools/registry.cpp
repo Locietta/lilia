@@ -815,41 +815,66 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                 if (!row) co_return Step{.receipt = "没找到这个编号的消息。"};
                 auto media = ctx.responder->store.message_media(ctx.chat, row->message_id);
                 if (!media) co_return unavailable();
-                const auto has_sticker_row = [](const auto &items) {
-                    return std::ranges::any_of(items, [](const auto &item) { return item.kind == "sticker"; });
-                };
-                if (!has_sticker_row(*media) && ctx.responder->archiver) {
+                usize count = 0;
+                usize attempts = 0;
+                std::vector<std::string> seen_hashes;
+                std::vector<std::string> seen_paths;
+                std::string reason;
+                for (int pass = 0; pass < 2; ++pass) {
+                    count = 0;
+                    for (const auto &record : *media) {
+                        if (record.kind != "sticker") continue;
+                        ++count;
+                        if (record.status != "stored" || record.sha1.empty() || record.path.empty()) {
+                            if (reason.empty()) reason = "文件缺失或格式/大小不支持";
+                            continue;
+                        }
+                        if (std::ranges::contains(seen_hashes, record.sha1) || std::ranges::contains(seen_paths, record.path)) continue;
+                        seen_hashes.push_back(record.sha1);
+                        seen_paths.push_back(record.path);
+                        reason = "文件缺失或格式/大小不支持";
+                        auto found = ctx.responder->store.sticker_by_hash(record.sha1);
+                        if (!found) continue;
+                        if (*found && (*found)->status == "rejected") {
+                            reason = "表情被筛掉了（不适合发）";
+                            continue;
+                        }
+                        const auto path = std::filesystem::path(ctx.responder->config.data_dir) / record.path;
+                        std::error_code file_error;
+                        if (!std::filesystem::is_regular_file(path, file_error)) continue;
+                        auto &cache = ctx.responder->picture_cache.validated_by_sha1;
+                        auto cached = cache.find(record.sha1);
+                        if (cached != cache.end()) {
+                            picture = cached->second;
+                        } else {
+                            if (attempts == 3) {
+                                reason = "已达到本次查看的候选检查上限";
+                                continue;
+                            }
+                            ++attempts;
+                            std::ifstream file(path, std::ios::binary);
+                            if (!file) continue;
+                            std::ostringstream buffer;
+                            buffer << file.rdbuf();
+                            picture = image::for_model(buffer.str(), 1024, 400 * 1024, true);
+                            if (cache.size() >= 256) cache.clear();
+                            cache.emplace(record.sha1, picture);
+                        }
+                        if (!picture) continue;
+                        if (picture->media_type == "image/webp") {
+                            reason = "WebP 暂不支持查看";
+                            picture.reset();
+                            continue;
+                        }
+                        chosen = *found;
+                        if (!chosen) chosen = store::Sticker{.description = record.description};
+                        break;
+                    }
+                    if (picture || pass == 1 || !ctx.responder->archiver) break;
+                    // wait_for returns immediately when this message is no longer pending.
                     co_await ctx.responder->archiver->wait_for(ctx.chat, {row->message_id}, std::chrono::milliseconds(500));
                     media = ctx.responder->store.message_media(ctx.chat, row->message_id);
                     if (!media) co_return unavailable();
-                }
-                usize count = 0;
-                std::string reason;
-                for (const auto &record : *media) {
-                    if (record.kind != "sticker") continue;
-                    ++count;
-                    reason = "文件缺失或格式/大小不支持";
-                    if (record.status != "stored" || record.sha1.empty() || record.path.empty()) continue;
-                    auto found = ctx.responder->store.sticker_by_hash(record.sha1);
-                    if (!found) continue;
-                    if (*found && (*found)->status == "rejected") {
-                        reason = "表情被筛掉了（不适合发）";
-                        continue;
-                    }
-                    std::ifstream file(std::filesystem::path(ctx.responder->config.data_dir) / record.path, std::ios::binary);
-                    if (!file) continue;
-                    std::ostringstream buffer;
-                    buffer << file.rdbuf();
-                    picture = image::for_model(buffer.str(), 1024, 400 * 1024, true);
-                    if (!picture) continue;
-                    if (picture->media_type == "image/webp") {
-                        reason = "WebP 暂不支持查看";
-                        picture.reset();
-                        continue;
-                    }
-                    chosen = *found;
-                    if (!chosen) chosen = store::Sticker{.description = record.description};
-                    break;
                 }
                 if (!picture) {
                     if (!count) co_return Step{.receipt = "这条消息里没有能看的表情"};

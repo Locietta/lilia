@@ -439,7 +439,19 @@ asks every configured engine and prints what each found.
      message row (`message: #123` or `123`). It shows current fields and the
      same contact sheet used for chat/tagging, at most twice per reply, with no
      extra vision/model call. WebP is declined with a text receipt (the chat
-     picture path keeps its existing small-WebP passthrough).
+     picture path keeps its existing small-WebP passthrough). Viewer validation
+     re-encodes decoded pixels as PNG when transparent and JPEG otherwise;
+     uncertain original bytes never reach the model. Message candidates are
+     deduplicated by hash/path, with at most three distinct file attempts per
+     view and a separate validated preview cache by hash (up to 256 entries).
+     If none is usable, pending archiving gets up to 500 ms before rows are
+     reread, including when an earlier sticker row already failed.
+     `image::for_model(bytes, max_side, max_bytes, validate_small, max_pixels)`
+     keeps validation fourth and the decode budget fifth. Viewer calls use
+     `true`; callers overriding only the budget (including retagging through
+     `Collector::describe`) use `false, max_pixels` after the size limits.
+     The default is `image::default_max_pixels` (40 Mi pixels, summed across
+     GIF canvas frames); both validation and contact sheets use that budget.
    - Learn stickers from every group the account is in (`sticker/`): the
      image (deduplicated by hash), a vision model's description and tags;
      every sticker tagged as usable is registered.

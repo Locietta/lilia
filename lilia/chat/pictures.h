@@ -23,6 +23,8 @@ namespace lilia::chat {
 /// that cannot be shown (missing, not a picture, too large).
 struct PictureCache {
     std::unordered_map<std::string, std::optional<image::Picture>> by_sha1;
+    /// Viewer previews always contain re-encoded pixels, unlike passthrough pictures.
+    std::unordered_map<std::string, std::optional<image::Picture>> validated_by_sha1;
 };
 
 /// The pictures of `rows` models should be shown, by row: the stored photos,

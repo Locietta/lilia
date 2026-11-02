@@ -653,6 +653,12 @@ Task<> test_view_sticker() {
         const auto invalid = co_await view(input);
         require(invalid.extra.empty() && invalid.receipt.contains("必须是字符串"), "mixed-type arguments are rejected in both directions");
     }
+    for (const auto value : {"true", "[]", "{}"}) {
+        for (const auto key : {"sticker", "message"}) {
+            const auto invalid = co_await view(std::format(R"({{"{}":{}}})", key, value));
+            require(invalid.extra.empty() && invalid.receipt.contains("必须是字符串"), "boolean, array and object arguments are refused");
+        }
+    }
     const auto empty_both = co_await view(std::format(R"({{"sticker":"","message":"#{}"}})", row));
     require(empty_both.extra.empty() && empty_both.receipt.contains("只能填一个"), "an empty supplied string cannot bypass exclusivity");
     const auto nullable = co_await view(std::format(R"({{"sticker":null,"message":"#{}"}})", row));
@@ -721,6 +727,68 @@ Task<> test_view_sticker() {
                                      .path = "b.gif"});
     const auto second = co_await view(std::format(R"({{"message":"#{}"}})", second_row));
     require(second.extra.size() == 3, "a valid second sticker is shown after an invalid first sticker");
+    // Duplicate references must not consume the distinct-candidate budget.
+    std::ignore = h.say(5, 20001, "小明", {onebot::text_segment("重复表情")});
+    rows = *h.store.recent_messages(k_chat, 10);
+    const auto duplicate_row = std::ranges::find(rows, i64{5}, &store::StoredMessage::message_id)->row_id;
+    h.responder->picture_cache.validated_by_sha1.erase("broken");
+    for (i64 index = 0; index < 5; ++index)
+        std::ignore = h.store.add_media({.chat = k_chat,
+                                         .message_id = 5,
+                                         .segment_index = index,
+                                         .kind = "sticker",
+                                         .status = "stored",
+                                         .sha1 = "broken",
+                                         .path = "broken.png"});
+    std::ignore = h.store.add_media({.chat = k_chat,
+                                     .message_id = 5,
+                                     .segment_index = 5,
+                                     .kind = "sticker",
+                                     .status = "stored",
+                                     .sha1 = "duplicate-valid",
+                                     .path = "b.gif"});
+    const auto duplicate_view = co_await view(std::format(R"({{"message":"#{}"}})", duplicate_row));
+    require(duplicate_view.extra.size() == 3 && h.responder->picture_cache.validated_by_sha1.contains("broken") &&
+                h.responder->picture_cache.validated_by_sha1.contains("duplicate-valid"),
+            "five duplicate invalid references leave budget for the next distinct candidate and cache both outcomes");
+    for (const auto first : {"rejected", "oversized"}) {
+        auto huge = *net::base64_decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==");
+        huge[6] = huge[8] = 0;
+        huge[7] = huge[9] = 32; // 8192 squared exceeds the decode budget.
+        std::ofstream(dir / "huge.gif", std::ios::binary) << huge;
+        std::ignore = h.say(6, 20001, "小明", {onebot::text_segment("候选")});
+        rows = *h.store.recent_messages(k_chat, 10);
+        const auto fallback_row = std::ranges::find(rows, i64{6}, &store::StoredMessage::message_id)->row_id;
+        std::ignore = h.store.add_media({.chat = k_chat,
+                                         .message_id = 6,
+                                         .segment_index = 0,
+                                         .kind = "sticker",
+                                         .status = "stored",
+                                         .sha1 = first,
+                                         .path = first == std::string_view("rejected") ? "a.gif" : "huge.gif"});
+        std::ignore = h.store.add_media({.chat = k_chat,
+                                         .message_id = 6,
+                                         .segment_index = 1,
+                                         .kind = "sticker",
+                                         .status = "stored",
+                                         .sha1 = "fallback-valid",
+                                         .path = "b.gif"});
+        const auto fallback = co_await view(std::format(R"({{"message":"#{}"}})", fallback_row));
+        require(fallback.extra.size() == 3, "rejected or oversized first candidate leaves the valid second visible");
+    }
+    std::ignore = h.say(7, 20001, "小明", {onebot::text_segment("检查上限")});
+    rows = *h.store.recent_messages(k_chat, 10);
+    const auto bounded_row = std::ranges::find(rows, i64{7}, &store::StoredMessage::message_id)->row_id;
+    for (i64 index = 0; index < 4; ++index) {
+        const auto name = std::format("invalid-{}", index);
+        std::ofstream(dir / name, std::ios::binary) << "invalid";
+        std::ignore = h.store.add_media(
+            {.chat = k_chat, .message_id = 7, .segment_index = index, .kind = "sticker", .status = "stored", .sha1 = name, .path = name});
+    }
+    const auto bounded = co_await view(std::format(R"({{"message":"#{}"}})", bounded_row));
+    require(bounded.extra.empty() && bounded.receipt.contains("检查上限") &&
+                !h.responder->picture_cache.validated_by_sha1.contains("invalid-3"),
+            "only three distinct files are attempted");
     const auto refused = co_await view(std::format(R"({{"sticker":"s{}"}})", rejected));
     require(refused.extra.empty() && refused.receipt.contains("筛掉"), "rejected handle is refused");
     std::ignore = h.store.describe_sticker(id, "", "", "rejected");
@@ -753,6 +821,37 @@ Task<> test_view_sticker() {
     archiver.pending.at({k_chat.type, k_chat.id, 4})->set();
     co_await view_done.wait();
     require(settled && settled->extra.size() == 3, "the message viewer waits for a pending archive even outside a realtime turn");
+    std::ignore = h.say(8, 20001, "小明", {onebot::text_segment("部分归档")});
+    rows = *h.store.recent_messages(k_chat, 20);
+    const auto partial_row = std::ranges::find(rows, i64{8}, &store::StoredMessage::message_id)->row_id;
+    std::ignore = h.store.add_media({.chat = k_chat, .message_id = 8, .segment_index = 0, .kind = "sticker", .status = "failed"});
+    archiver.track(k_chat, 8);
+    std::optional<chat::Step> partial;
+    lighter::Event partial_done;
+    const auto partial_view = [&]() -> Task<> {
+        partial = co_await view(std::format(R"({{"message":"#{}"}})", partial_row));
+        partial_done.set();
+    };
+    tasks.spawn(partial_view());
+    require(!partial, "a failed first archive row still waits for the pending second sticker");
+    std::ignore = h.store.add_media({.chat = k_chat,
+                                     .message_id = 8,
+                                     .segment_index = 1,
+                                     .kind = "sticker",
+                                     .status = "stored",
+                                     .sha1 = "partial-valid",
+                                     .path = "b.gif"});
+    archiver.pending.at({k_chat.type, k_chat.id, 8})->set();
+    co_await partial_done.wait();
+    require(partial && partial->extra.size() == 3, "partial archive is reread after the second sticker arrives");
+    std::ignore = h.say(9, 20001, "小明", {onebot::text_segment("归档超时")});
+    rows = *h.store.recent_messages(k_chat, 20);
+    const auto timeout_row = std::ranges::find(rows, i64{9}, &store::StoredMessage::message_id)->row_id;
+    std::ignore = h.store.add_media({.chat = k_chat, .message_id = 9, .segment_index = 0, .kind = "sticker", .status = "failed"});
+    archiver.track(k_chat, 9);
+    const auto timed_out = co_await view(std::format(R"({{"message":"#{}"}})", timeout_row));
+    require(timed_out.extra.empty() && timed_out.receipt.contains("1 个表情"),
+            "an unfinished partial archive returns text after its wait budget");
     h.responder->archiver = nullptr;
     auto limit_output = test::tool_call("view_sticker", std::format(R"({{"sticker":"s{}"}})", id));
     const auto &limit_call = std::get<provider::ToolCallItem>(limit_output).call;

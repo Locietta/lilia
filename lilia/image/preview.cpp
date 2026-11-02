@@ -36,9 +36,6 @@ std::string animation_note(const Picture &picture, bool tagging) {
 
 namespace {
 
-/// Larger pictures are not decoded at all.
-constexpr u64 k_max_pixels = u64{40} << 20;
-
 std::string_view media_type_of(std::string_view bytes) {
     if (bytes.starts_with("\x89PNG")) return "image/png";
     if (bytes.starts_with("\xFF\xD8\xFF")) return "image/jpeg";
@@ -73,7 +70,7 @@ struct GifInfo {
 
 /// Walk the blocks and cap total frame pixels before decoding. Retain only the
 /// ranges needed to decode each image independently.
-std::optional<GifInfo> gif_info(std::string_view bytes, u64 pixels_per_frame) {
+std::optional<GifInfo> gif_info(std::string_view bytes, u64 pixels_per_frame, u64 max_pixels) {
     if (bytes.size() < 13) return std::nullopt;
     usize at = 13;
     const auto byte = [&bytes](usize index) { return static_cast<u8>(bytes[index]); };
@@ -96,11 +93,11 @@ std::optional<GifInfo> gif_info(std::string_view bytes, u64 pixels_per_frame) {
     std::array<u8, 4> background{};
     if (flags & 0x80) {
         const usize table_size = usize{2} << (flags & 7);
+        if (!skip(3 * table_size)) return std::nullopt;
         if (background_index < table_size) {
             const usize colour = 13 + static_cast<usize>(background_index) * 3;
             background = {byte(colour), byte(colour + 1), byte(colour + 2), 255};
         }
-        if (!skip(3 * table_size)) return std::nullopt;
     }
 
     GifInfo info{.header_end = at, .background = background};
@@ -140,7 +137,7 @@ std::optional<GifInfo> gif_info(std::string_view bytes, u64 pixels_per_frame) {
             const u8 local_flags = byte(at + 8);
             at += 9;
             const usize count = info.frames.size() + 1;
-            if (count > 1 && pixels_per_frame > k_max_pixels / count) return std::nullopt;
+            if (count > 1 && pixels_per_frame > max_pixels / count) return std::nullopt;
             if ((local_flags & 0x80) && !skip(3 * (usize{2} << (local_flags & 7)))) return std::nullopt;
             if (!skip(1) || !skip_blocks()) return std::nullopt;
             frame.end = at;
@@ -270,7 +267,7 @@ std::optional<Picture> gif_contact_sheet(std::string_view bytes, const GifInfo &
 
 } // namespace
 
-std::optional<Picture> for_model(std::string_view bytes, u32 max_side, usize max_bytes, bool validate_small) {
+std::optional<Picture> for_model(std::string_view bytes, u32 max_side, usize max_bytes, bool validate_small, u64 max_pixels) {
     const auto media_type = media_type_of(bytes);
     if (media_type.empty()) return std::nullopt;
     if (media_type == "image/webp") {
@@ -286,19 +283,12 @@ std::optional<Picture> for_model(std::string_view bytes, u32 max_side, usize max
     const bool small = static_cast<u32>(std::max(width, height)) <= max_side && bytes.size() <= max_bytes;
     std::optional<GifInfo> gif;
     if (media_type == "image/gif") {
-        gif = gif_info(bytes.substr(0, static_cast<usize>(size)), u64(width) * u64(height));
+        gif = gif_info(bytes.substr(0, static_cast<usize>(size)), u64(width) * u64(height), max_pixels);
         if (!gif) return std::nullopt;
     }
-    if (small && (!gif || gif->frames.size() == 1)) {
-        if (validate_small) {
-            if (u64(width) * u64(height) > k_max_pixels) return std::nullopt;
-            std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> decoded(stbi_load_from_memory(data, size, &width, &height, &channels, 4),
-                                                                         &stbi_image_free);
-            if (!decoded) return std::nullopt;
-        }
+    if (small && !validate_small && (!gif || gif->frames.size() == 1))
         return Picture{.media_type = std::string(media_type), .bytes = std::string(bytes)};
-    }
-    if (u64(width) * u64(height) > k_max_pixels) return std::nullopt;
+    if (u64(width) * u64(height) > max_pixels) return std::nullopt;
 
     if (gif && gif->frames.size() > 1) return gif_contact_sheet(bytes.substr(0, static_cast<usize>(size)), *gif, width, height, max_side);
 
@@ -306,6 +296,26 @@ std::optional<Picture> for_model(std::string_view bytes, u32 max_side, usize max
                                                               &stbi_image_free);
     if (!rgba) return std::nullopt;
     const usize pixels = static_cast<usize>(width) * static_cast<usize>(height);
+    if (validate_small) {
+        bool alpha = false;
+        for (usize i = 0; i < pixels; ++i) alpha |= rgba.get()[i * 4 + 3] != 255;
+        if (alpha) {
+            const double scale = std::min(1.0, static_cast<double>(max_side) / std::max(width, height));
+            const int out_width = std::max(1, static_cast<int>(std::lround(width * scale)));
+            const int out_height = std::max(1, static_cast<int>(std::lround(height * scale)));
+            std::vector<u8> scaled(static_cast<usize>(out_width) * out_height * 4);
+            if (!stbir_resize_uint8_srgb(rgba.get(), width, height, width * 4, scaled.data(), out_width, out_height, out_width * 4,
+                                         STBIR_RGBA))
+                return std::nullopt;
+            Picture out{.media_type = "image/png"};
+            const auto append = [](void *context, void *chunk, int length) {
+                static_cast<std::string *>(context)->append(static_cast<const char *>(chunk), static_cast<usize>(length));
+            };
+            if (!stbi_write_png_to_func(append, &out.bytes, out_width, out_height, 4, scaled.data(), out_width * 4)) return std::nullopt;
+            return out;
+        }
+        if (small) return jpeg(flatten(rgba.get(), pixels), width, height);
+    }
     const auto rgb = flatten(rgba.get(), pixels);
     const double scale = std::min(1.0, static_cast<double>(max_side) / std::max(width, height));
     const int out_width = std::max(1, static_cast<int>(std::lround(width * scale)));

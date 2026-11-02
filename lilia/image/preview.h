@@ -21,6 +21,9 @@ struct Picture {
     u32 frame_count = 1; ///< Total frames in the source GIF.
 };
 
+/// Default decode budget, counted across all GIF canvas frames.
+inline constexpr u64 default_max_pixels = u64{40} << 20;
+
 /// Empty for still pictures; tagging keeps its more specific motion instruction.
 std::string animation_note(const Picture &picture, bool tagging = false);
 
@@ -30,7 +33,10 @@ std::string animation_note(const Picture &picture, bool tagging = false);
 /// scaled to fit `max_side` and encoded as JPEG. A small WebP goes as it is
 /// (it cannot be decoded here). nullopt when it is no picture, or too large to
 /// decode.
-/// `validate_small` also decodes small passthrough pictures before returning them.
-std::optional<Picture> for_model(std::string_view bytes, u32 max_side = 1024, usize max_bytes = 400 * 1024, bool validate_small = false);
+/// `validate_small` returns a clean encoding of decoded pixels (PNG for alpha,
+/// JPEG otherwise), including small pictures. `max_pixels` bounds decoded
+/// pixels, counted across all canvas frames for animations.
+std::optional<Picture> for_model(std::string_view bytes, u32 max_side = 1024, usize max_bytes = 400 * 1024, bool validate_small = false,
+                                 u64 max_pixels = default_max_pixels);
 
 } // namespace lilia::image

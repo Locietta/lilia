@@ -15,6 +15,7 @@
 
 #include <lilia/archive/archiver.h>
 #include <lilia/image/preview.h>
+#include <lilia/net/codec.h>
 #include <lilia/onebot/message.h>
 #include <lilia/tests/support/fake_ws_peer.h>
 
@@ -135,6 +136,28 @@ void test_preview() {
     const auto kept = image::for_model(small);
     require(kept && kept->media_type == "image/gif" && kept->bytes == small && !kept->animated && kept->frame_count == 1,
             "a small one-frame GIF goes as it is");
+    auto truncated_palette = small.substr(0, 13);
+    truncated_palette[11] = static_cast<char>(255);
+    require(!image::for_model(truncated_palette, 1024, 400 * 1024, true),
+            "a truncated global palette is rejected before its background is read");
+    require(!image::for_model(small, 1024, 400 * 1024, true, 1), "validation uses the explicit fifth-argument pixel budget");
+    const auto validated = image::for_model(small, 1024, 400 * 1024, true);
+    require(validated && validated->media_type == "image/jpeg" && validated->bytes != small, "viewer re-encodes small opaque images");
+    auto corrupt_jpeg = validated->bytes;
+    corrupt_jpeg.resize(corrupt_jpeg.size() - 2);
+    auto corrupt_png = *net::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=");
+    // The IDAT payload is 11 bytes; damage its CRC rather than compressed pixels.
+    corrupt_png[corrupt_png.find("IDAT") + 4 + 11] ^= 1;
+    auto empty_gif = make_gif(1, 1, std::vector<u8>{}, palette);
+    for (const auto &corrupt : {corrupt_jpeg, corrupt_png, empty_gif}) {
+        const auto clean = image::for_model(corrupt, 1024, 400 * 1024, true);
+        require(!clean || (clean->bytes != corrupt && (clean->media_type == "image/jpeg" || clean->media_type == "image/png") &&
+                           image::for_model(clean->bytes, 1024, 400 * 1024, true)),
+                "corrupt JPEG, PNG and empty GIF are rejected or replaced with a decodable clean encoding");
+    }
+    auto alpha_gif = make_gif(1, 1, std::vector<GifFrame>{{.pixels = {0}, .transparent = true}}, palette);
+    const auto alpha = image::for_model(alpha_gif, 1024, 400 * 1024, true);
+    require(alpha && alpha->media_type == "image/png", "viewer preserves alpha in PNG");
     const auto wide = make_gif(2400, 30, std::vector<u8>(2400 * 30, 7), palette);
     const auto scaled = image::for_model(wide);
     require(scaled && scaled->media_type == "image/jpeg" && !scaled->animated && scaled->frame_count == 1 &&
