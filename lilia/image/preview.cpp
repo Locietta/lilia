@@ -107,10 +107,6 @@ std::optional<GifInfo> gif_info(std::string_view bytes, u64 pixels_per_frame, u6
         const auto tag = byte(at++);
         if (tag == 0x3b) {
             if (info.frames.empty()) return std::nullopt;
-            // A transparent index equal to the background means the screen
-            // starts transparent, not with the palette colour.
-            if (info.frames.front().control.transparent && info.frames.front().control.transparent_index == background_index)
-                info.background = {};
             return info;
         }
         if (tag == 0x21) {
@@ -186,7 +182,11 @@ std::optional<Picture> gif_contact_sheet(std::string_view bytes, const GifInfo &
     std::vector<u8> sheet(static_cast<usize>(out_width) * static_cast<usize>(out_height) * 3, 255);
     const usize pixels = static_cast<usize>(width) * static_cast<usize>(height);
     std::vector<u8> canvas(pixels * 4);
-    for (usize i = 0; i < pixels; ++i) std::copy_n(gif.background.data(), 4, canvas.data() + i * 4);
+    auto initial_background = gif.background;
+    // The first frame controls only the initial canvas transparency.
+    const auto &first = gif.frames.front().control;
+    if (first.transparent && first.transparent_index == static_cast<u8>(bytes[11])) initial_background[3] = 0;
+    for (usize i = 0; i < pixels; ++i) std::copy_n(initial_background.data(), 4, canvas.data() + i * 4);
     std::vector<u8> previous;
 
     int sampled = 0;
@@ -263,11 +263,14 @@ std::optional<Picture> gif_contact_sheet(std::string_view bytes, const GifInfo &
 
         if (frame.control.disposal == 2) {
             // Disposal covers the whole image rectangle, including pixels
-            // which were transparent in this frame.
+            // which were transparent in this frame. Viewers clear transparent
+            // frames to transparency, and opaque frames to the palette background.
+            auto background = gif.background;
+            if (frame.control.transparent) background[3] = 0;
             for (int y = frame.top; y < frame.top + frame.height; ++y) {
                 for (int x = frame.left; x < frame.left + frame.width; ++x) {
                     const usize pixel = (static_cast<usize>(y) * width + x) * 4;
-                    std::copy_n(gif.background.data(), 4, canvas.data() + pixel);
+                    std::copy_n(background.data(), 4, canvas.data() + pixel);
                 }
             }
         } else if (frame.control.disposal == 3) {

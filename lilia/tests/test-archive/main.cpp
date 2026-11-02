@@ -450,19 +450,40 @@ void test_preview() {
     require(background_sheet && background_expected && background_sheet->bytes == background_expected->bytes,
             "a partial first frame starts on the opaque logical background");
 
-    // Disposal 2 clears the rectangle to that opaque background, not to white
-    // or to the previous canvas.
-    const std::vector<GifFrame> opaque_disposal{
-        {.pixels = red},
-        {.pixels = patch, .disposal = 2, .transparent = true, .left = 8, .top = 8, .width = rect_side, .height = rect_side},
-        {.pixels = invisible, .transparent = true}};
-    auto opaque_gif = make_gif(canvas_side, canvas_side, opaque_disposal, palette);
-    opaque_gif[11] = 10;
-    const auto opaque_sheet = image::for_model(opaque_gif);
-    const std::vector<GifFrame> opaque_reference{{.pixels = red}, {.pixels = drawn}, {.pixels = red}};
-    const auto opaque_expected = image::for_model(make_gif(canvas_side, canvas_side, opaque_reference, palette));
-    require(opaque_sheet && opaque_expected && opaque_sheet->bytes == opaque_expected->bytes,
-            "disposal 2 clears to the opaque logical background");
+    // Disposal follows the disposed frame's transparency, even when it
+    // differs from the first frame. Transparent disposal flattens to white;
+    // opaque disposal restores the palette background.
+    for (const bool transparent_disposal : {true, false}) {
+        const auto disposed_patch = transparent_disposal ? patch : std::vector<u8>(rect_side * rect_side, 20);
+        auto visible_patch = red;
+        auto disposed = red;
+        for (int y = 8; y < 24; ++y) {
+            for (int x = 8; x < 24; ++x) {
+                const usize pixel = static_cast<usize>(y) * canvas_side + x;
+                if (!transparent_disposal || x < 16) visible_patch[pixel] = 20;
+                disposed[pixel] = transparent_disposal ? 255 : 0;
+            }
+        }
+        const std::vector<GifFrame> changing_transparency{{.pixels = red, .transparent = !transparent_disposal},
+                                                          {.pixels = disposed_patch,
+                                                           .disposal = 2,
+                                                           .transparent = transparent_disposal,
+                                                           .left = 8,
+                                                           .top = 8,
+                                                           .width = rect_side,
+                                                           .height = rect_side},
+                                                          {.pixels = invisible, .transparent = true}};
+        auto gif = make_gif(canvas_side, canvas_side, changing_transparency, palette);
+        // Begin with an opaque red background for the transparent disposal,
+        // and a transparent background for the opaque disposal.
+        gif[11] = transparent_disposal ? 10 : 0;
+        const auto sheet = image::for_model(gif);
+        const std::vector<GifFrame> reference{{.pixels = red}, {.pixels = visible_patch}, {.pixels = disposed}};
+        const auto composed = image::for_model(make_gif(canvas_side, canvas_side, reference, palette));
+        require(sheet && composed && sheet->bytes == composed->bytes, transparent_disposal ?
+                                                                          "disposal 2 becomes transparent after an opaque first frame" :
+                                                                          "disposal 2 becomes opaque after a transparent first frame");
+    }
 
     auto too_many_pixels = make_gif(1, 1, std::vector<GifFrame>(2, GifFrame{.pixels = {1}}), palette);
     for (const usize at : {usize{6}, usize{8}}) {
