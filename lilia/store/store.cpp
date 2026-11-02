@@ -234,6 +234,11 @@ CREATE TABLE IF NOT EXISTS sticker_evidence (
 );
 CREATE INDEX IF NOT EXISTS sticker_evidence_by_sticker ON sticker_evidence (sticker_id, time);
 
+CREATE TABLE IF NOT EXISTS sticker_evidence_boundaries (
+    sticker_id INTEGER PRIMARY KEY,
+    evidence_id INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS planner_turns (
     id INTEGER PRIMARY KEY,
     time INTEGER NOT NULL,

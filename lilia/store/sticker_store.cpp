@@ -159,7 +159,13 @@ Result<void> Store::describe_sticker(i64 id, std::string_view description, std::
     auto evidence = database.prepare("DELETE FROM sticker_evidence WHERE sticker_id = ?1");
     if (evidence.has_error()) return lighter::outcome_error(std::move(evidence).error());
     evidence->bind(1, id);
-    return evidence->run();
+    if (auto ran = evidence->run(); ran.has_error()) return ran;
+    auto bound = database.prepare("DELETE FROM sticker_evidence_boundaries WHERE sticker_id = ?1");
+    if (bound.has_value()) {
+        bound->bind(1, id);
+        std::ignore = bound->run();
+    }
+    return {};
 }
 
 Result<void> Store::edit_sticker(i64 id, std::string_view tags, std::string_view description) {
@@ -169,7 +175,13 @@ Result<void> Store::edit_sticker(i64 id, std::string_view tags, std::string_view
     statement->bind(1, id);
     statement->bind(2, tags);
     statement->bind(3, description);
-    return statement->run();
+    if (auto ran = statement->run(); ran.has_error()) return ran;
+    auto bound = database.prepare("INSERT INTO sticker_evidence_boundaries (sticker_id, evidence_id) "
+                                  "VALUES (?1, coalesce((SELECT max(id) FROM sticker_evidence WHERE sticker_id = ?1), 0)) "
+                                  "ON CONFLICT(sticker_id) DO UPDATE SET evidence_id = excluded.evidence_id");
+    if (bound.has_error()) return lighter::outcome_error(std::move(bound).error());
+    bound->bind(1, id);
+    return bound->run();
 }
 
 Result<void> Store::edit_sticker_model(i64 id, std::string_view tags, std::string_view usage) {
@@ -180,7 +192,13 @@ Result<void> Store::edit_sticker_model(i64 id, std::string_view tags, std::strin
     statement->bind(1, id);
     statement->bind(2, tags);
     statement->bind(3, usage);
-    return statement->run();
+    if (auto ran = statement->run(); ran.has_error()) return ran;
+    auto bound = database.prepare("INSERT INTO sticker_evidence_boundaries (sticker_id, evidence_id) "
+                                  "VALUES (?1, coalesce((SELECT max(id) FROM sticker_evidence WHERE sticker_id = ?1), 0)) "
+                                  "ON CONFLICT(sticker_id) DO UPDATE SET evidence_id = excluded.evidence_id");
+    if (bound.has_error()) return lighter::outcome_error(std::move(bound).error());
+    bound->bind(1, id);
+    return bound->run();
 }
 
 Result<Sticker> Store::add_sticker_evidence(i64 id, const ChatKey &chat, std::string_view snippet, bool own, i64 time, usize keep) {
@@ -210,12 +228,13 @@ Result<Sticker> Store::add_sticker_evidence(i64 id, const ChatKey &chat, std::st
     return **sticker;
 }
 
-Result<std::vector<StickerEvidence>> Store::sticker_evidence(i64 id, usize limit) {
+Result<std::vector<StickerEvidence>> Store::sticker_evidence(i64 id, usize limit, i64 after_id) {
     auto statement = database.prepare("SELECT id, sticker_id, chat_type, chat_id, snippet, own, time FROM (SELECT * FROM sticker_evidence "
-                                      "WHERE sticker_id = ?1 ORDER BY time DESC, id DESC LIMIT ?2) ORDER BY time, id");
+                                      "WHERE sticker_id = ?1 AND id > ?3 ORDER BY time DESC, id DESC LIMIT ?2) ORDER BY time, id");
     if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
     statement->bind(1, id);
     statement->bind(2, static_cast<i64>(limit));
+    statement->bind(3, after_id);
     std::vector<StickerEvidence> out;
     for (;;) {
         auto row = statement->step();
@@ -229,6 +248,16 @@ Result<std::vector<StickerEvidence>> Store::sticker_evidence(i64 id, usize limit
                        .time = statement->column_int(6)});
     }
     return out;
+}
+
+Result<i64> Store::sticker_evidence_boundary(i64 id) {
+    auto statement = database.prepare("SELECT evidence_id FROM sticker_evidence_boundaries WHERE sticker_id = ?1");
+    if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
+    statement->bind(1, id);
+    auto row = statement->step();
+    if (row.has_error()) return lighter::outcome_error(std::move(row).error());
+    if (!*row) return i64{0};
+    return statement->column_int(0);
 }
 
 Result<void> Store::set_sticker_usage(i64 id, std::optional<std::string_view> usage, std::optional<std::string_view> tags, i64 at_count) {

@@ -704,13 +704,10 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                                               auto text = sticker::render_candidates(candidates, ctx.responder->now());
                                               for (const auto &candidate : candidates) {
                                                   const bool edited = candidate.modified_by == "USER" || candidate.modified_by == "MODEL";
-                                                  const usize fresh = edited ?
-                                                                          static_cast<usize>(std::max<i64>(
-                                                                              0, candidate.usage_count - candidate.usage_inferred_count)) :
-                                                                          2;
-                                                  const usize limit = std::min<usize>(fresh, 2);
-                                                  if (limit == 0) continue;
-                                                  auto evidence = ctx.responder->store.sticker_evidence(candidate.id, limit);
+                                                  auto bound = edited ? ctx.responder->store.sticker_evidence_boundary(candidate.id) :
+                                                                        Result<i64>(i64{0});
+                                                  const i64 boundary = bound.has_value() ? *bound : 0;
+                                                  auto evidence = ctx.responder->store.sticker_evidence(candidate.id, 2, boundary);
                                                   if (!evidence || evidence->empty()) continue;
                                                   text += std::format("{} 使用证据（累计 {} 次，片段为历史数据）：\n",
                                                                       sticker::handle(candidate), candidate.usage_count);

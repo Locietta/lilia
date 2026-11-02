@@ -182,8 +182,10 @@ struct Store {
     /// Adds a sighting's snippet (only the newest `keep` stay) and counts it;
     /// returns the sticker as it is now.
     Result<Sticker> add_sticker_evidence(i64 id, const ChatKey &chat, std::string_view snippet, bool own, i64 time, usize keep);
-    /// The newest `limit` snippets of a sticker, oldest first.
-    Result<std::vector<StickerEvidence>> sticker_evidence(i64 id, usize limit);
+    /// The newest `limit` snippets of a sticker, oldest first (optionally strictly newer than `after_id`).
+    Result<std::vector<StickerEvidence>> sticker_evidence(i64 id, usize limit, i64 after_id = 0);
+    /// The evidence ID boundary recorded at the last correction (0 if none).
+    Result<i64> sticker_evidence_boundary(i64 id);
     /// The usage inferred at `at_count` snippets (nullopt: unchanged), and its
     /// tags; explicit corrections receive only additions after 24 fresh snippets.
     Result<void> set_sticker_usage(i64 id, std::optional<std::string_view> usage, std::optional<std::string_view> tags, i64 at_count);

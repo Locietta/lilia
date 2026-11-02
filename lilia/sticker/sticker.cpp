@@ -343,17 +343,18 @@ void Collector::consider_inference(const store::Sticker &sticker) {
 
 Task<> Collector::infer_usage(store::Sticker sticker) {
     const bool edited = sticker.modified_by == "USER" || sticker.modified_by == "MODEL";
-    const usize fresh =
-        edited ? static_cast<usize>(std::max<i64>(0, sticker.usage_count - sticker.usage_inferred_count)) : config.usage_evidence;
-    const usize limit = std::min(fresh, std::max<usize>(config.usage_evidence, 1));
-    auto evidence = store.sticker_evidence(sticker.id, limit);
+    auto bound = edited ? store.sticker_evidence_boundary(sticker.id) : Result<i64>(i64{0});
+    const i64 boundary = bound.has_value() ? *bound : 0;
+    auto evidence = store.sticker_evidence(sticker.id, std::max<usize>(config.usage_evidence, 1), boundary);
     if (evidence.has_error() || evidence->empty() || !helper) {
         inferring.erase(sticker.id);
         co_return;
     }
     std::set<i64> groups;
     for (const auto &snippet : *evidence) groups.insert(snippet.chat.id);
-    const auto request = build_usage_request(usage_prompt, sticker, *evidence, groups.size(), self_name);
+    const auto request = build_usage_request(
+        prompt_override_or(usage_prompt, {reinterpret_cast<const char *>(xmake::sticker_usage_md.data()), xmake::sticker_usage_md.size()}),
+        sticker, *evidence, groups.size(), self_name);
     const auto items = co_await call_model(*this, *helper, helper_model, sticker.id, request.history, request.tools, "sticker_usage");
     inferring.erase(sticker.id);
     if (!items) co_return;

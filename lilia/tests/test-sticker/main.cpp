@@ -122,24 +122,33 @@ void test_usage_store() {
     require(db->describe_sticker(*id, "x", "y", "rejected").has_value() && db->sticker_evidence(*id, 10)->empty(),
             "a rejected sticker loses its snippets");
 
-    // Test evidence window isolation when retention limit > 24 (e.g. 48)
+    // Test evidence window isolation with explicit boundary, including deleted evidence & out-of-order timestamps
     auto id2 = db->add_sticker({.sha1 = "u2", .path = "stickers/u2.png", .media_type = "image/png", .tags = "猫2", .status = "registered"});
     require(id2.has_value(), "add id2");
     for (int i = 0; i < 10; ++i) {
         std::ignore = db->add_sticker_evidence(*id2, {.type = "group", .id = 1}, "old_" + std::to_string(i), false, 200 + i, 50);
     }
     require(db->edit_sticker(*id2, "人工标签", "人工描述").has_value(), "edit id2");
-    for (int i = 0; i < 24; ++i) {
-        std::ignore = db->add_sticker_evidence(*id2, {.type = "group", .id = 1}, "new_" + std::to_string(i), false, 300 + i, 50);
+    const auto boundary = db->sticker_evidence_boundary(*id2);
+    require(boundary.has_value() && *boundary > 0, "boundary recorded");
+
+    // Add 10 snippets to group 2 and 14 snippets to group 3 (with timestamp earlier than old snippets)
+    for (int i = 0; i < 10; ++i) {
+        std::ignore = db->add_sticker_evidence(*id2, {.type = "group", .id = 2}, "new_g2_" + std::to_string(i), false, 100 + i, 50);
     }
-    auto s2 = **db->sticker_by_id(*id2);
-    require(s2.usage_count == 34 && s2.usage_inferred_count == 10, "34 total, 24 fresh");
-    const usize fresh_count = static_cast<usize>(s2.usage_count - s2.usage_inferred_count);
-    const usize eval_limit = std::min(fresh_count, usize{48});
-    auto isolated = db->sticker_evidence(*id2, eval_limit);
-    require(isolated.has_value() && isolated->size() == 24, "reads exactly 24 fresh snippets despite limit 48");
+    for (int i = 0; i < 14; ++i) {
+        std::ignore = db->add_sticker_evidence(*id2, {.type = "group", .id = 3}, "new_g3_" + std::to_string(i), false, 150 + i, 50);
+    }
+    // Delete group 2 evidence (e.g. privacy forget-group)
+    auto forgot_g2 = db->delete_sticker_evidence_of_group(2);
+    require(forgot_g2.has_value() && *forgot_g2 == 10, "deleted 10 snippets from group 2");
+
+    // Now in DB: 10 old snippets (group 1) and 14 new snippets (group 3). Total 24 snippets exist.
+    // Querying with boundary and limit 48 returns ONLY the 14 new snippets; no old snippets leak.
+    auto isolated = db->sticker_evidence(*id2, 48, *boundary);
+    require(isolated.has_value() && isolated->size() == 14, "only post-boundary snippets survive deletion");
     for (const auto &item : *isolated) {
-        require(item.snippet.starts_with("new_"), "no pre-correction snippets leaked into fresh window");
+        require(item.snippet.starts_with("new_g3_"), "strictly no pre-correction snippets leaked");
     }
 }
 
@@ -210,6 +219,18 @@ lighter::Task<> test_sightings() {
     require(evidence->size() == 4 && evidence->back().own &&
                 evidence->back().snippet.contains("[SELF] 莉莉娅: 我不去\n[SELF] 莉莉娅: [这张表情包]\n群友1: 啥意思"),
             "her own sticker is a sighting with the reactions to it");
+
+    // Verify Collector::infer_usage end-to-end excludes pre-correction evidence
+    require(db->edit_sticker(*id, "人工标签", "人工描述").has_value(), "edit in sightings");
+    for (int i = 0; i < 24; ++i) {
+        std::ignore = db->add_sticker_evidence(*id, {.type = "group", .id = 9}, "新使用片段_" + std::to_string(i), false, 2000 + i, 50);
+    }
+    co_await collector.infer_usage(**db->sticker_by_id(*id));
+    const auto &last_history = state->requests.back();
+    const auto *usage_text = std::get_if<provider::TextPart>(&last_history.back().parts.front());
+    require(usage_text && usage_text->text.contains("新使用片段_") && !usage_text->text.contains("一起去吃饭吗") &&
+                !usage_text->text.contains("我不去"),
+            "end-to-end inference strictly excludes pre-correction evidence");
 }
 
 lighter::Task<> test_describe() {
