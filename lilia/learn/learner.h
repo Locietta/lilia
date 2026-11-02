@@ -154,20 +154,6 @@ std::string_view first_sentence(std::string_view meaning);
 std::vector<const store::Jargon *> jargon_matches(const std::vector<store::Jargon> &terms, const std::vector<store::StoredMessage> &log,
                                                   const std::vector<store::FrequentTerm> &frequent, usize limit);
 
-/// "以下黑话来自…" lines for the slang (is_jargon, with a meaning) that occurs
-/// in others' messages of `log`, at most `limit`; empty when none occurs.
-/// Ranked as MaiBot does: by count, but slang that is also one of the chat's
-/// `frequent` terms comes first (marked "同时命中高频词"); ties go to the
-/// term seen earlier, then the longer one.
-std::string jargon_reference(const std::vector<store::Jargon> &terms, const std::vector<store::StoredMessage> &log,
-                             const std::vector<store::FrequentTerm> &frequent, usize limit);
-
-/// Reads the number list `field` of tool `tool` ("3", 3 or "#3"), as 0-based
-/// indices below `count`, deduplicated, at most `limit`. Empty when the tool
-/// was not called.
-std::vector<usize> parse_picks(const std::vector<provider::OutputItem> &items, std::string_view tool, std::string_view field, usize count,
-                               usize limit);
-
 /// Text worth learning from: plain text segments only (no media, mentions or
 /// replies), trimmed; empty when the message has none.
 std::string learnable_text(const onebot::Message &message);

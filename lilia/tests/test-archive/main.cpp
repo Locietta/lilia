@@ -421,8 +421,6 @@ void test_descriptions() {
     require(db->add_media({.chat = chat, .message_id = 1, .kind = "image", .status = "stored", .sha1 = "abc", .description = "一只猫"})
                 .has_value(),
             "media with a description");
-    require(*db->media_description("abc") == "一只猫", "description cache hit by content");
-    require(db->media_description("zzz")->empty(), "cache miss");
     require(db->add_message({.chat = chat, .message_id = 1, .text = "[图片]"}).has_value(), "message");
     require(db->update_message_text(chat, 1, "[图片: 一只猫]").has_value(), "update");
     require(db->recent_messages(chat, 1)->front().text == "[图片: 一只猫]", "the message text is replaced");

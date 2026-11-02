@@ -8,8 +8,6 @@ namespace lilia {
 enum struct ToolOutcomeKind {
     SUCCEEDED,
     FAILED,
-    NOT_STARTED,
-    OUTCOME_UNKNOWN,
 };
 
 /// Durable, provider-independent result of one local tool call. `receipt`

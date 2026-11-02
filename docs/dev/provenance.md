@@ -47,6 +47,14 @@ Local changes since the copy:
   (2026-10-22, for OpenCode). `provider/opencode.*` is lilia's own.
 - `complete_with_retry` fails at once when `retry-after` asks for more than
   10 s instead of sleeping it out (2026-10-22).
+- Unused parts of the copied layer were removed (2026-11-02):
+  `protocol::decode_stream`, `history::instruction_prefix_size` and
+  `append_tool_outcomes`, `Usage::reasoning_tokens` and `context_tokens`,
+  `ClientOptions::temperature`, `ResolvedAuth::headers`, `ToolOutcomeKind`'s
+  two unused values, and the `Error` kinds/codes/factories lilia never
+  produced. The remaining liminal-only surface (`MessagePhase`, `StopKind`,
+  `on_item_started`/`on_assistant_text_delta`, `Role::DEVELOPER`,
+  `ToolKind::WEB_FETCH`) is kept for now so merges with liminal stay cheap.
 
 From liminal `main` at `d520ce6`, keeping the relative paths so fixes can be
 ported in either direction:

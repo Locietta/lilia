@@ -190,8 +190,8 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         co_return;
     }
 
-    // Let image descriptions of the new messages land before deciding, so she
-    // reacts to what a picture shows rather than to "[图片]".
+    // Let the pictures of the new messages be archived before deciding, so
+    // the model can look at them rather than at "[图片]".
     const auto settle_images = [this, &chat, &settings](const std::vector<store::StoredMessage> &messages) -> Task<> {
         if (!archiver || !realtime) co_return;
         std::vector<i64> ids;

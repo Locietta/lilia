@@ -23,8 +23,6 @@ struct ActionEntry {
     bool message_scoped = false;  ///< true if `message_id` / `id` can be resolved from `#<row_id>`
 };
 
-std::span<const ActionEntry> readonly_actions() noexcept;
-
 const ActionEntry *find_readonly_action(std::string_view name) noexcept;
 
 std::vector<const ActionEntry *> search_readonly_actions(std::string_view query);

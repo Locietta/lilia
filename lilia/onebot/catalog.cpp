@@ -233,8 +233,6 @@ constexpr std::pair<std::string_view, std::string_view> k_unicode_emojis[] = {
 
 } // namespace
 
-std::span<const ActionEntry> readonly_actions() noexcept { return k_readonly_actions; }
-
 const ActionEntry *find_readonly_action(std::string_view name) noexcept {
     name = trim(name);
     if (name.empty()) return nullptr;

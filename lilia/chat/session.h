@@ -115,9 +115,6 @@ struct TurnToolSet {
 /// "r3 10-24 21:40「喊大家打游戏」" lines for the tail; empty when none.
 std::string render_reminders(const std::vector<store::Reminder> &reminders, i32 utc_offset_minutes);
 
-/// "r3" or "3" -> 3; nullopt when it is not a reminder number.
-std::optional<i64> parse_reminder(std::string_view text);
-
 /// Built-in tools reached through call_tool, filtered by this chat's capabilities.
 std::vector<provider::ToolDefinition> deferred_tools(const TurnToolSet &set);
 
@@ -126,16 +123,5 @@ std::vector<provider::ToolDefinition> turn_tools(const TurnToolSet &set, std::sp
 
 /// Whether a built-in name is deferred, including tools unavailable in this chat.
 bool is_deferred_tool(std::string_view name);
-
-/// Reads the arguments of one model tool call. Targets are "#<row id>"
-/// among `rows`; waits are clamped to 1..60 seconds. A call it cannot read (a
-/// target not shown, a wait without seconds) gives the receipt telling the
-/// model why. A tool with no arguments for a Plan (search_web, or a name that
-/// is no tool) reads as an empty Plan.
-std::expected<Plan, std::string> parse_call(const provider::ToolCall &call, const std::vector<store::StoredMessage> &rows);
-
-/// parse_call() of the first tool call in `items` (a call it cannot read has
-/// its receipt as the reason); no call means silence.
-Plan parse_plan(const std::vector<provider::OutputItem> &items, const std::vector<store::StoredMessage> &rows);
 
 } // namespace lilia::chat

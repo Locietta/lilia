@@ -20,18 +20,13 @@ enum struct ErrorKind {
     HTTP_STATUS, ///< non-2xx response from the API
     JSON,        ///< failed to encode/decode JSON
     PROTOCOL,    ///< stream violated the Messages API event protocol
-    COMMAND,     ///< malformed or unknown user command
-    TOOL,        ///< tool infrastructure failure (spawn, bad input, ...)
     STORAGE,     ///< durable session state or lease failure
 };
 
 enum struct ErrorCode {
     NONE,
     NOT_FOUND,
-    IO,
-    INVALID_DATA,
     AUTH_NOT_CONFIGURED,
-    AUTH_INVALID,
     /// The provider rejected the request because its input no longer fits
     /// the model's context window. Only the provider knows its own error
     /// vocabulary, so it classifies this at creation.
@@ -81,8 +76,6 @@ struct Error {
             case ErrorKind::HTTP_STATUS: out = "api error (status " + std::to_string(status) + "): "; break;
             case ErrorKind::JSON: out = "json error: "; break;
             case ErrorKind::PROTOCOL: out = "protocol error: "; break;
-            case ErrorKind::COMMAND: out = "command error: "; break;
-            case ErrorKind::TOOL: out = "tool error: "; break;
             case ErrorKind::STORAGE: out = "session storage error: "; break;
         }
         if (!api_type.empty()) {
@@ -141,9 +134,7 @@ struct Error {
     }
 
     static Error protocol(std::string detail) { return {.kind = ErrorKind::PROTOCOL, .detail = std::move(detail)}; }
-    static Error command(std::string detail) { return {.kind = ErrorKind::COMMAND, .detail = std::move(detail)}; }
 
-    static Error tool(std::string detail) { return {.kind = ErrorKind::TOOL, .detail = std::move(detail)}; }
     static Error storage(std::string detail, ErrorCode code = ErrorCode::NONE) {
         return {.kind = ErrorKind::STORAGE, .code = code, .detail = std::move(detail)};
     }

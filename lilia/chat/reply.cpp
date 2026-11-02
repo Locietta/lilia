@@ -253,8 +253,6 @@ Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vecto
         ++sent;
     }
     if (sent == 0) co_return Delivered{};
-    // Background async fact extraction disabled in favor of explicit model memory tools
-    // (remember, update_fact, forget_fact).
 
     std::string said;
     for (usize i = 0; i < sent; ++i) said += (said.empty() ? "" : " ") + bubbles[i];

@@ -5,6 +5,7 @@
 #include <random>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <lighter/async/io/loop.h>
@@ -21,6 +22,16 @@ namespace {
 
 using namespace lilia;
 using lilia::test::require;
+
+/// What `scripts/apply_sticker_edits.py` writes for a person's edit.
+bool person_edit(store::Store &db, i64 id, std::string_view tags, std::string_view description) {
+    auto statement = db.database.prepare("UPDATE stickers SET tags = ?2, description = ?3, modified_by = 'USER' WHERE id = ?1");
+    if (statement.has_error()) return false;
+    statement->bind(1, id);
+    statement->bind(2, tags);
+    statement->bind(3, description);
+    return statement->run().has_value();
+}
 
 void test_snowluma_market_face() {
     // SnowLuma v2.2.1 event-converter/element-codecs.ts, mface.toSegment.
@@ -113,8 +124,7 @@ void test_usage_store() {
     require(db->set_sticker_usage(*id, std::nullopt, std::nullopt, 6).has_value(), "no information");
     sticker = **db->sticker_by_id(*id);
     require(sticker.usage == "当……时发" && sticker.usage_inferred_count == 6, "no information keeps the usage, counts the inference");
-    require(db->edit_sticker(*id, "人工", "人工描述").has_value() && db->set_sticker_usage(*id, "新用法", "机器标签", 7).has_value(),
-            "edit");
+    require(person_edit(*db, *id, "人工", "人工描述") && db->set_sticker_usage(*id, "新用法", "机器标签", 7).has_value(), "edit");
     sticker = **db->sticker_by_id(*id);
     require(sticker.tags == "人工" && sticker.usage == "当……时发", "fresh corrections wait for sufficient new evidence");
     auto forgotten = db->delete_sticker_evidence_of_group(8);
@@ -128,7 +138,7 @@ void test_usage_store() {
     for (int i = 0; i < 10; ++i) {
         std::ignore = db->add_sticker_evidence(*id2, {.type = "group", .id = 1}, "old_" + std::to_string(i), false, 200 + i, 50);
     }
-    require(db->edit_sticker(*id2, "人工标签", "人工描述").has_value(), "edit id2");
+    require(person_edit(*db, *id2, "人工标签", "人工描述"), "edit id2");
     const auto boundary = db->sticker_evidence_boundary(*id2);
     require(boundary.has_value() && *boundary > 0, "boundary recorded");
 
@@ -158,7 +168,7 @@ void test_usage_store() {
         std::ignore = db->add_sticker_evidence(*id3, {.type = "group", .id = 1}, "pre_upgrade_" + std::to_string(i), false, 100 + i, 50);
     }
     // Simulate pre-upgrade sticker edited by USER without a record in sticker_evidence_boundaries
-    require(db->edit_sticker(*id3, "预升级人工标签", "预升级描述").has_value(), "edit id3");
+    require(person_edit(*db, *id3, "预升级人工标签", "预升级描述"), "edit id3");
     // Manually remove boundary record to simulate a pre-upgrade database state
     require(db->database.execute("DELETE FROM sticker_evidence_boundaries WHERE sticker_id = " + std::to_string(*id3)).has_value(),
             "delete boundary record");
@@ -245,7 +255,7 @@ lighter::Task<> test_sightings() {
             "her own sticker is a sighting with the reactions to it");
 
     // Verify Collector::infer_usage end-to-end excludes pre-correction evidence
-    require(db->edit_sticker(*id, "人工标签", "人工描述").has_value(), "edit in sightings");
+    require(db->edit_sticker_model(*id, "人工标签", "人工描述", "一只猫").has_value(), "correction in sightings");
     for (int i = 0; i < 24; ++i) {
         std::ignore = db->add_sticker_evidence(*id, {.type = "group", .id = 9}, "新使用片段_" + std::to_string(i), false, 2000 + i, 50);
     }
@@ -280,7 +290,7 @@ lighter::Task<> test_describe() {
     require(!prompt->text.contains("无语、震惊、开心"), "no example tags to copy");
 
     // Tagging respects the background budget and a person's edits.
-    require(db->edit_sticker(*id, "人工标签", "人工描述").has_value(), "edit");
+    require(person_edit(*db, *id, "人工标签", "人工描述"), "edit");
     co_await collector.tag(**db->sticker_by_id(*id), gif, "");
     auto edited = **db->sticker_by_id(*id);
     require(edited.tags == "人工标签" && edited.description == "人工描述" && edited.status == "registered" && edited.modified_by == "USER",
@@ -394,8 +404,9 @@ void test_store_and_pool() {
 
     // There is no pool cap: every fit sticker becomes a candidate.
     for (int i = 2; i < 240; ++i)
-        require(db->set_sticker_status(ids[add("h" + std::to_string(i)).sha1], "registered").has_value(), "register");
-    require(db->set_sticker_status(h0.id, "registered").has_value() && db->set_sticker_status(h1.id, "registered").has_value(), "register");
+        require(db->describe_sticker(ids[add("h" + std::to_string(i)).sha1], "", "", "registered").has_value(), "register");
+    require(db->describe_sticker(h0.id, "", "", "registered").has_value() && db->describe_sticker(h1.id, "", "", "registered").has_value(),
+            "register");
     require(db->stickers("registered")->size() == 240, "every fit sticker is registered, with no cap");
 
     // Counts are kept for display only; they no longer drive a heat.
@@ -410,14 +421,15 @@ void test_store_and_pool() {
     require((*db->sticker_by_hash("h1"))->used == 1 && (*db->sticker_by_hash("h1"))->last_used == clock, "a send is counted");
 
     // The main model's correction outlasts machine tagging and usage inference.
-    require(db->edit_sticker_model(ids["h1"], "人工标签、无语", "当群友犯蠢时发，表示又气又笑").has_value(), "model edit");
+    require(db->edit_sticker_model(ids["h1"], "人工标签、无语", "当群友犯蠢时发，表示又气又笑", "一只猫摇头").has_value(), "model edit");
     auto edited = **db->sticker_by_hash("h1");
-    require(edited.tags_by == "MODEL" && edited.modified_by == "MODEL" && edited.usage.find("犯蠢") != std::string::npos,
+    require(edited.tags_by == "MODEL" && edited.modified_by == "MODEL" && edited.usage.find("犯蠢") != std::string::npos &&
+                edited.description == "一只猫摇头",
             "model-edited fields are kept");
     require(db->describe_sticker(ids["h1"], "机器描述", "机器标签", "registered").has_value(), "machine tag");
     require(db->set_sticker_usage(ids["h1"], "自动用法", "自动标签", 10).has_value(), "machine usage");
     edited = **db->sticker_by_hash("h1");
-    require(edited.tags == "人工标签、无语" && edited.usage.find("犯蠢") != std::string::npos,
+    require(edited.tags == "人工标签、无语" && edited.usage.find("犯蠢") != std::string::npos && edited.description == "一只猫摇头",
             "machine tagging and usage do not overwrite the model's correction");
 
     require(db->set_sticker_usage(ids["h1"], "新场景", "新标签", 24).has_value(), "evolve corrected prior");
@@ -431,8 +443,8 @@ void test_store_and_pool() {
     require(edited.tags == "人工标签、无语、新标签、语" && edited.usage.find("新场景") != std::string::npos,
             "deduplicate tags by item without false positive substring collisions");
 
-    // A person's edit is protected the same way for tags and description, and resets evidence window.
-    require(db->edit_sticker(ids["h2"], "人工", "人工").has_value(), "person edit");
+    // A person's edit is protected the same way for tags and description.
+    require(person_edit(*db, ids["h2"], "人工", "人工"), "person edit");
     require(db->describe_sticker(ids["h2"], "机器", "机器", "registered").has_value(), "machine tag");
     const auto human = **db->sticker_by_hash("h2");
     require(human.tags == "人工" && human.description == "人工", "a person's fields stay");
@@ -487,8 +499,8 @@ void test_merge_stickers() {
     // Add evidence and boundaries to both
     std::ignore = db->add_sticker_evidence(id1, {.type = "group", .id = 1}, "evidence s1", false, 120, 10);
     std::ignore = db->add_sticker_evidence(id2, {.type = "group", .id = 1}, "evidence s2", false, 130, 10);
-    require(db->edit_sticker_model(id1, "猫猫、摇头", "表示拒绝").has_value(), "model edit for s1");
-    require(db->edit_sticker_model(id2, "摇头、可爱、无语", "当无语时发").has_value(), "model edit for s2");
+    require(db->edit_sticker_model(id1, "猫猫、摇头", "表示拒绝", "猫猫摇头").has_value(), "model edit for s1");
+    require(db->edit_sticker_model(id2, "摇头、可爱、无语", "当无语时发", "小猫晃脑袋").has_value(), "model edit for s2");
 
     auto s1_before = **db->sticker_by_id(id1);
     auto s2_before = **db->sticker_by_id(id2);
@@ -496,13 +508,13 @@ void test_merge_stickers() {
 
     // Verify error conditions:
     // 1. self-merge
-    auto err_self = db->merge_stickers(id1, id1);
+    auto err_self = db->merge_stickers(id1, {id1});
     require(err_self.has_error(), "self-merge must fail");
 
     // 2. non-existent sticker
-    auto err_target_missing = db->merge_stickers(9999, id2);
+    auto err_target_missing = db->merge_stickers(9999, {id2});
     require(err_target_missing.has_error(), "missing target must fail");
-    auto err_dup_missing = db->merge_stickers(id1, 9999);
+    auto err_dup_missing = db->merge_stickers(id1, {9999});
     require(err_dup_missing.has_error(), "missing duplicate must fail");
 
     // 3. already rejected sticker
@@ -514,13 +526,13 @@ void test_merge_stickers() {
     });
     require(id_rej_res.has_value(), "add rejected sticker");
     const i64 id_rej = *id_rej_res;
-    auto err_dup_rejected = db->merge_stickers(id1, id_rej);
+    auto err_dup_rejected = db->merge_stickers(id1, {id_rej});
     require(err_dup_rejected.has_error(), "already rejected duplicate must fail");
-    auto err_target_rejected = db->merge_stickers(id_rej, id2);
+    auto err_target_rejected = db->merge_stickers(id_rej, {id2});
     require(err_target_rejected.has_error(), "rejected target must fail");
 
     // 4. Successful merge
-    auto merge_ok = db->merge_stickers(id1, id2);
+    auto merge_ok = db->merge_stickers(id1, {id2});
     require(merge_ok.has_value(), "successful merge");
 
     auto s1_after = **db->sticker_by_id(id1);
@@ -575,8 +587,8 @@ void test_merge_stickers() {
         .status = "registered",
     });
     require(id3_res.has_value() && id4_res.has_value(), "add s3 and s4");
-    require(db->edit_sticker_model(*id4_res, "", "当赞同对方时发").has_value(), "set usage for s4");
-    require(db->merge_stickers(*id3_res, *id4_res).has_value(), "merge s4 into s3");
+    require(db->edit_sticker_model(*id4_res, "", "当赞同对方时发", "").has_value(), "set usage for s4");
+    require(db->merge_stickers(*id3_res, {*id4_res}).has_value(), "merge s4 into s3");
     auto s3_after = **db->sticker_by_id(*id3_res);
     require(s3_after.usage == "当赞同对方时发", "target adopts duplicate usage when target usage empty");
 

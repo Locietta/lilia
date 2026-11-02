@@ -129,11 +129,6 @@ struct Usage {
     u64 output_tokens = 0;
     u64 cache_read_tokens = 0;
     u64 cache_write_tokens = 0;
-    u64 reasoning_tokens = 0;
-    /// Provider-normalized model context immediately after this response.
-    /// This includes the request input and generated output without double
-    /// counting provider-specific cache accounting fields.
-    u64 context_tokens = 0;
 };
 
 /// Metadata returned once a provider call has finished. Completed output is
@@ -150,15 +145,6 @@ struct ProviderCallCompletion {
 // --- history manipulation ----------------------------------------------
 
 inline bool is_instruction(Role role) { return role == Role::SYSTEM || role == Role::DEVELOPER; }
-
-/// System and developer instructions form an immutable leading prefix. This
-/// is the strongest representation portable across the Responses API and the
-/// Anthropic Messages API.
-inline usize instruction_prefix_size(const History &history) {
-    usize size = 0;
-    while (size < history.size() && is_instruction(history[size].role)) ++size;
-    return size;
-}
 
 inline void append_system(History &history, std::string instructions) {
     history.push_back({.role = Role::SYSTEM, .parts = {TextPart{.text = std::move(instructions)}}});
@@ -188,16 +174,6 @@ inline void append_output_item(History &history, const OutputItem &output) {
             }
         },
         output);
-}
-
-/// All tool results of one round travel in a single user item, in call order.
-inline void append_tool_outcomes(History &history, std::vector<ToolOutcome> outcomes) {
-    Item item{.role = Role::USER};
-    item.parts.reserve(outcomes.size());
-    for (auto &outcome : outcomes) {
-        item.parts.push_back(std::move(outcome));
-    }
-    history.push_back(std::move(item));
 }
 
 } // namespace lilia::provider

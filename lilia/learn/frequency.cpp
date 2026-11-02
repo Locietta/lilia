@@ -262,8 +262,6 @@ bool meaningful(std::string_view token) {
 
 } // namespace
 
-std::string normalize_term(std::string_view token) { return normalize(token); }
-
 std::string normalize_match_text(std::string_view text) {
     std::string out;
     out.reserve(text.size());

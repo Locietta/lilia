@@ -11,8 +11,6 @@ std::string_view tool_outcome_status(ToolOutcomeKind kind) noexcept {
     switch (kind) {
         case ToolOutcomeKind::SUCCEEDED: return "succeeded";
         case ToolOutcomeKind::FAILED: return "failed";
-        case ToolOutcomeKind::NOT_STARTED: return "not_started";
-        case ToolOutcomeKind::OUTCOME_UNKNOWN: return "outcome_unknown";
     }
     std::unreachable();
 }

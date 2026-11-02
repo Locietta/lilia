@@ -242,12 +242,6 @@ std::vector<Segment> finish_pieces(std::vector<Segment> merged) {
 
 } // namespace
 
-std::vector<Segment> split_pieces(std::string_view text) {
-    if (learn::utf8_chars(text).size() < 3)
-        return text.empty() ? std::vector<Segment>{} : std::vector<Segment>{{.text = std::string(text)}};
-    return finish_pieces(raw_pieces(text));
-}
-
 std::vector<Segment> split_segments(std::string_view text, std::mt19937 &rng) {
     std::uniform_real_distribution<double> chance(0.0, 1.0);
     const auto chars = learn::utf8_chars(text);

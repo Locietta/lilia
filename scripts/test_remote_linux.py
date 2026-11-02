@@ -42,6 +42,9 @@ def worktree_files(repo: Path) -> list[bytes]:
     ).split(b"\0")
     files = [path for path in root if path]
     files.extend(b"xmake/" + path for path in xmake if path)
+    # Files deleted from the worktree but not yet committed are still cached in
+    # the index; rsync would fail on them.
+    files = [path for path in files if (repo / os.fsdecode(path)).exists()]
     return sorted(files)
 
 

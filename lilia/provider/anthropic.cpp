@@ -132,7 +132,6 @@ struct MessageRequest {
     std::optional<Thinking> thinking;
     std::optional<OutputConfig> output_config;
     std::optional<ToolChoice> tool_choice;
-    std::optional<double> temperature;
     /// Automatic prompt caching: the breakpoint goes on the last cacheable block.
     std::optional<CacheControl> cache_control;
 };
@@ -367,16 +366,13 @@ provider::StopKind to_stop_kind(std::string_view stop_reason) {
 }
 
 provider::ProviderCallCompletion to_call_completion(wire::AssistantMessage message) {
-    const auto context_tokens = message.usage.input_tokens + message.usage.output_tokens + message.usage.cache_read_input_tokens +
-                                message.usage.cache_creation_input_tokens;
     return {
         .stop = to_stop_kind(message.stop_reason),
         .stop_detail = std::move(message.stop_reason),
         .usage = {.input_tokens = message.usage.input_tokens,
                   .output_tokens = message.usage.output_tokens,
                   .cache_read_tokens = message.usage.cache_read_input_tokens,
-                  .cache_write_tokens = message.usage.cache_creation_input_tokens,
-                  .context_tokens = context_tokens},
+                  .cache_write_tokens = message.usage.cache_creation_input_tokens},
         .model = std::move(message.model),
         .request_id = std::move(message.request_id),
     };
@@ -867,9 +863,6 @@ Task<provider::ProviderCallCompletion, Error> attempt_stream(http::Client &http_
     if (!auth.bearer_token.empty()) {
         request.bearer_auth(auth.bearer_token);
     }
-    for (const auto &header : auth.headers) {
-        request.header(header.name, header.value);
-    }
 
     auto streamed = co_await std::move(request).stream();
     if (!streamed) {
@@ -970,7 +963,6 @@ Result<std::string> encode_complete_request(const provider::History &history, co
         if (options.require_tool) request.tool_choice = wire::MessageRequest::ToolChoice{.type = "any"};
     }
     if (options.prompt_cache) request.cache_control = wire::CacheControl{};
-    request.temperature = options.temperature;
     if (options.reasoning_effort) {
         request.thinking = wire::MessageRequest::Thinking{};
         request.output_config = wire::MessageRequest::OutputConfig{.effort = *options.reasoning_effort};
@@ -983,23 +975,6 @@ Result<std::string> encode_complete_request(const provider::History &history, co
         return outcome_error(Error::json(std::move(encoded).error(), "request body"));
     }
     return *std::move(encoded);
-}
-
-Result<provider::ProviderCallCompletion> decode_stream(std::span<const http::sse::Event> events, const provider::StreamCallbacks &callbacks,
-                                                       std::string request_id) {
-    StreamAccumulator accumulator;
-    accumulator.message.request_id = std::move(request_id);
-    for (const auto &event : events) {
-        auto consumed = accumulator.consume(event, callbacks);
-        if (!consumed) {
-            return outcome_error(std::move(consumed).error());
-        }
-    }
-    auto message = std::move(accumulator).finish();
-    if (!message) {
-        return outcome_error(std::move(message).error());
-    }
-    return to_call_completion(*std::move(message));
 }
 
 } // namespace protocol

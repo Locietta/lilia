@@ -290,9 +290,10 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
         });
         tools.push_back({
             .name = "update_sticker",
-            .description =
-                "修正一张表情包的标签或用法。看清候选和上下文后，如果标签/用法明显不对或太窄，写更准确的内容；改过之后自动打标不会再覆盖",
+            .description = "修正一张表情包的画面描述、标签或用法。看清候选和上下文后，如果描述/标签/用法明显不对或太窄，写更准确的内容；"
+                           "改过之后自动打标不会再覆盖这些字段",
             .input_schema = {.properties = {{"sticker", property("string", "表情包编号，例如 \"s12\"")},
+                                            {"description", property("string", "可选，新的画面/动作描述，一句话（四十字以内）")},
                                             {"tags", property("string", "可选，新的标签，最多 5 个，用顿号分开")},
                                             {"usage", property("string", "可选，新的用法，一句话：当……时发，表示……（四十字以内）")}},
                              .required = {"sticker"}},
@@ -304,6 +305,7 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
             .input_schema = {.properties = {{"sticker", property("string", "要保留的主表情包编号，例如 \"s12\"")},
                                             {"duplicate",
                                              property("string", "要剔除并合并到主表情包的重复表情包编号，例如 \"s15\"（支持多个编号）")},
+                                            {"description", property("string", "可选，合并后的画面/动作描述，一句话（四十字以内）")},
                                             {"tags", property("string", "可选，合并后的标签，最多 5 个，用顿号分开")},
                                             {"usage", property("string", "可选，合并后的用法，一句话（四十字以内）")}},
                              .required = {"sticker", "duplicate"}},
@@ -697,16 +699,6 @@ std::expected<Plan, std::string> parse_call(const provider::ToolCall &call, cons
     };
 }
 
-Plan parse_plan(const std::vector<provider::OutputItem> &items, const std::vector<store::StoredMessage> &rows) {
-    for (const auto &item : items) {
-        if (const auto *tool = std::get_if<provider::ToolCallItem>(&item)) {
-            auto plan = parse_call(tool->call, rows);
-            return plan ? *std::move(plan) : Plan{.reason = std::move(plan).error()};
-        }
-    }
-    return {.reason = "no tool call"};
-}
-
 std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet &offered) {
     std::vector<ToolHandler> handlers;
     handlers.reserve(20);
@@ -800,16 +792,22 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
             if (sticker.status == "rejected") co_return Step{.receipt = "这张表情包被筛掉了（不适合发），不修改。"};
             auto tags = std::string(trim(string_field(call.input, "tags")));
             auto usage = std::string(trim(string_field(call.input, "usage")));
-            if (tags.empty() && usage.empty()) co_return Step{.receipt = "tags 和 usage 至少填一个；只改一个时另一个保持原样。"};
+            auto description = std::string(trim(string_field(call.input, "description")));
+            if (tags.empty() && usage.empty() && description.empty())
+                co_return Step{.receipt = "描述、tags 和 usage 至少填一个；只改一个时另外两个保持原样。"};
             if (tags.size() > 300) tags = bounded_utf8(tags, 300);
             if (usage.size() > 300) usage = bounded_utf8(usage, 300);
+            if (description.size() > 300) description = bounded_utf8(description, 300);
             if (tags.empty()) tags = sticker.tags;
             if (usage.empty()) usage = sticker.usage;
-            auto edited = ctx.responder->store.edit_sticker_model(sticker.id, tags, usage);
+            if (description.empty()) description = sticker.description;
+            auto edited = ctx.responder->store.edit_sticker_model(sticker.id, tags, usage, description);
             if (edited.has_error()) co_return Step{.receipt = "没改成功。"};
-            log::info("{} updated sticker {}: [{}] {}", detail::describe(ctx.chat), sticker::handle(sticker), tags, usage);
-            co_return Step{.receipt = std::format("已更新 {}：标签：{}｜用法：{}。以后自动打标不会再覆盖这两个字段。",
-                                                  sticker::handle(sticker), tags, usage.empty() ? "（还没记下）" : usage)};
+            log::info("{} updated sticker {}: [{}] [{}] [{}]", detail::describe(ctx.chat), sticker::handle(sticker), description, tags,
+                      usage);
+            co_return Step{.receipt = std::format("已更新 {}：描述：{}｜标签：{}｜用法：{}。以后自动打标不会再覆盖这些字段。",
+                                                  sticker::handle(sticker), description.empty() ? "（还没有）" : description,
+                                                  tags.empty() ? "（还没有）" : tags, usage.empty() ? "（还没有）" : usage)};
         },
     });
 
@@ -902,14 +900,17 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
 
             auto tags = std::string(trim(string_field(call.input, "tags")));
             auto usage = std::string(trim(string_field(call.input, "usage")));
+            auto description = std::string(trim(string_field(call.input, "description")));
             if (tags.size() > 300) tags = bounded_utf8(tags, 300);
             if (usage.size() > 300) usage = bounded_utf8(usage, 300);
-            if (!tags.empty() || !usage.empty()) {
+            if (description.size() > 300) description = bounded_utf8(description, 300);
+            if (!tags.empty() || !usage.empty() || !description.empty()) {
                 auto updated = ctx.responder->store.sticker_by_id(*target_id);
                 if (updated.has_value() && *updated) {
                     if (tags.empty()) tags = (*updated)->tags;
                     if (usage.empty()) usage = (*updated)->usage;
-                    std::ignore = ctx.responder->store.edit_sticker_model(*target_id, tags, usage);
+                    if (description.empty()) description = (*updated)->description;
+                    std::ignore = ctx.responder->store.edit_sticker_model(*target_id, tags, usage, description);
                 }
             }
 
@@ -922,8 +923,8 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
             log::info("{} merged sticker(s) {} into {}", detail::describe(ctx.chat), dup_names, target_name);
 
             std::string receipt = std::format("已将表情包 {} 合并到 {}，并从候选库中剔除 {}。", dup_names, target_name, dup_names);
-            if (!tags.empty() || !usage.empty()) {
-                receipt += std::format(" 已更新 {} 的标签与用法。", target_name);
+            if (!tags.empty() || !usage.empty() || !description.empty()) {
+                receipt += std::format(" 已更新 {} 的描述、标签与用法。", target_name);
             }
             co_return Step{.receipt = std::move(receipt)};
         },

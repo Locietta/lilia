@@ -212,15 +212,6 @@ Result<std::vector<MediaRecord>> Store::message_media(const ChatKey &chat, i64 m
     return media;
 }
 
-Result<std::string> Store::media_description(std::string_view sha1) {
-    auto statement = database.prepare("SELECT description FROM media WHERE sha1 = ?1 AND description != '' LIMIT 1");
-    if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
-    statement->bind(1, sha1);
-    auto row = statement->step();
-    if (row.has_error()) return lighter::outcome_error(std::move(row).error());
-    return *row ? statement->column_text(0) : std::string();
-}
-
 Result<i64> Store::add_reminder(const Reminder &reminder) {
     auto statement = database.prepare("INSERT INTO reminders (chat_type, chat_id, created, due, note) VALUES (?1, ?2, ?3, ?4, ?5)");
     if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());

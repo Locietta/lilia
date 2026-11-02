@@ -48,7 +48,6 @@ struct MessageEvent {
     std::optional<std::string> group_name;
     Sender sender;
     Message message;
-    std::string raw_message;
 
     bool is_group() const noexcept { return message_type == "group" && group_id.has_value(); }
 };
@@ -58,7 +57,6 @@ struct MetaEvent {
     i64 self_id = 0;
     std::string meta_event_type; ///< "lifecycle" or "heartbeat"
     std::string sub_type;
-    std::optional<i64> interval;
 };
 
 /// A notice. Those lilia reads:

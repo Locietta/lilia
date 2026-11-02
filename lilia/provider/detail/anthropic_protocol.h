@@ -2,12 +2,9 @@
 
 #include <chrono>
 #include <optional>
-#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
-
-#include <lighter/http/sse.h>
 
 #include <lilia/error.h>
 #include <lilia/provider/anthropic.h>
@@ -24,10 +21,5 @@ Result<std::string> encode_complete_request(const provider::History &history, co
 /// rejections with ErrorCode::CONTEXT_EXHAUSTED.
 Error decode_status_error(int status, std::string_view body, std::string request_id,
                           std::optional<std::chrono::milliseconds> retry_after = std::nullopt);
-
-/// Decode an already framed sequence of Anthropic server-sent events.
-/// Network chunk framing is tested independently by lighter::http::sse.
-Result<provider::ProviderCallCompletion> decode_stream(std::span<const lighter::http::sse::Event> events,
-                                                       const provider::StreamCallbacks &callbacks = {}, std::string request_id = {});
 
 } // namespace lilia::anthropic::protocol

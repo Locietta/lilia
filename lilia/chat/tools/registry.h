@@ -92,10 +92,6 @@ std::string render_tool_definitions(std::span<const provider::ToolDefinition> de
 /// is no tool) reads as an empty Plan.
 std::expected<Plan, std::string> parse_call(const provider::ToolCall &call, const std::vector<store::StoredMessage> &rows);
 
-/// parse_call() of the first tool call in `items` (a call it cannot read has
-/// its receipt as the reason); no call means silence.
-Plan parse_plan(const std::vector<provider::OutputItem> &items, const std::vector<store::StoredMessage> &rows);
-
 /// "r3" or "3" -> 3; nullopt when it is not a reminder number.
 std::optional<i64> parse_reminder(std::string_view text);
 

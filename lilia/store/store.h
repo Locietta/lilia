@@ -73,9 +73,6 @@ struct Store {
     /// Media rows of one message, in segment order.
     Result<std::vector<MediaRecord>> message_media(const ChatKey &chat, i64 message_id);
 
-    /// A description already made for the same content; empty when none.
-    Result<std::string> media_description(std::string_view sha1);
-
     /// Replaces the plain-text projection of a stored message (e.g. once its
     /// images have been described).
     Result<void> update_message_text(const ChatKey &chat, i64 message_id, std::string_view text);
@@ -175,10 +172,9 @@ struct Store {
     /// Machine tags and the status; the tags and description of a sticker a
     /// person or the chat model edited stay as they are.
     Result<void> describe_sticker(i64 id, std::string_view description, std::string_view tags, std::string_view status);
-    /// A person's tags and description, kept from then on.
-    Result<void> edit_sticker(i64 id, std::string_view tags, std::string_view description);
-    /// The chat model's correction; resets the evidence window for additive learning.
-    Result<void> edit_sticker_model(i64 id, std::string_view tags, std::string_view usage);
+    /// The chat model's correction of the description, tags and usage; resets
+    /// the evidence window for additive learning.
+    Result<void> edit_sticker_model(i64 id, std::string_view tags, std::string_view usage, std::string_view description);
     /// Adds a sighting's snippet (only the newest `keep` stay) and counts it;
     /// returns the sticker as it is now.
     Result<Sticker> add_sticker_evidence(i64 id, const ChatKey &chat, std::string_view snippet, bool own, i64 time, usize keep);
@@ -191,14 +187,12 @@ struct Store {
     Result<void> set_sticker_usage(i64 id, std::optional<std::string_view> usage, std::optional<std::string_view> tags, i64 at_count);
     /// Forgets a group's snippets; returns how many went.
     Result<i64> delete_sticker_evidence_of_group(i64 chat_id);
-    Result<void> set_sticker_status(i64 id, std::string_view status);
     /// Counts one of her sends.
     Result<void> sticker_used(i64 id, i64 time);
     /// Stickers with this status, most seen first.
     Result<std::vector<Sticker>> stickers(std::string_view status);
     /// Merges one or more duplicate stickers into a target sticker, setting duplicate
     /// status to "rejected" and pruning their evidence.
-    Result<void> merge_stickers(i64 target_id, i64 duplicate_id);
     Result<void> merge_stickers(i64 target_id, const std::vector<i64> &duplicate_ids);
 
     Result<void> add_fact(const PersonFact &fact);

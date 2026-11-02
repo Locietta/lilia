@@ -180,41 +180,11 @@ Result<void> Store::describe_sticker(i64 id, std::string_view description, std::
     return database.execute("COMMIT");
 }
 
-Result<void> Store::edit_sticker(i64 id, std::string_view tags, std::string_view description) {
-    if (auto begun = database.execute("BEGIN"); begun.has_error()) return begun;
-    auto statement = database.prepare("UPDATE stickers SET tags = ?2, description = ?3, modified_by = 'USER', "
-                                      "usage_inferred_count = usage_count WHERE id = ?1");
-    if (statement.has_error()) {
-        (void) database.execute("ROLLBACK");
-        return lighter::outcome_error(std::move(statement).error());
-    }
-    statement->bind(1, id);
-    statement->bind(2, tags);
-    statement->bind(3, description);
-    if (auto ran = statement->run(); ran.has_error()) {
-        (void) database.execute("ROLLBACK");
-        return ran;
-    }
-    auto bound = database.prepare("INSERT INTO sticker_evidence_boundaries (sticker_id, evidence_id) "
-                                  "VALUES (?1, coalesce((SELECT max(id) FROM sticker_evidence WHERE sticker_id = ?1), 0)) "
-                                  "ON CONFLICT(sticker_id) DO UPDATE SET evidence_id = excluded.evidence_id");
-    if (bound.has_error()) {
-        (void) database.execute("ROLLBACK");
-        return lighter::outcome_error(std::move(bound).error());
-    }
-    bound->bind(1, id);
-    if (auto ran = bound->run(); ran.has_error()) {
-        (void) database.execute("ROLLBACK");
-        return ran;
-    }
-    return database.execute("COMMIT");
-}
-
-Result<void> Store::edit_sticker_model(i64 id, std::string_view tags, std::string_view usage) {
+Result<void> Store::edit_sticker_model(i64 id, std::string_view tags, std::string_view usage, std::string_view description) {
     // Start a fresh evidence window after an explicit correction.
     if (auto begun = database.execute("BEGIN"); begun.has_error()) return begun;
-    auto statement = database.prepare("UPDATE stickers SET tags = ?2, usage = ?3, modified_by = 'MODEL', tags_by = 'MODEL', "
-                                      "usage_inferred_count = usage_count WHERE id = ?1");
+    auto statement = database.prepare("UPDATE stickers SET tags = ?2, usage = ?3, description = ?4, modified_by = 'MODEL', "
+                                      "tags_by = 'MODEL', usage_inferred_count = usage_count WHERE id = ?1");
     if (statement.has_error()) {
         (void) database.execute("ROLLBACK");
         return lighter::outcome_error(std::move(statement).error());
@@ -222,6 +192,7 @@ Result<void> Store::edit_sticker_model(i64 id, std::string_view tags, std::strin
     statement->bind(1, id);
     statement->bind(2, tags);
     statement->bind(3, usage);
+    statement->bind(4, description);
     if (auto ran = statement->run(); ran.has_error()) {
         (void) database.execute("ROLLBACK");
         return ran;
@@ -369,14 +340,6 @@ Result<i64> Store::delete_sticker_evidence_of_group(i64 chat_id) {
     return static_cast<i64>(sqlite3_changes(database.value));
 }
 
-Result<void> Store::set_sticker_status(i64 id, std::string_view status) {
-    auto statement = database.prepare("UPDATE stickers SET status = ?2 WHERE id = ?1");
-    if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
-    statement->bind(1, id);
-    statement->bind(2, status);
-    return statement->run();
-}
-
 Result<void> Store::sticker_used(i64 id, i64 time) {
     auto statement = database.prepare("UPDATE stickers SET used = used + 1, last_used = ?2 WHERE id = ?1");
     if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
@@ -399,8 +362,6 @@ Result<std::vector<Sticker>> Store::stickers(std::string_view status) {
     }
     return stickers;
 }
-
-Result<void> Store::merge_stickers(i64 target_id, i64 duplicate_id) { return merge_stickers(target_id, std::vector<i64>{duplicate_id}); }
 
 Result<void> Store::merge_stickers(i64 target_id, const std::vector<i64> &duplicate_ids) {
     if (duplicate_ids.empty()) return {};

@@ -31,10 +31,6 @@ struct Segment {
 /// whole, except 1% of the time it goes out one character at a time.
 std::vector<Segment> split_segments(std::string_view text, std::mt19937 &rng);
 
-/// split_segments without the random merging (and without the 1% split into
-/// single characters): the pieces before they merge.
-std::vector<Segment> split_pieces(std::string_view text);
-
 /// MaiBot's _merge_processed_segments_to_max_count: packs `segments` into at
 /// most `max_count` messages of about even size; a typo correction keeps
 /// starting a message of its own when possible. Pieces are joined by a space

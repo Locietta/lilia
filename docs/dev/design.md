@@ -477,8 +477,9 @@ asks every configured engine and prints what each found.
      sample without memory), marking ones she sent within a day;
      `send_sticker(s<id>)` sends the one it picks. The main chat model now has a
      deferred `update_sticker` tool (through `call_tool`, limit 3 per turn) with
-     `sticker` plus optional `tags` and `usage`: it can correct a machine tag or
-     usage after seeing the candidates and context. Once edited,
+     `sticker` plus optional `description`, `tags` and `usage`: it can correct a
+     machine description, tag or usage after seeing the candidates and context.
+     Once edited,
      `modified_by = 'MODEL'`, `tags_by = 'MODEL'`, and machine tagging and usage
      inference preserve the correction; usage learning may append scenarios after 24 new snippets. Candidate results include two recent anonymised evidence snippets. A later model edit can
      still change them. Rejected

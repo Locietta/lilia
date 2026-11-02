@@ -377,16 +377,6 @@ std::string stable_text(const provider::History &history) {
     return out;
 }
 
-/// The cached text part of a helper request.
-std::string cached_part(const provider::History &history) {
-    for (const auto &item : history) {
-        for (const auto &part : item.parts) {
-            if (const auto *text = std::get_if<provider::TextPart>(&part); text && text->cache) return text->text;
-        }
-    }
-    return {};
-}
-
 Task<> test_cacheable_prompts() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
@@ -637,23 +627,41 @@ Task<> test_stickers() {
                 onebot::data_string(h.outgoing[1].front(), "file") == "https://multimedia.nt.qq.com.cn/cat",
             "a sticker is repeated as the same sticker");
 
-    // The main model can correct the single-shot tags/usage through call_tool.
+    // The main model can correct the single-shot description, tags and usage through call_tool.
     h.clock += 120;
     h.model->answer = [speechless](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return analysed("改好了", test::tool_call("stay_silent", R"({"reason":"改好了"})"));
         return analysed(
-            "标签和用法都不够准",
+            "描述、标签和用法都不够准",
             test::tool_call(
                 "call_tool",
                 std::format(
-                    R"({{"name":"update_sticker","arguments":{{"sticker":"s{}","tags":"无语、震惊、笑死","usage":"当群友说离谱话时发，表示无语又想笑"}}}})",
+                    R"({{"name":"update_sticker","arguments":{{"sticker":"s{}","description":"一只猫瞪大眼睛，配字「啊？」","tags":"无语、震惊、笑死","usage":"当群友说离谱话时发，表示无语又想笑"}}}})",
                     speechless)));
     };
     std::ignore = h.say(3, 20001, "小明", {onebot::text_segment("这也太离谱了")});
     co_await h.responder->run_turn(k_chat);
     const auto edited = **h.store.sticker_by_id(speechless);
-    require(edited.tags == "无语、震惊、笑死" && edited.usage.find("离谱") != std::string::npos && edited.modified_by == "MODEL",
+    require(edited.description == "一只猫瞪大眼睛，配字「啊？」" && edited.tags == "无语、震惊、笑死" &&
+                edited.usage.find("离谱") != std::string::npos && edited.modified_by == "MODEL",
             "the main model's correction is stored and marked as MODEL");
+
+    // A description-only correction keeps the fields it does not name.
+    h.clock += 120;
+    h.model->answer = [speechless](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return analysed("改好了", test::tool_call("stay_silent", R"({"reason":"改好了"})"));
+        return analysed(
+            "只改画面描述",
+            test::tool_call(
+                "call_tool",
+                std::format(R"({{"name":"update_sticker","arguments":{{"sticker":"s{}","description":"猫瞪大眼睛"}}}})", speechless)));
+    };
+    std::ignore = h.say(4, 20001, "小明", {onebot::text_segment("图里是什么")});
+    co_await h.responder->run_turn(k_chat);
+    const auto described = **h.store.sticker_by_id(speechless);
+    require(described.description == "猫瞪大眼睛" && described.tags == "无语、震惊、笑死" &&
+                described.usage.find("离谱") != std::string::npos,
+            "a description-only correction leaves tags and usage as they were");
     co_await tasks.join();
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);

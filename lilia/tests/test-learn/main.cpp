@@ -180,21 +180,6 @@ void test_jargon() {
         {.content = "也觉得", .meaning = "普通", .is_jargon = 0, .count = 50},
     };
     const std::vector<store::StoredMessage> log{{.text = "这卡太T0了 xswl"}, {.text = "也觉得", .from_self = true}};
-    const auto notes = learn::jargon_reference(terms, log, {}, 10);
-    require(notes.find("以下黑话来自当前上下文中其他用户消息的机械匹配") == 0 && notes.find("1. xswl：笑死我了\n") != std::string::npos &&
-                notes.find("2. T0：最强一档\n") != std::string::npos && notes.find("急了") == std::string::npos &&
-                notes.find("也觉得") == std::string::npos,
-            "slang with a meaning that others used, most seen first, each meaning's first sentence only");
-    require(learn::jargon_reference(terms, {}, {}, 10).empty(), "nothing matched");
-    const auto boosted = learn::jargon_reference(terms, log, {{.term = "t0", .occurrence_count = 3, .rank = 1}}, 10);
-    require(boosted.find("1. T0：最强一档，同时命中高频词\n") != std::string::npos &&
-                boosted.find("2. xswl：笑死我了\n") != std::string::npos,
-            "slang that is also a frequent term of the chat comes first");
-    const std::vector<store::StoredMessage> later{{.text = "xswl"}, {.text = "T0 还是 xswl"}};
-    const std::vector<store::Jargon> even{{.content = "T0", .meaning = "a", .is_jargon = 1, .count = 5},
-                                          {.content = "xswl", .meaning = "b", .is_jargon = 1, .count = 5}};
-    require(learn::jargon_reference(even, later, {}, 10).find("1. xswl：b\n2. T0：a\n") != std::string::npos,
-            "equal counts: the term seen earlier first");
 
     const auto matched = learn::jargon_matches(terms, log, {}, 10);
     require(matched.size() == 2 && matched[0]->content == "xswl" && matched[1]->content == "T0",
@@ -238,21 +223,6 @@ void test_jargon() {
     const auto common_hits = learn::known_hits(lines_with_common, {"系统", "环境", "200", "卡手", "展开链"});
     require(common_hits.size() == 2 && common_hits[0].content == "卡手" && common_hits[1].content == "展开链",
             "known_hits ignores common words and pure numbers");
-
-    const std::vector<store::Jargon> old_terms{
-        {.content = "系统", .meaning = "游戏机制", .is_jargon = 1, .count = 10, .created_by = "AI"},
-        {.content = "200", .meaning = "两百", .is_jargon = 1, .count = 10, .created_by = "AI"},
-        {.content = "卡手", .meaning = "起手牌不好", .is_jargon = 1, .count = 10, .created_by = "AI"},
-        {.content = "环境", .meaning = "当前主流卡组生态", .is_jargon = 1, .count = 10, .created_by = "MANUAL"},
-    };
-    const std::vector<store::StoredMessage> sample_log{
-        {.text = "这个系统在当前环境下很容易卡手 200"},
-    };
-    const auto ref = learn::jargon_reference(old_terms, sample_log, {}, 10);
-    require(ref.find("卡手：起手牌不好") != std::string::npos, "real slang included");
-    require(ref.find("环境：当前主流卡组生态") != std::string::npos, "MANUAL common word included");
-    require(ref.find("系统") == std::string::npos, "AI common word skipped");
-    require(ref.find("200") == std::string::npos, "AI number skipped");
 }
 
 void test_sharing() {
@@ -362,7 +332,6 @@ void test_frequency() {
     require(joined(learn::term_phrases(terms)) == "c++ node/node js/c++ node js", "phrases of 2 and 3 tokens");
     const auto chat = learn::meaningful_terms("这卡太T0了 xswl 哈哈哈 123 ！！");
     require(joined(chat) == "这卡/t0/xswl" && joined(learn::term_phrases(chat)) == "t0 xswl", "laughter, numbers and punctuation dropped");
-    require(learn::normalize_term("  《Hello   World》 ") == "hello world", "token normalisation");
     require(learn::normalize_match_text(" XSWL  好耶\n ") == "xswl 好耶", "match normalisation");
     const auto tallies = learn::count_terms({"白龙卡组真好玩", "白龙卡组又赢了", "今天打白龙", "C++ 写机器人", "c++ 写 bot"});
     require(tallies.size() == 2 && tallies[0].term == "白龙卡组" && tallies[0].count == 2 && tallies[0].message_count == 2 &&

@@ -324,58 +324,54 @@ Task<ToolOutcome> Manager::call(const Tool &tool, const provider::ToolCall &call
         co_return outcome;
     }
     std::string text;
-    if (budget.calls++ >= config.max_calls_per_turn || budget.bytes >= config.max_turn_bytes) {
+    ++budget.calls;
+    auto params = object();
+    params["name"] = tool.original;
+    params["arguments"] = call.input;
+    auto response =
+        co_await lighter::with_timeout(tool.server->request("tools/call", std::move(params)), std::chrono::seconds(config.timeout_seconds));
+    if (!response || !*response) {
         outcome.kind = ToolOutcomeKind::FAILED;
-        text = "MCP turn budget exhausted";
+        text = "MCP server unavailable or call timed out";
+        tool.server->disconnect();
     } else {
-        auto params = object();
-        params["name"] = tool.original;
-        params["arguments"] = call.input;
-        auto response = co_await lighter::with_timeout(tool.server->request("tools/call", std::move(params)),
-                                                       std::chrono::seconds(config.timeout_seconds));
-        if (!response || !*response) {
+        const auto &result = **response;
+        const auto *error = field(result, "isError");
+        if (error && error->is_boolean() && error->get_boolean()) outcome.kind = ToolOutcomeKind::FAILED;
+        if (const auto *content = field(result, "content"); !content || !content->is_array()) {
             outcome.kind = ToolOutcomeKind::FAILED;
-            text = "MCP server unavailable or call timed out";
-            tool.server->disconnect();
-        } else {
-            const auto &result = **response;
-            const auto *error = field(result, "isError");
-            if (error && error->is_boolean() && error->get_boolean()) outcome.kind = ToolOutcomeKind::FAILED;
-            if (const auto *content = field(result, "content"); !content || !content->is_array()) {
-                outcome.kind = ToolOutcomeKind::FAILED;
-                text = "Invalid MCP tool result";
-            }
-            bool has_text = false;
-            auto append = [&](std::string part) {
-                if (!text.empty()) text += '\n';
-                text += part;
-            };
-            if (const auto *content = field(result, "content"); content && content->is_array()) {
-                for (const auto &item : content->get_array()) {
-                    const auto type = string(item, "type");
-                    if (type == "text") {
-                        auto part = string(item, "text");
-                        has_text |= !part.empty();
-                        append(std::move(part));
-                    } else if (type == "image")
-                        append("[图片]");
-                    else if (type == "audio")
-                        append("[音频]");
-                    else if (type == "resource_link")
-                        append(string(item, "name") + " " + string(item, "uri"));
-                    else if (type == "resource") {
-                        if (auto *resource = field(item, "resource")) append(string(*resource, "text"));
-                    }
+            text = "Invalid MCP tool result";
+        }
+        bool has_text = false;
+        auto append = [&](std::string part) {
+            if (!text.empty()) text += '\n';
+            text += part;
+        };
+        if (const auto *content = field(result, "content"); content && content->is_array()) {
+            for (const auto &item : content->get_array()) {
+                const auto type = string(item, "type");
+                if (type == "text") {
+                    auto part = string(item, "text");
+                    has_text |= !part.empty();
+                    append(std::move(part));
+                } else if (type == "image")
+                    append("[图片]");
+                else if (type == "audio")
+                    append("[音频]");
+                else if (type == "resource_link")
+                    append(string(item, "name") + " " + string(item, "uri"));
+                else if (type == "resource") {
+                    if (auto *resource = field(item, "resource")) append(string(*resource, "text"));
                 }
             }
-            if (!has_text)
-                if (auto *structured = field(result, "structuredContent")) append(encode(*structured));
         }
-        if (outcome.kind == ToolOutcomeKind::FAILED) {
-            if (++tool.server->failures >= 2) tool.server->disconnect();
-        } else
-            tool.server->failures = 0;
+        if (!has_text)
+            if (auto *structured = field(result, "structuredContent")) append(encode(*structured));
     }
+    if (outcome.kind == ToolOutcomeKind::FAILED) {
+        if (++tool.server->failures >= 2) tool.server->disconnect();
+    } else
+        tool.server->failures = 0;
     const auto limit = std::min(config.max_result_bytes, config.max_turn_bytes - std::min(budget.bytes, config.max_turn_bytes));
     if (limit >= prefix.size() + suffix.size()) {
         const auto available = limit - prefix.size() - suffix.size();

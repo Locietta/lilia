@@ -22,10 +22,6 @@ inline constexpr i64 k_frequent_min_count = 2;
 inline constexpr usize k_frequent_batch_limit = 1000;
 inline constexpr usize k_max_frequent_terms = 1000;
 
-/// _normalize_token: trimmed, lower-cased, stripped of surrounding
-/// punctuation, inner whitespace collapsed to one space.
-std::string normalize_term(std::string_view token);
-
 /// _normalize_match_text (jargon_context_matcher.py): lower-cased, whitespace
 /// runs collapsed to one space, trimmed.
 std::string normalize_match_text(std::string_view text);

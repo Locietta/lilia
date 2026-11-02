@@ -119,9 +119,6 @@ std::string self_state(Responder *r, const store::ChatKey &chat, std::string_vie
                 }
 
                 std::string reason = string_field(call.input, "reason");
-                if (reason.empty() && call.name == "reply") {
-                    reason = string_field(call.input, "intent");
-                }
                 if (reason.size() > 80) {
                     reason = bounded_utf8(reason, 80);
                 }

@@ -209,12 +209,6 @@ provider::ToolDefinition object_list_tool(std::string name, std::string descript
     };
 }
 
-/// A tool whose single argument is a list of numbers (as strings).
-provider::ToolDefinition pick_tool(std::string name, std::string description, std::string field, std::string field_description) {
-    return object_list_tool(std::move(name), std::move(description), std::move(field), std::move(field_description),
-                            R"({"type": "string"})");
-}
-
 std::string prompt_of(std::span<const std::byte> embedded, std::string_view name) {
     return chat::fill_template({reinterpret_cast<const char *>(embedded.data()), embedded.size()}, {{"name", name}});
 }
@@ -554,45 +548,6 @@ std::vector<const store::Jargon *> jargon_matches(const std::vector<store::Jargo
     out.reserve(matches.size());
     for (const auto &m : matches) out.push_back(m.term);
     return out;
-}
-
-std::string jargon_reference(const std::vector<store::Jargon> &terms, const std::vector<store::StoredMessage> &log,
-                             const std::vector<store::FrequentTerm> &frequent, usize limit) {
-    const auto matches = jargon_matches(terms, log, frequent, limit);
-    if (matches.empty()) return {};
-    std::unordered_set<std::string> frequent_keys;
-    for (const auto &term : frequent) frequent_keys.insert(normalize_match_text(term.term));
-    std::string text = "以下黑话来自当前上下文中其他用户消息的机械匹配，仅作理解聊天语境的参考：\n";
-    for (usize i = 0; i < matches.size(); ++i) {
-        const bool is_frequent = frequent_keys.contains(normalize_match_text(matches[i]->content));
-        text += std::format("{}. {}：{}{}\n", i + 1, matches[i]->content, first_sentence(matches[i]->meaning),
-                            is_frequent ? "，同时命中高频词" : "");
-    }
-    return text;
-}
-
-std::vector<usize> parse_picks(const std::vector<provider::OutputItem> &items, std::string_view tool, std::string_view field_name,
-                               usize count, usize limit) {
-    std::vector<usize> picks;
-    const auto *input = tool_input(items, tool);
-    if (!input) return picks;
-    const auto *list = field(*input, field_name);
-    if (!list || !list->is_array()) return picks;
-    for (const auto &entry : list->get_array()) {
-        usize number = 0;
-        if (entry.is_number()) {
-            number = static_cast<usize>(entry.get_number());
-        } else if (entry.is_string()) {
-            std::string_view text = trim(entry.get_string());
-            if (text.starts_with('#')) text.remove_prefix(1);
-            if (std::from_chars(text.data(), text.data() + text.size(), number).ec != std::errc{}) continue;
-        } else {
-            continue;
-        }
-        if (number >= 1 && number <= count && !std::ranges::contains(picks, number - 1)) picks.push_back(number - 1);
-        if (picks.size() >= limit) break;
-    }
-    return picks;
 }
 
 std::string learnable_text(const onebot::Message &message) {

@@ -111,15 +111,6 @@ std::string text_of(const provider::Item &item) {
     return out;
 }
 
-std::string cached_text(const provider::History &history) {
-    for (const auto &item : history) {
-        for (const auto &part : item.parts) {
-            if (const auto *text = std::get_if<provider::TextPart>(&part); text && text->cache) return text->text;
-        }
-    }
-    return {};
-}
-
 chat::ChatInfo group_info() {
     return {.chat = {.type = "group", .id = k_group}, .chat_name = "测试群", .name = "莉莉娅", .self_name = "闭锁"};
 }
@@ -128,6 +119,13 @@ provider::ToolCallItem tool_call(std::string name, std::string json) {
     provider::ToolCallItem item{.call = {.id = "toolu_1", .name = std::move(name)}};
     require(!glz::read_json(item.call.input, json), "test tool input must parse");
     return item;
+}
+
+/// The plan a tool call reads as; any test call here must be readable.
+chat::Plan plan_of(const provider::ToolCallItem &item, const std::vector<store::StoredMessage> &rows) {
+    auto plan = chat::parse_call(item.call, rows);
+    require(plan.has_value(), plan ? std::string() : plan.error());
+    return *plan;
 }
 
 /// A stored message as the model's history shows it: row ids number the
@@ -142,7 +140,6 @@ store::StoredMessage row(i64 id, i64 time, std::string name, std::string text, b
 const provider::TextPart &text_part(const provider::Part &part) { return std::get<provider::TextPart>(part); }
 
 void test_addressee() {
-    using provider::OutputItem;
     const i64 t = 1'791'032'700;
     const auto line = [&](i64 id, i64 sender, std::string name, std::string text, std::string segments, bool self = false) {
         auto message = row(id, t + id, std::move(name), std::move(text), self);
@@ -186,15 +183,11 @@ void test_addressee() {
     require(session.contains("小红(20002)→小明: [回复 #1 小明: 打吗] 打\n"), "the planner line: " + session);
     require(chat::session_line(rows[0], 480, &edges[0]) == chat::session_line(rows[0], 480), "a line without edges reads as before");
 
-    const auto reply =
-        chat::parse_plan({OutputItem(tool_call("reply", R"({"target":"#2","to_her":"no","style":"short","text":"插一句"})"))}, rows);
+    const auto reply = plan_of(tool_call("reply", R"({"target":"#2","to_her":"no","style":"short","text":"插一句"})"), rows);
     require(reply.reply && reply.to_her == "no", "the planner says whether the line was to her");
-    require(
-        chat::parse_plan({OutputItem(tool_call("reply", R"({"target":"#2","to_her":"group","style":"short","text":"x"})"))}, rows).to_her ==
-            "group",
-        "or to everyone");
-    require(chat::parse_plan({OutputItem(tool_call("reply", R"({"target":"#2","to_her":"maybe","style":"short","text":"x"})"))}, rows)
-                .to_her.empty(),
+    require(plan_of(tool_call("reply", R"({"target":"#2","to_her":"group","style":"short","text":"x"})"), rows).to_her == "group",
+            "or to everyone");
+    require(plan_of(tool_call("reply", R"({"target":"#2","to_her":"maybe","style":"short","text":"x"})"), rows).to_her.empty(),
             "an unknown reading is dropped");
 }
 void test_planner() {
@@ -349,34 +342,31 @@ void test_planner() {
             "old analyses are folded, the newest turns keep theirs");
 
     // Targets are row numbers.
-    const auto repeated = chat::parse_plan({OutputItem(tool_call("repeat", R"({"target":"#103"})"))}, rows);
+    const auto repeated = plan_of(tool_call("repeat", R"({"target":"#103"})"), rows);
     require(repeated.repeat && !repeated.reply && repeated.target == 1030, "repeat a message");
-    const auto looked = chat::parse_plan({OutputItem(tool_call("look_up_person", R"({"target":"#103"})"))}, rows);
+    const auto looked = plan_of(tool_call("look_up_person", R"({"target":"#103"})"), rows);
     require(!looked.reply && looked.target == 1030, "look up whoever wrote a message");
     for (const auto target : {"self", "她自己", "me"}) {
         const auto self = chat::parse_call(tool_call("look_up_person", std::format(R"({{"target":"{}"}})", target)).call, {});
         require(self.has_value() && self->self_target && self->target == 0, "self lookup needs no message row");
     }
-    const auto reply = chat::parse_plan(
-        {OutputItem(tool_call("reply", R"({"target":"#105 c: 哪部","quote":true,"style":"normal","text":"说是哪部"})"))}, rows);
+    const auto reply = plan_of(tool_call("reply", R"({"target":"#105 c: 哪部","quote":true,"style":"normal","text":"说是哪部"})"), rows);
     require(reply.reply && reply.target == 1050 && reply.quote && reply.style == chat::ReplyStyle::NORMAL && reply.text == "说是哪部",
             "reply arguments are read; a target with trailing text still parses");
-    const auto silent = chat::parse_plan({OutputItem(tool_call("stay_silent", R"({"reason":"和她无关"})"))}, rows);
+    const auto silent = plan_of(tool_call("stay_silent", R"({"reason":"和她无关"})"), rows);
     require(!silent.reply && silent.reason == "和她无关", "stay_silent carries its reason");
-    require(!chat::parse_plan({OutputItem(tool_call("reply", R"({"target":"#3","style":"short","text":"x"})"))}, rows).reply,
+    require(!chat::parse_call(tool_call("reply", R"({"target":"#3","style":"short","text":"x"})").call, rows),
             "a number that is not shown is no target");
-    require(!chat::parse_plan({OutputItem(provider::AssistantMessageItem{.parts = {{.text = "算了"}}})}, rows).reply,
-            "an analysis without a call is silence");
-    const auto waiting = chat::parse_plan({OutputItem(tool_call("wait", R"({"seconds":12,"reason":"他还在打字"})"))}, rows);
+    const auto waiting = plan_of(tool_call("wait", R"({"seconds":12,"reason":"他还在打字"})"), rows);
     require(!waiting.reply && waiting.wait == 12 && waiting.reason == "他还在打字", "wait carries seconds and reason");
-    require(chat::parse_plan({OutputItem(tool_call("wait", R"({"seconds":"600"})"))}, rows).wait == 60 &&
-                chat::parse_plan({OutputItem(tool_call("wait", R"({"seconds":"5秒"})"))}, rows).wait == 5,
+    require(plan_of(tool_call("wait", R"({"seconds":"600"})"), rows).wait == 60 &&
+                plan_of(tool_call("wait", R"({"seconds":"5秒"})"), rows).wait == 5,
             "waits are capped at a minute; a number leading a string counts");
     const auto unsaid = chat::parse_call(tool_call("wait", R"({"seconds":"一会儿"})").call, rows);
     require(!unsaid && unsaid.error().contains("没说等多少秒"), "a wait without seconds is sent back, not guessed");
     const auto unshown = chat::parse_call(tool_call("repeat", R"({"target":"#3"})").call, rows);
     require(!unshown && unshown.error() == "没找到这个编号的消息，没有发。", "so is a target that is not shown");
-    const auto sticker = chat::parse_plan({OutputItem(tool_call("send_sticker", R"({"sticker":"s12"})"))}, rows);
+    const auto sticker = plan_of(tool_call("send_sticker", R"({"sticker":"s12"})"), rows);
     require(!sticker.reply && sticker.sticker == "s12", "a sticker by its number");
 
     // The core order is fixed; less common tools are in call_tool's catalog.
@@ -456,8 +446,7 @@ void test_planner() {
             "reminder lines are notices of their own kind");
 
     // Her text, and reminders.
-    const auto written =
-        chat::parse_plan({OutputItem(tool_call("reply", R"({"target":"#105","style":"short","to_her":"called","text":" 在的 "})"))}, rows);
+    const auto written = plan_of(tool_call("reply", R"({"target":"#105","style":"short","to_her":"called","text":" 在的 "})"), rows);
     require(written.reply && written.text == "在的", "the text she says is read, trimmed");
     const auto reminder = chat::parse_call(tool_call("set_reminder", R"({"minutes":10,"note":"喊大家上线"})").call, rows);
     require(reminder && reminder->minutes == 10 && reminder->note == "喊大家上线", "a reminder in minutes, with what for");
@@ -538,8 +527,18 @@ std::vector<std::string> texts(const std::vector<chat::Segment> &segments) {
     return out;
 }
 
-/// Expected pieces come from MaiBot's _split_into_sentence_segments with
-/// merging switched off.
+/// The splitter's own pieces: merging only joins neighbours, so across seeds
+/// the longest result is the split before merging.
+std::vector<std::string> pieces_of(std::string_view text) {
+    std::vector<std::string> finest;
+    for (unsigned seed = 0; seed < 64; ++seed) {
+        std::mt19937 rng(seed);
+        const auto segments = chat::split_segments(text, rng);
+        if (segments.size() > finest.size()) finest = texts(segments);
+    }
+    return finest;
+}
+
 void test_typing_clock() {
     using namespace std::chrono;
     auto clock = steady_clock::time_point{};
@@ -551,25 +550,22 @@ void test_typing_clock() {
 
 void test_bubbles() {
     using chat::Segment;
-    require(chat::split_pieces("好耶。\n我也在追") == std::vector<Segment>({{"好耶", "。"}, {"我也在追", ""}}),
-            "marks split and are dropped");
-    require(texts(chat::split_pieces("骂的又不是你，圈内撕版权和抢饭碗呗，个人小项目拿它当草稿参考又没啥")) ==
+    require(pieces_of("好耶。\n我也在追") == std::vector<std::string>({"好耶", "我也在追"}), "marks split and are dropped");
+    require(pieces_of("骂的又不是你，圈内撕版权和抢饭碗呗，个人小项目拿它当草稿参考又没啥") ==
                 std::vector<std::string>({"骂的又不是你", "圈内撕版权和抢饭碗呗", "个人小项目拿它当草稿参考又没啥"}),
             "commas split");
-    require(texts(chat::split_pieces("独立游戏小成本用 AI 出图挺好的，真不用太在意那些骂声")) ==
+    require(pieces_of("独立游戏小成本用 AI 出图挺好的，真不用太在意那些骂声") ==
                 std::vector<std::string>({"独立游戏小成本用 AI 出图挺好的", "真不用太在意那些骂声"}),
             "a space next to a Latin word does not split (MaiBot splits here)");
-    require(texts(chat::split_pieces("工具就是工具 拿来提高效率没问题")) ==
-                std::vector<std::string>({"工具就是工具", "拿来提高效率没问题"}),
+    require(pieces_of("工具就是工具 拿来提高效率没问题") == std::vector<std::string>({"工具就是工具", "拿来提高效率没问题"}),
             "a space between Chinese clauses splits");
-    require(chat::split_pieces("他说：\"别急，等会儿\"然后就走了").size() == 1, "not inside quotes");
-    require(texts(chat::split_pieces("时间是10:30, 别迟到")) == std::vector<std::string>({"时间是10:30", "别迟到"}), "colons");
-    require(texts(chat::split_pieces("记得带：充电器，伞")) == std::vector<std::string>({"记得带：充电器", "伞"}),
-            "not right after a colon");
-    require(chat::split_pieces("use godot for a small demo").size() == 1, "English stays whole");
-    require(texts(chat::split_pieces("这个 - 那个 好吧")) == std::vector<std::string>({"这个 - 那个", "好吧"}), "not beside a dash");
-    require(chat::split_pieces("“一，二”三，四").size() == 1, "a curly quote never closes (as in MaiBot)");
-    require(chat::split_pieces("  \n ").empty() && chat::split_pieces("好").size() == 1, "blank text; short text stays whole");
+    require(pieces_of("他说：\"别急，等会儿\"然后就走了").size() == 1, "not inside quotes");
+    require(pieces_of("时间是10:30, 别迟到") == std::vector<std::string>({"时间是10:30", "别迟到"}), "colons");
+    require(pieces_of("记得带：充电器，伞") == std::vector<std::string>({"记得带：充电器", "伞"}), "not right after a colon");
+    require(pieces_of("use godot for a small demo").size() == 1, "English stays whole");
+    require(pieces_of("这个 - 那个 好吧") == std::vector<std::string>({"这个 - 那个", "好吧"}), "not beside a dash");
+    require(pieces_of("“一，二”三，四").size() == 1, "a curly quote never closes (as in MaiBot)");
+    require(pieces_of("  \n ").empty() && pieces_of("好").size() == 1, "blank text; short text stays whole");
 
     // Merging only joins neighbours back together, with a space for the mark.
     bool merged_some = false;

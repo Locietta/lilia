@@ -70,7 +70,7 @@ void test_decode_and_render() {
     auto heartbeat = decode_event(k_heartbeat, "meta_event");
     require(heartbeat.has_value(), "heartbeat must decode");
     const auto *meta = std::get_if<MetaEvent>(&*heartbeat);
-    require(meta && meta->meta_event_type == "heartbeat" && meta->interval == 30000, "heartbeat fields");
+    require(meta && meta->meta_event_type == "heartbeat", "heartbeat fields");
 
     auto request = decode_event(R"({"post_type":"request","request_type":"friend"})", "request");
     require(request.has_value() && std::holds_alternative<OtherEvent>(*request), "unknown post types become OtherEvent");
@@ -279,14 +279,14 @@ void test_session() {
 }
 
 void test_action_catalog() {
-    // 1. readonly_actions
-    const auto actions = readonly_actions();
+    // 1. every action: the whole catalog is what an empty query returns
+    const auto actions = search_readonly_actions("");
     require(actions.size() >= 20, "catalog has at least 20 actions");
-    for (const auto &action : actions) {
-        require(!action.name.empty(), "action name must not be empty");
-        require(!action.category.empty(), "action category must not be empty");
-        require(!action.summary.empty(), "action summary must not be empty");
-        require(!action.params_hint.empty(), "action params_hint must not be empty");
+    for (const auto *action : actions) {
+        require(!action->name.empty(), "action name must not be empty");
+        require(!action->category.empty(), "action category must not be empty");
+        require(!action->summary.empty(), "action summary must not be empty");
+        require(!action->params_hint.empty(), "action params_hint must not be empty");
     }
 
     // 2. find_readonly_action
@@ -311,7 +311,6 @@ void test_action_catalog() {
     require(find_readonly_action("nonexistent_action") == nullptr, "unknown action returns nullptr");
 
     // 3. search_readonly_actions
-    require(search_readonly_actions("").size() == actions.size(), "empty query returns all");
     require(search_readonly_actions("   ").size() == actions.size(), "whitespace query returns all");
 
     const auto msg_search = search_readonly_actions("get_msg");
