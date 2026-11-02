@@ -648,6 +648,15 @@ Task<> test_view_sticker() {
     const auto row = std::ranges::find(rows, i64{1}, &store::StoredMessage::message_id)->row_id;
     const auto both = co_await view(std::format(R"({{"sticker":"s{}","message":"#{}"}})", id, row));
     require(both.extra.empty() && both.receipt.contains("只能填一个"), "both inputs are refused");
+    for (const auto &input :
+         {std::format(R"({{"sticker":123,"message":"#{}"}})", row), std::format(R"({{"sticker":"s{}","message":123}})", id)}) {
+        const auto invalid = co_await view(input);
+        require(invalid.extra.empty() && invalid.receipt.contains("必须是字符串"), "mixed-type arguments are rejected in both directions");
+    }
+    const auto empty_both = co_await view(std::format(R"({{"sticker":"","message":"#{}"}})", row));
+    require(empty_both.extra.empty() && empty_both.receipt.contains("只能填一个"), "an empty supplied string cannot bypass exclusivity");
+    const auto nullable = co_await view(std::format(R"({{"sticker":null,"message":"#{}"}})", row));
+    require(!nullable.extra.empty(), "null is an absent argument");
     const auto shown = co_await view(std::format(R"({{"sticker":"s{}"}})", id));
     require(shown.extra.size() == 4 &&
                 std::get<provider::TextPart>(shown.extra[1]).text == "（这是动图，共 2 帧，已取帧拼成一张图，按从左到右、从上到下排列）" &&
@@ -685,15 +694,66 @@ Task<> test_view_sticker() {
     const auto animated_webp = co_await view(std::format(R"({{"sticker":"s{}"}})", webp_id));
     require(animated_webp.extra.empty() && animated_webp.receipt.contains("WebP"),
             "WebP with the animation flag is declined without a still image or animation note");
+    // Keep a complete PNG header and the IDAT header, but remove its compressed data.
+    auto truncated = *net::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=");
+    truncated.resize(truncated.find("IDAT") + 4);
+    std::ofstream(dir / "broken.png", std::ios::binary) << truncated;
+    const auto broken_id = *h.store.add_sticker({.sha1 = "broken", .path = "broken.png", .media_type = "image/png"});
+    const auto broken = co_await view(std::format(R"({{"sticker":"s{}"}})", broken_id));
+    require(broken.extra.empty() && broken.receipt.contains("格式/大小不支持"), "a PNG truncated after IDAT is text only");
+    std::ignore = h.store.add_media({.chat = k_chat,
+                                     .message_id = 2,
+                                     .segment_index = 0,
+                                     .kind = "sticker",
+                                     .status = "stored",
+                                     .sha1 = "broken",
+                                     .path = "broken.png"});
+    const auto second_row = std::ranges::find(rows, i64{2}, &store::StoredMessage::message_id)->row_id;
+    const auto all_invalid = co_await view(std::format(R"({{"message":"#{}"}})", second_row));
+    require(all_invalid.extra.empty() && all_invalid.receipt.contains("1 个表情") && all_invalid.receipt.contains("格式/大小不支持"),
+            "failure reports the sticker count and reason");
+    std::ignore = h.store.add_media({.chat = k_chat,
+                                     .message_id = 2,
+                                     .segment_index = 1,
+                                     .kind = "sticker",
+                                     .status = "stored",
+                                     .sha1 = "archived-only",
+                                     .path = "b.gif"});
+    const auto second = co_await view(std::format(R"({{"message":"#{}"}})", second_row));
+    require(second.extra.size() == 3, "a valid second sticker is shown after an invalid first sticker");
     const auto refused = co_await view(std::format(R"({{"sticker":"s{}"}})", rejected));
     require(refused.extra.empty() && refused.receipt.contains("筛掉"), "rejected handle is refused");
     std::ignore = h.store.describe_sticker(id, "", "", "rejected");
     const auto blocked = co_await view(std::format(R"({{"message":"#{}"}})", row));
     require(blocked.extra.empty() && blocked.receipt.contains("筛掉"), "rejected archived sticker is refused by hash");
     std::ignore = h.store.describe_sticker(id, "", "", "registered");
-    const auto no_media_row = std::ranges::find(rows, i64{2}, &store::StoredMessage::message_id)->row_id;
-    const auto no_media = co_await view(std::format(R"({{"message":"#{}"}})", no_media_row));
+    std::ignore = h.say(4, 20001, "小明", {onebot::text_segment("归档还没完成")});
+    rows = *h.store.recent_messages(k_chat, 10);
+    const auto pending_row = std::ranges::find(rows, i64{4}, &store::StoredMessage::message_id)->row_id;
+    const auto no_media = co_await view(std::format(R"({{"message":"#{}"}})", pending_row));
     require(no_media.extra.empty() && no_media.receipt == "这条消息里没有能看的表情", "message without archived sticker is text only");
+    archive::Archiver archiver(h.config.archive, dir, h.store);
+    h.responder->archiver = &archiver;
+    archiver.track(k_chat, 4);
+    std::optional<chat::Step> settled;
+    lighter::Event view_done;
+    const auto pending_view = [&]() -> Task<> {
+        settled = co_await view(std::format(R"({{"message":"#{}"}})", pending_row));
+        view_done.set();
+    };
+    tasks.spawn(pending_view());
+    require(!settled, "the viewer is waiting while the archive is pending");
+    std::ignore = h.store.add_media({.chat = k_chat,
+                                     .message_id = 4,
+                                     .segment_index = 0,
+                                     .kind = "sticker",
+                                     .status = "stored",
+                                     .sha1 = "archived-only",
+                                     .path = "b.gif"});
+    archiver.pending.at({k_chat.type, k_chat.id, 4})->set();
+    co_await view_done.wait();
+    require(settled && settled->extra.size() == 3, "the message viewer waits for a pending archive even outside a realtime turn");
+    h.responder->archiver = nullptr;
     auto limit_output = test::tool_call("view_sticker", std::format(R"({{"sticker":"s{}"}})", id));
     const auto &limit_call = std::get<provider::ToolCallItem>(limit_output).call;
     for (usize n = 0; n < 3; ++n) {

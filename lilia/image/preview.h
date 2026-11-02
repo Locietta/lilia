@@ -30,6 +30,7 @@ std::string animation_note(const Picture &picture, bool tagging = false);
 /// scaled to fit `max_side` and encoded as JPEG. A small WebP goes as it is
 /// (it cannot be decoded here). nullopt when it is no picture, or too large to
 /// decode.
-std::optional<Picture> for_model(std::string_view bytes, u32 max_side = 1024, usize max_bytes = 400 * 1024);
+/// `validate_small` also decodes small passthrough pictures before returning them.
+std::optional<Picture> for_model(std::string_view bytes, u32 max_side = 1024, usize max_bytes = 400 * 1024, bool validate_small = false);
 
 } // namespace lilia::image

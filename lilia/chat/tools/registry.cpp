@@ -279,8 +279,7 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
     if (set.stickers || set.archive) {
         tools.push_back({
             .name = "view_sticker",
-            .description = "查看表情包的实际画面和当前描述、标签、用法，再修正或判断重复；GIF 动图显示取帧拼图，WebP 暂不支持查看，"
-                           "每次回复最多看两次",
+            .description = "每次回复最多看两次；查看表情画面和描述、标签、用法；GIF 显示取帧拼图，WebP 暂不支持查看",
             .input_schema = {.properties = {{"sticker", property("string", "表情包编号，如 s12；与 message 必须且只能填一个")},
                                             {"message", property("string", "当前聊天中的消息编号，如 #123 或 123，查看其中归档的表情")}}},
         });
@@ -456,6 +455,8 @@ std::string catalog_line(const provider::ToolDefinition &tool) {
             if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) c = ' ';
         return text;
     };
+    if (tool.name == "view_sticker")
+        return "view_sticker(sticker 或 message，必须且只能填一个)：每次回复最多看两次；查看表情画面和当前描述、标签、用法\n";
     std::string line = tool.name + "(";
     bool first = true;
     for (const auto &arg : required_arguments(tool)) {
@@ -782,8 +783,19 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
             const auto unavailable = [] { return Step{.receipt = "这枚表情的图现在看不了（文件缺失或格式/大小不支持）"}; };
             std::optional<store::Sticker> chosen;
             std::optional<std::string> bytes;
+            std::optional<image::Picture> picture;
             std::string prefix;
             std::string label;
+            const auto *sticker_arg = field(call.input, "sticker");
+            const auto *message_arg = field(call.input, "message");
+            for (const auto *arg : {sticker_arg, message_arg}) {
+                if (arg && !arg->is_null() && !arg->is_string())
+                    co_return Step{.receipt = "sticker 和 message 必须是字符串或 null；必须且只能填一个编号。"};
+            }
+            const bool has_sticker = sticker_arg && !sticker_arg->is_null();
+            const bool has_message = message_arg && !message_arg->is_null();
+            if (has_sticker == has_message)
+                co_return Step{.receipt = "sticker 和 message 必须且只能填一个：sticker 填 s12，message 填 #123。"};
             const auto handle = string_field(call.input, "sticker");
             const auto message = string_field(call.input, "message");
             if (handle.empty() == message.empty())
@@ -803,25 +815,50 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                 if (!row) co_return Step{.receipt = "没找到这个编号的消息。"};
                 auto media = ctx.responder->store.message_media(ctx.chat, row->message_id);
                 if (!media) co_return unavailable();
-                const auto record = std::ranges::find_if(*media, [](const auto &item) {
-                    return item.kind == "sticker" && item.status == "stored" && !item.sha1.empty() && !item.path.empty();
-                });
-                if (record == media->end()) co_return Step{.receipt = "这条消息里没有能看的表情"};
-                auto found = ctx.responder->store.sticker_by_hash(record->sha1);
-                if (!found) co_return unavailable();
-                chosen = *found;
-                if (chosen && chosen->status == "rejected") co_return Step{.receipt = "这张表情包被筛掉了（不适合发），不查看。"};
-                std::ifstream file(std::filesystem::path(ctx.responder->config.data_dir) / record->path, std::ios::binary);
-                if (!file) co_return unavailable();
-                std::ostringstream buffer;
-                buffer << file.rdbuf();
-                bytes = buffer.str();
+                const auto has_sticker_row = [](const auto &items) {
+                    return std::ranges::any_of(items, [](const auto &item) { return item.kind == "sticker"; });
+                };
+                if (!has_sticker_row(*media) && ctx.responder->archiver) {
+                    co_await ctx.responder->archiver->wait_for(ctx.chat, {row->message_id}, std::chrono::milliseconds(500));
+                    media = ctx.responder->store.message_media(ctx.chat, row->message_id);
+                    if (!media) co_return unavailable();
+                }
+                usize count = 0;
+                std::string reason;
+                for (const auto &record : *media) {
+                    if (record.kind != "sticker") continue;
+                    ++count;
+                    reason = "文件缺失或格式/大小不支持";
+                    if (record.status != "stored" || record.sha1.empty() || record.path.empty()) continue;
+                    auto found = ctx.responder->store.sticker_by_hash(record.sha1);
+                    if (!found) continue;
+                    if (*found && (*found)->status == "rejected") {
+                        reason = "表情被筛掉了（不适合发）";
+                        continue;
+                    }
+                    std::ifstream file(std::filesystem::path(ctx.responder->config.data_dir) / record.path, std::ios::binary);
+                    if (!file) continue;
+                    std::ostringstream buffer;
+                    buffer << file.rdbuf();
+                    picture = image::for_model(buffer.str(), 1024, 400 * 1024, true);
+                    if (!picture) continue;
+                    if (picture->media_type == "image/webp") {
+                        reason = "WebP 暂不支持查看";
+                        picture.reset();
+                        continue;
+                    }
+                    chosen = *found;
+                    if (!chosen) chosen = store::Sticker{.description = record.description};
+                    break;
+                }
+                if (!picture) {
+                    if (!count) co_return Step{.receipt = "这条消息里没有能看的表情"};
+                    co_return Step{.receipt = std::format("这条消息的 {} 个表情都看不了；最后一个：{}。", count, reason)};
+                }
                 prefix = std::format("#{} 的表情 ", row->row_id);
                 label = std::format("#{} 的表情画面：", row->row_id);
-                if (!chosen) chosen = store::Sticker{.description = record->description};
             }
-            if (!bytes) co_return unavailable();
-            const auto picture = image::for_model(*bytes);
+            if (!picture && bytes) picture = image::for_model(*bytes, 1024, 400 * 1024, true);
             if (!picture) co_return unavailable();
             if (picture->media_type == "image/webp")
                 co_return Step{.receipt = "这是 WebP 表情；当前查看工具只支持 GIF/PNG/JPEG，WebP 看不了。"};

@@ -410,6 +410,14 @@ void test_planner() {
                 call->description.contains("set_reminder(minutes, note)") && call->description.contains("inspect_self()") &&
                 !call->description.contains("poke(") && call->description.contains("find_tools"),
             "call_tool carries its schema and only the available deferred tools");
+    const auto archive_tools = chat::turn_tools({.archive = true});
+    const auto archive_call = std::ranges::find(archive_tools, std::string("call_tool"), &provider::ToolDefinition::name);
+    require(archive_call != archive_tools.end() && archive_call->description.contains("view_sticker(sticker 或 message") &&
+                archive_call->description.contains("每次回复最多看两次"),
+            "archive-only catalog shows both alternatives and the limit");
+    const auto view_schema = chat::render_tool_definitions(chat::deferred_tools({.archive = true}), "view_sticker", false);
+    require(view_schema.contains("sticker") && view_schema.contains("message") && view_schema.contains("每次回复最多看两次"),
+            "find_tools still returns the complete viewer schema and limit");
     const auto schema = glz::read_json<glz::generic>(R"({"type":"object","required":["example"]})").value();
     std::vector<provider::ToolDefinition> extras;
     for (usize i = 0; i < 100; ++i)

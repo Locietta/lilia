@@ -270,7 +270,7 @@ std::optional<Picture> gif_contact_sheet(std::string_view bytes, const GifInfo &
 
 } // namespace
 
-std::optional<Picture> for_model(std::string_view bytes, u32 max_side, usize max_bytes) {
+std::optional<Picture> for_model(std::string_view bytes, u32 max_side, usize max_bytes, bool validate_small) {
     const auto media_type = media_type_of(bytes);
     if (media_type.empty()) return std::nullopt;
     if (media_type == "image/webp") {
@@ -290,6 +290,12 @@ std::optional<Picture> for_model(std::string_view bytes, u32 max_side, usize max
         if (!gif) return std::nullopt;
     }
     if (small && (!gif || gif->frames.size() == 1)) {
+        if (validate_small) {
+            if (u64(width) * u64(height) > k_max_pixels) return std::nullopt;
+            std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> decoded(stbi_load_from_memory(data, size, &width, &height, &channels, 4),
+                                                                         &stbi_image_free);
+            if (!decoded) return std::nullopt;
+        }
         return Picture{.media_type = std::string(media_type), .bytes = std::string(bytes)};
     }
     if (u64(width) * u64(height) > k_max_pixels) return std::nullopt;
