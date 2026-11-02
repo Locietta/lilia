@@ -1,6 +1,7 @@
 #include <cstdio>
 #include <deque>
 #include <format>
+#include <fstream>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -20,6 +21,7 @@
 #include <lilia/chat/typos.h>
 #include <lilia/learn/segment.h>
 #include <lilia/memory/memory.h>
+#include <lilia/net/codec.h>
 #include <lilia/onebot/message.h>
 #include <lilia/retrieval/retriever.h>
 #include <lilia/tests/support/fake_ws_peer.h>
@@ -60,6 +62,61 @@ void test_picture_cache() {
     const image::Picture small{.media_type = "image/png", .bytes = "preview"};
     for (int i = 0; i < 256; ++i) cache.remember(std::to_string(i), small, true);
     require(cache.by_sha1.size() + cache.validated_by_sha1.size() <= 256, "successful entries obey the shared count cap");
+    const image::Picture webp{.media_type = "image/webp", .bytes = "RIFF"};
+    cache.remember("webp", webp, true);
+    require(!cache.validated_by_sha1.contains("webp"), "unusable WebP previews never enter the viewer cache");
+    cache.remember("webp", webp);
+    require(cache.by_sha1.contains("webp"), "chat retains its small-WebP passthrough behavior");
+    const auto now = chat::PictureCache::Clock::now();
+    for (int i = 0; i < 257; ++i) cache.remember_chat_failure(std::to_string(i), now + std::chrono::milliseconds(i));
+    require(cache.chat_failures.size() == 256 && !cache.chat_failures.contains("0"), "chat failures evict the oldest at 256 paths");
+    cache.remember_chat_failure("fresh", now + std::chrono::minutes(2));
+    require(cache.chat_failures.size() == 1, "expired chat failures are removed before insertion");
+}
+
+void test_picture_failures() {
+    auto db = store::Store::open_memory();
+    require(db.has_value(), "open picture failure test store");
+    const store::ChatKey chat{.type = "group", .id = k_group};
+    const auto dir = std::filesystem::temp_directory_path() /
+                     std::format("lilia-picture-failures-{}", chat::PictureCache::Clock::now().time_since_epoch().count());
+    std::filesystem::create_directories(dir);
+    const auto broken = (dir / "broken.gif").lexically_normal();
+    const auto gif = *net::base64_decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==");
+    std::ofstream(broken, std::ios::binary) << "invalid";
+    for (i64 id = 1; id <= 3; ++id) {
+        require(db->add_message({.chat = chat, .message_id = id, .text = "[图片]"}).has_value(), "store picture message");
+        require(db->add_media({.chat = chat, .message_id = id, .kind = "image", .status = "stored", .sha1 = "shared", .path = "broken.gif"})
+                    .has_value(),
+                "store repeated damaged copy");
+    }
+    const auto rows = *db->recent_messages(chat, 10);
+    chat::PictureCache cache;
+    require(chat::pictures_of(*db, dir, rows, cache).empty() && cache.chat_failures.size() == 1,
+            "repeated damaged pictures create one path-scoped failure");
+    const auto deadline = cache.chat_failures.at(broken);
+    std::ofstream(broken, std::ios::binary | std::ios::trunc) << gif;
+    require(chat::pictures_of(*db, dir, rows, cache).empty() && cache.chat_failures.at(broken) == deadline,
+            "later rounds skip the failed path until expiry without extending its TTL");
+    std::ofstream(dir / "healthy.gif", std::ios::binary) << gif;
+    require(db->add_media({.chat = chat,
+                           .message_id = 3,
+                           .segment_index = 1,
+                           .kind = "image",
+                           .status = "stored",
+                           .sha1 = "shared",
+                           .path = "healthy.gif"})
+                .has_value(),
+            "store a healthy copy with the same SHA-1 at another path");
+    const auto healthy = chat::pictures_of(*db, dir, rows, cache);
+    require(healthy.size() == 1 && healthy.at(rows.back().row_id).parts.size() == 1,
+            "a failed chat path cannot hide a healthy copy with the same SHA-1");
+    require(chat::pictures_of(*db, dir, rows, cache).size() == 3, "successful cross-path previews take precedence over path failures");
+    cache.by_sha1.clear();
+    cache.chat_failures.at(broken) = chat::PictureCache::Clock::now() - std::chrono::seconds(1);
+    require(chat::pictures_of(*db, dir, rows, cache).size() == 3 && !cache.chat_failures.contains(broken),
+            "expiry retries the repaired path and removes its failure without a timing sleep");
+    std::filesystem::remove_all(dir);
 }
 
 void test_triggers() {
@@ -804,6 +861,7 @@ lighter::Task<> test_memory_id_labels() {
 int main() {
     try {
         test_picture_cache();
+        test_picture_failures();
         test_triggers();
         test_planner();
         test_addressee();

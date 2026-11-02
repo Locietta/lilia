@@ -1,5 +1,6 @@
 #include "pictures.h"
 
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 
@@ -22,7 +23,7 @@ std::optional<image::Picture> load(const std::filesystem::path &file) {
 
 void PictureCache::remember(const std::string &sha1, const std::optional<image::Picture> &picture, bool validated) {
     // A failed local copy says nothing about other files with the same hash.
-    if (!picture) return;
+    if (!picture || (validated && picture->media_type != "image/png" && picture->media_type != "image/jpeg")) return;
     constexpr usize budget = 64 * 1024 * 1024;
     const usize incoming = picture->bytes.size();
     if (incoming > budget) return;
@@ -39,9 +40,20 @@ void PictureCache::remember(const std::string &sha1, const std::optional<image::
     cache.emplace(sha1, picture);
 }
 
+void PictureCache::remember_chat_failure(const std::filesystem::path &path, Clock::time_point now) {
+    std::erase_if(chat_failures, [now](const auto &entry) { return entry.second <= now; });
+    if (chat_failures.size() >= 256 && !chat_failures.contains(path)) {
+        const auto oldest = std::ranges::min_element(chat_failures, {}, [](const auto &entry) { return entry.second; });
+        chat_failures.erase(oldest);
+    }
+    chat_failures.insert_or_assign(path, now + std::chrono::minutes(1));
+}
+
 Pictures pictures_of(store::Store &store, const std::filesystem::path &data_dir, const std::vector<store::StoredMessage> &rows,
                      PictureCache &cache) {
     Pictures out;
+    const auto now = PictureCache::Clock::now();
+    std::erase_if(cache.chat_failures, [now](const auto &entry) { return entry.second <= now; });
     for (const auto &row : rows) {
         auto media = store.message_media(row.chat, row.message_id);
         if (!media.has_value()) continue;
@@ -49,8 +61,20 @@ Pictures pictures_of(store::Store &store, const std::filesystem::path &data_dir,
             if (record.status != "stored" || record.sha1.empty()) continue;
             if (record.kind != "image" && !(record.kind == "sticker" && record.description.empty())) continue;
             const auto found = cache.by_sha1.find(record.sha1);
-            auto picture = found != cache.by_sha1.end() ? found->second : load(data_dir / record.path);
-            if (found == cache.by_sha1.end()) cache.remember(record.sha1, picture);
+            std::optional<image::Picture> picture;
+            if (found != cache.by_sha1.end()) {
+                picture = found->second;
+            } else {
+                const auto path = std::filesystem::absolute(data_dir / record.path).lexically_normal();
+                if (cache.chat_failures.contains(path)) continue;
+                picture = load(path);
+                if (!picture) {
+                    cache.remember_chat_failure(path, now);
+                    continue;
+                }
+                cache.chat_failures.erase(path);
+                cache.remember(record.sha1, picture);
+            }
             if (!picture) continue;
             auto &shown = out[row.row_id];
             shown.parts.push_back(provider::ImagePart{.media_type = picture->media_type, .data = net::base64_encode(picture->bytes)});

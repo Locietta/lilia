@@ -280,9 +280,11 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     prompt note that frames are ordered left-to-right/top-to-bottom. One-frame
     GIFs keep the old behavior (kept as-is when small, or decoded/scaled to
     JPEG). The contact sheet composites frames on the logical screen background:
-    disposal 2 restores that background colour, and the canvas is transparent
-    when the first frame's graphic control marks the background index
-    transparent. Total decoded pixels across all frames are capped at
+    disposal 2 clears the disposed frame's rectangle to transparency when that
+    frame has transparency, or restores the background colour otherwise. The
+    canvas starts transparent whenever the first frame has transparency,
+    regardless of its transparent index or the background index.
+    Total decoded pixels across all frames are capped at
     `40 << 20` (about 42 M); an animated GIF's raw bytes are no longer handed to
     the model.
     A turn waits up to `image_wait_seconds` for the pictures of its new messages
@@ -445,8 +447,12 @@ asks every configured engine and prints what each found.
      deduplicated by hash/path within each archive pass, with at most three
      distinct file attempts per view. Failed decodes skip only that path;
      another copy with the same hash remains eligible. Handle and message
-     views share successful validated previews by hash; failures are not cached.
-     The viewer and chat preview caches share a 64 MiB byte budget and 256-entry
+     views share usable PNG/JPEG previews by hash; WebP and failures never enter
+     the viewer cache. Chat picture failures are cached separately by normalized
+     absolute path for one minute, with at most 256 entries (oldest evicted first).
+     Expiry permits repaired files to be retried; another path with the same hash
+     remains eligible. Viewers ignore chat failures, including after archive waits.
+     The successful viewer and chat previews share a 64 MiB byte budget and 256-entry
      limit, clearing together when either limit would be exceeded. Unopened
      archive candidates remain eligible after the wait.
      If none is usable, pending archiving gets up to 500 ms before rows are

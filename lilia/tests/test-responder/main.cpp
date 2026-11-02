@@ -702,8 +702,26 @@ Task<> test_view_sticker() {
             "a damaged archive does not cache a shared failure");
     const auto healthy_handle = co_await view(std::format(R"({{"sticker":"s{}"}})", id));
     require(healthy_handle.extra.size() == 4, "a damaged archive cannot hide a healthy collection copy with the same SHA-1");
+    const std::string webp_header = std::string("RIFF\x10\x00\x00\x00WEBPVP8 ", 16) + std::string(20, 'x');
+    h.responder->picture_cache.validated_by_sha1.clear();
+    std::ofstream(dir / "b.gif", std::ios::binary | std::ios::trunc) << webp_header;
+    const auto webp_archive = co_await view(std::format(R"({{"message":"#{}"}})", row));
+    require(webp_archive.extra.empty() && webp_archive.receipt.contains("WebP") &&
+                !h.responder->picture_cache.validated_by_sha1.contains("view"),
+            "an archive with a WebP header never caches an unusable viewer preview");
+    const auto gif_handle = co_await view(std::format(R"({{"sticker":"s{}"}})", id));
+    require(gif_handle.extra.size() == 4, "an unusable WebP archive cannot hide a healthy GIF handle with the same SHA-1");
     std::ofstream(dir / "b.gif", std::ios::binary | std::ios::trunc)
         << *net::base64_decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==");
+    h.responder->picture_cache.validated_by_sha1.clear();
+    std::ofstream(dir / "a.gif", std::ios::binary | std::ios::trunc) << webp_header;
+    const auto webp_handle = co_await view(std::format(R"({{"sticker":"s{}"}})", id));
+    require(webp_handle.extra.empty() && webp_handle.receipt.contains("WebP") &&
+                !h.responder->picture_cache.validated_by_sha1.contains("view"),
+            "a collection copy with a WebP header never caches an unusable viewer preview");
+    const auto gif_archive = co_await view(std::format(R"({{"message":"#{}"}})", row));
+    require(gif_archive.extra.size() == 3, "an unusable WebP handle cannot hide a healthy GIF archive with the same SHA-1");
+    std::ofstream(dir / "a.gif", std::ios::binary | std::ios::trunc) << gif;
     h.responder->picture_cache.validated_by_sha1.clear();
     for (const auto message : {std::format("#{}", row), std::to_string(row)}) {
         const auto archived = co_await view(std::format(R"({{"message":"{}"}})", message));
@@ -723,11 +741,14 @@ Task<> test_view_sticker() {
     const auto webp_id = *h.store.add_sticker({.sha1 = "webp", .path = "c.webp", .media_type = "image/webp"});
     std::ignore = h.store.describe_sticker(webp_id, "猫", "开心", "registered");
     const auto webp_view = co_await view(std::format(R"({{"sticker":"s{}"}})", webp_id));
-    require(webp_view.extra.empty() && webp_view.receipt.contains("WebP"), "WebP is not sent to the model");
+    require(webp_view.extra.empty() && webp_view.receipt.contains("WebP") && !h.responder->picture_cache.validated_by_sha1.contains("webp"),
+            "WebP is neither sent to the model nor cached for the viewer");
+    h.responder->picture_cache.validated_by_sha1.erase("webp");
     std::ofstream(dir / "c.webp", std::ios::binary | std::ios::trunc)
         << std::string("RIFF\x10\x00\x00\x00WEBPVP8X", 16) + std::string("\x0a\x00\x00\x00\x02", 5) + std::string(20, '\0');
     const auto animated_webp = co_await view(std::format(R"({{"sticker":"s{}"}})", webp_id));
-    require(animated_webp.extra.empty() && animated_webp.receipt.contains("WebP"),
+    require(animated_webp.extra.empty() && animated_webp.receipt.contains("WebP") &&
+                !h.responder->picture_cache.validated_by_sha1.contains("webp"),
             "WebP with the animation flag is declined without a still image or animation note");
     // Keep a complete PNG header and the IDAT header, but remove its compressed data.
     auto truncated = *net::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=");
@@ -923,6 +944,7 @@ Task<> test_view_sticker() {
                                      .sha1 = "partial-valid",
                                      .path = "restored.gif"});
     archiver.track(k_chat, 8);
+    h.responder->picture_cache.remember_chat_failure(std::filesystem::absolute(dir / "restored.gif").lexically_normal());
     std::optional<chat::Step> partial;
     lighter::Event partial_done;
     const auto partial_view = [&]() -> Task<> {
@@ -945,7 +967,7 @@ Task<> test_view_sticker() {
     archiver.pending.at({k_chat.type, k_chat.id, 8})->set();
     co_await partial_done.wait();
     sqlite3_trace_v2(h.store.database.value, 0, nullptr, nullptr);
-    require(partial && partial->extra.size() == 3, "partial archive is reread after the second sticker arrives");
+    require(partial && partial->extra.size() == 3, "partial archive retries after waiting even when chat cached a failure for that path");
     require(candidate_checks == 2, "an unopened duplicate is retried once after the archive wait");
     std::ignore = h.say(9, 20001, "小明", {onebot::text_segment("归档超时")});
     rows = *h.store.recent_messages(k_chat, 20);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -20,14 +21,19 @@ namespace lilia::chat {
 // goes as a picture too.
 
 /// Successful pictures read from the media archive, shared by content hash.
-/// Failed local copies are never cached across paths.
+/// Chat failures are scoped to absolute paths; viewers do not consult them.
 struct PictureCache {
+    using Clock = std::chrono::steady_clock;
     std::unordered_map<std::string, std::optional<image::Picture>> by_sha1;
     /// Viewer previews always contain re-encoded pixels, unlike passthrough pictures.
     std::unordered_map<std::string, std::optional<image::Picture>> validated_by_sha1;
+    /// At most 256 chat failures, expiring after one minute to allow repairs.
+    std::unordered_map<std::filesystem::path, Clock::time_point> chat_failures;
 
-    /// Both caches share a 64 MiB payload budget and a 256-entry limit.
+    /// Both success caches share a 64 MiB payload budget and a 256-entry limit.
+    /// Validated entries must be usable viewer previews (PNG/JPEG only).
     void remember(const std::string &sha1, const std::optional<image::Picture> &picture, bool validated = false);
+    void remember_chat_failure(const std::filesystem::path &path, Clock::time_point now = Clock::now());
 };
 
 /// The pictures of `rows` models should be shown, by row: the stored photos,
