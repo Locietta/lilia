@@ -1,6 +1,5 @@
 #include "pictures.h"
 
-#include <format>
 #include <fstream>
 #include <sstream>
 
@@ -42,10 +41,7 @@ Pictures pictures_of(store::Store &store, const std::filesystem::path &data_dir,
             auto &shown = out[row.row_id];
             shown.parts.push_back(
                 provider::ImagePart{.media_type = found->second->media_type, .data = net::base64_encode(found->second->bytes)});
-            shown.notes.push_back(
-                found->second->animated ?
-                    std::format("（这是动图，共 {} 帧，已取帧拼成一张图，按从左到右、从上到下排列）", found->second->frame_count) :
-                    std::string());
+            shown.notes.push_back(image::animation_note(*found->second));
         }
     }
     return out;

@@ -442,8 +442,7 @@ Task<std::optional<Tagged>> Collector::describe(const store::Sticker &sticker, c
     }
     if (picture->animated) {
         if (!extra.empty()) extra += " ";
-        extra += std::format("这是一张动图，共 {} 帧；图里已按时间取帧拼在一起（从左到右、从上到下），说清帧间的动作和变化。",
-                             picture->frame_count);
+        extra += image::animation_note(*picture, true);
     }
     const auto text = chat::fill_template(
         prompt_override_or(prompt, {reinterpret_cast<const char *>(xmake::sticker_md.data()), xmake::sticker_md.size()}),

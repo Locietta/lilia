@@ -21,6 +21,9 @@ struct Picture {
     u32 frame_count = 1; ///< Total frames in the source GIF.
 };
 
+/// Empty for still pictures; tagging keeps its more specific motion instruction.
+std::string animation_note(const Picture &picture, bool tagging = false);
+
 /// Animated GIFs become a JPEG contact sheet of up to six frames. Other
 /// pictures stay as they are when small (each side at most `max_side`, at most
 /// `max_bytes`); otherwise PNG, JPEG and one-frame GIFs are decoded over white,

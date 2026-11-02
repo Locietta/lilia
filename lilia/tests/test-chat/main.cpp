@@ -397,7 +397,7 @@ void test_planner() {
     const auto deferred = chat::deferred_tools(all);
     require(names(deferred) == std::vector<std::string>{"find_expressions", "react", "poke", "recall_own_message", "query_onebot_action",
                                                         "update_fact", "forget_fact", "inspect_self", "set_reminder", "cancel_reminder",
-                                                        "update_sticker", "merge_stickers"},
+                                                        "update_sticker", "merge_stickers", "view_sticker"},
             "the deferred built-ins are listed in order without search_onebot_actions");
     const auto zero_tools = chat::turn_tools({});
     const auto self_it = std::ranges::find(deferred, std::string("inspect_self"), &provider::ToolDefinition::name);

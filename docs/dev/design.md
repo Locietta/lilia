@@ -434,6 +434,11 @@ asks every configured engine and prints what each found.
    - Next: persona revisions proposed by reflection and approved by an admin,
      with every version kept.
 4. **Stickers.**
+   - On-demand viewing (2026-11-03): deferred `view_sticker` through `call_tool`
+     accepts a sticker handle (`sticker: s12`) or a current message row
+     (`message: #123` or `123`), preferring the handle when both are supplied.
+     It shows current fields and the same contact sheet used for chat/tagging,
+     at most twice per turn, with no extra vision/model call.
    - Learn stickers from every group the account is in (`sticker/`): the
      image (deduplicated by hash), a vision model's description and tags;
      every sticker tagged as usable is registered.

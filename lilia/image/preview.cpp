@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <format>
 #include <memory>
 #include <vector>
 
@@ -24,6 +25,14 @@
 #include <stb_image_write.h>
 
 namespace lilia::image {
+
+std::string animation_note(const Picture &picture, bool tagging) {
+    if (!picture.animated) return {};
+    if (tagging)
+        return std::format("这是一张动图，共 {} 帧；图里已按时间取帧拼在一起（从左到右、从上到下），说清帧间的动作和变化。",
+                           picture.frame_count);
+    return std::format("（这是动图，共 {} 帧，已取帧拼成一张图，按从左到右、从上到下排列）", picture.frame_count);
+}
 
 namespace {
 

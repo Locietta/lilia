@@ -5,7 +5,9 @@
 #include <chrono>
 #include <cctype>
 #include <format>
+#include <fstream>
 #include <optional>
+#include <sstream>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -21,11 +23,13 @@
 #include <lilia/chat/pictures.h>
 #include <lilia/chat/responder.h>
 #include <lilia/chat/session.h>
+#include <lilia/image/preview.h>
 #include <lilia/json.h>
 #include <lilia/learn/frequency.h>
 #include <lilia/learn/learner.h>
 #include <lilia/log.h>
 #include <lilia/mcp/manager.h>
+#include <lilia/net/codec.h>
 #include <lilia/onebot/catalog.h>
 #include <lilia/onebot/message.h>
 #include <lilia/search/search.h>
@@ -48,6 +52,7 @@ constexpr usize k_max_web_searches = 2;
 constexpr usize k_max_look_ups = 3;
 constexpr usize k_max_jargon_look_ups = 3;
 constexpr usize k_max_sticker_finds = 3;
+constexpr usize k_max_sticker_views = 2;
 constexpr usize k_max_sticker_updates = 3;
 constexpr usize k_max_sticker_merges = 3;
 constexpr usize k_max_expression_finds = 3;
@@ -272,6 +277,13 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
         });
     }
     if (set.stickers) {
+        tools.push_back({
+            .name = "view_sticker",
+            .description = "查看表情包的实际画面和当前描述、标签、用法，再修正或判断重复；动图显示取帧拼图，每轮最多两次",
+            .input_schema = {.properties = {{"sticker",
+                                             property("string", "表情包编号，如 s12；与 message 必须填一个，都填时优先 sticker")},
+                                            {"message", property("string", "当前聊天中的消息编号，如 #123 或 123，查看其中归档的表情")}}},
+        });
         // Tools of their own, like MaiBot's send_emoji: buried in reply, a
         // sticker was never picked. The model sees the candidates and
         // chooses itself.
@@ -422,7 +434,8 @@ constexpr std::string_view k_core_names[] = {"reply",          "stay_silent",  "
                                              "look_up_person", "look_up_term", "remember"};
 constexpr std::string_view k_deferred_names[] = {"find_expressions",    "react",           "poke",           "recall_own_message",
                                                  "query_onebot_action", "update_fact",     "forget_fact",    "inspect_self",
-                                                 "set_reminder",        "cancel_reminder", "update_sticker", "merge_stickers"};
+                                                 "set_reminder",        "cancel_reminder", "update_sticker", "merge_stickers",
+                                                 "view_sticker"};
 
 std::vector<std::string> required_arguments(const provider::ToolDefinition &tool) {
     if (!tool.raw_schema) return tool.input_schema.required;
@@ -729,30 +742,96 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
             const auto feeling = string_field(call.input, "feeling");
             const auto candidates = co_await detail::find_stickers(ctx.responder, feeling);
             log::info("{} looks for stickers for \"{}\": {} found", detail::describe(ctx.chat), feeling, candidates.size());
-            co_return Step{.receipt = candidates.empty() ?
-                                          std::string("没找到能发的表情包。") :
-                                          std::format("找到这些：\n{}要发就用 send_sticker 填编号；都不贴切就别发。", [&] {
-                                              auto text = sticker::render_candidates(candidates, ctx.responder->now());
-                                              for (const auto &candidate : candidates) {
-                                                  const bool edited = candidate.modified_by == "USER" || candidate.modified_by == "MODEL";
-                                                  i64 boundary = 0;
-                                                  if (edited) {
-                                                      auto bound = ctx.responder->store.sticker_evidence_boundary(candidate.id);
-                                                      if (bound.has_error()) {
-                                                          log::warn("failed to query sticker evidence boundary for sticker {}: {}",
-                                                                    candidate.id, bound.error().message());
-                                                          continue;
-                                                      }
-                                                      boundary = *bound;
-                                                  }
-                                                  auto evidence = ctx.responder->store.sticker_evidence(candidate.id, 2, boundary);
-                                                  if (!evidence || evidence->empty()) continue;
-                                                  text += std::format("{} 使用证据（累计 {} 次，片段为历史数据）：\n",
-                                                                      sticker::handle(candidate), candidate.usage_count);
-                                                  for (const auto &item : *evidence) text += item.snippet + "\n";
-                                              }
-                                              return text;
-                                          }())};
+            co_return Step{
+                .receipt = candidates.empty() ?
+                               std::string("没找到能发的表情包。") :
+                               std::format("找到这些：\n{}要发就用 send_sticker 填编号；都不贴切就别发。不确定描述或想核对重复时，用 "
+                                           "call_tool 调 view_sticker 看画面。",
+                                           [&] {
+                                               auto text = sticker::render_candidates(candidates, ctx.responder->now());
+                                               for (const auto &candidate : candidates) {
+                                                   const bool edited = candidate.modified_by == "USER" || candidate.modified_by == "MODEL";
+                                                   i64 boundary = 0;
+                                                   if (edited) {
+                                                       auto bound = ctx.responder->store.sticker_evidence_boundary(candidate.id);
+                                                       if (bound.has_error()) {
+                                                           log::warn("failed to query sticker evidence boundary for sticker {}: {}",
+                                                                     candidate.id, bound.error().message());
+                                                           continue;
+                                                       }
+                                                       boundary = *bound;
+                                                   }
+                                                   auto evidence = ctx.responder->store.sticker_evidence(candidate.id, 2, boundary);
+                                                   if (!evidence || evidence->empty()) continue;
+                                                   text += std::format("{} 使用证据（累计 {} 次，片段为历史数据）：\n",
+                                                                       sticker::handle(candidate), candidate.usage_count);
+                                                   for (const auto &item : *evidence) text += item.snippet + "\n";
+                                               }
+                                               return text;
+                                           }())};
+        },
+    });
+
+    handlers.push_back(ToolHandler{
+        .name = "view_sticker",
+        .available = offered.stickers,
+        .limit = k_max_sticker_views,
+        .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
+            const auto unavailable = [] { return Step{.receipt = "这枚表情的图现在看不了（文件缺失或格式/大小不支持）"}; };
+            std::optional<store::Sticker> chosen;
+            std::optional<std::string> bytes;
+            std::string prefix;
+            std::string label;
+            const auto handle = string_field(call.input, "sticker");
+            if (!handle.empty()) {
+                const auto id = sticker::parse_handle(handle);
+                if (!id) co_return Step{.receipt = "没有这个表情包编号；请填写 s12 这样的编号。"};
+                auto found = ctx.responder->store.sticker_by_id(*id);
+                if (!found || !*found) co_return Step{.receipt = "没有这个表情包编号。"};
+                chosen = **found;
+                if (chosen->status == "rejected") co_return Step{.receipt = "这张表情包被筛掉了（不适合发），不查看。"};
+                if (!ctx.responder->stickers) co_return unavailable();
+                bytes = ctx.responder->stickers->read(*chosen);
+                label = sticker::handle(*chosen) + " 的画面：";
+            } else {
+                const auto message = string_field(call.input, "message");
+                if (message.empty()) co_return Step{.receipt = "请填写 sticker（如 s12）或 message（如 #123），两者选一个。"};
+                const auto *row = find_target(message, ctx.rows);
+                if (!row) co_return Step{.receipt = "没找到这个编号的消息。"};
+                auto media = ctx.responder->store.message_media(ctx.chat, row->message_id);
+                if (!media) co_return unavailable();
+                const auto record = std::ranges::find_if(*media, [](const auto &item) {
+                    return item.kind == "sticker" && item.status == "stored" && !item.sha1.empty() && !item.path.empty();
+                });
+                if (record == media->end()) co_return Step{.receipt = "这条消息里没有能看的表情"};
+                auto found = ctx.responder->store.sticker_by_hash(record->sha1);
+                if (!found) co_return unavailable();
+                chosen = *found;
+                if (chosen && chosen->status == "rejected") co_return Step{.receipt = "这张表情包被筛掉了（不适合发），不查看。"};
+                std::ifstream file(std::filesystem::path(ctx.responder->config.data_dir) / record->path, std::ios::binary);
+                if (!file) co_return unavailable();
+                std::ostringstream buffer;
+                buffer << file.rdbuf();
+                bytes = buffer.str();
+                prefix = std::format("#{} 的表情 ", row->row_id);
+                label = std::format("#{} 的表情画面：", row->row_id);
+                if (!chosen) chosen = store::Sticker{.description = record->description};
+            }
+            if (!bytes) co_return unavailable();
+            const auto picture = image::for_model(*bytes);
+            if (!picture) co_return unavailable();
+            const auto current = [](const std::string &value) -> std::string_view {
+                if (value.empty()) return "（还没有）";
+                return value;
+            };
+            Step step{.receipt = std::format("{}{} 当前：标签：{}｜描述：{}｜用法：{}", prefix,
+                                             chosen->id ? sticker::handle(*chosen) : "（未入库）", current(chosen->tags),
+                                             current(chosen->description), current(chosen->usage))};
+            step.extra.push_back(provider::TextPart{.text = std::move(label)});
+            if (picture->animated) step.extra.push_back(provider::TextPart{.text = image::animation_note(*picture)});
+            step.extra.push_back(provider::ImagePart{.media_type = picture->media_type, .data = net::base64_encode(picture->bytes)});
+            log::info("{} viewed sticker {}", detail::describe(ctx.chat), chosen->id);
+            co_return step;
         },
     });
 
