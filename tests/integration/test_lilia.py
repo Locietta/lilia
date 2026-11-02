@@ -1185,3 +1185,112 @@ def test_web_search(tmp_path):
     )
     assert "exa: 1 result(s)" in stdout and "https://example.net/exa" in stdout, stdout
     assert API_KEY not in stdout + stderr, "keys are never printed"
+
+
+def test_retag_pixel_budget_arguments():
+    """Reject invalid or misplaced overrides before opening a config or database."""
+    for arguments in [
+        ["stickers", "--max-pixels", "100"],
+        ["stickers", "--retag", "--max-pixels", "0"],
+        ["stickers", "--retag", "--max-pixels", "-1"],
+        ["stickers", "--retag", "--max-pixels", "12junk"],
+        ["stickers", "--retag", "--max-pixels", "18446744073709551616"],
+        ["stickers", "--retag", "--max-pixels"],
+        ["stickers", "--retag", "--max-pixels", "100", "--learn-usage"],
+        ["--max-pixels", "100"],
+    ]:
+        result = subprocess.run(
+            [str(find_binary()), *arguments], capture_output=True, timeout=60
+        )
+        assert result.returncode == 2, (arguments, result.stderr)
+
+
+def test_retag_pixel_budget(tmp_path):
+    """The manual CLI forwards its override and retains the default without it."""
+    requests = []
+
+    class TaggingHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            requests.append(
+                json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            )
+            data = sse(
+                [
+                    message_start(5),
+                    *text_block(0, "描述：猫摇头\n标签：摇头\n适合：是"),
+                    *message_end("end_turn", 10),
+                ]
+            )
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    model = ThreadingHTTPServer(("127.0.0.1", 0), TaggingHandler)
+    thread = threading.Thread(target=model.serve_forever, daemon=True)
+    thread.start()
+    try:
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        gif = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")
+        (data_dir / "tiny.gif").write_bytes(gif[:-1] + gif[19:])
+        config = tmp_path / "config.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "onebot": {"access_token": "$LILIA_TEST_ONEBOT_TOKEN"},
+                    "model": {
+                        "base_url": f"http://127.0.0.1:{model.server_port}",
+                        "model": "fake-model",
+                        "vision_model": "fake-model",
+                        "api_key": "$LILIA_TEST_KEY",
+                    },
+                    "chat": {"groups": [GROUP]},
+                    "data_dir": str(data_dir),
+                }
+            ),
+            encoding="utf-8",
+        )
+        env = dict(os.environ, LILIA_TEST_ONEBOT_TOKEN=TOKEN, LILIA_TEST_KEY=API_KEY)
+        database = tmp_path / "copy.db"
+        command = [
+            str(find_binary()),
+            "stickers",
+            "--db",
+            str(database),
+            "--config",
+            str(config),
+        ]
+        subprocess.run(command, env=env, check=True, capture_output=True, timeout=60)
+        with sqlite3.connect(database) as db:
+            db.execute(
+                "INSERT INTO stickers (sha1, path, media_type, bytes, status, first_seen, last_seen) "
+                "VALUES ('synthetic', 'tiny.gif', 'image/gif', ?, 'registered', 0, 0)",
+                (len(gif) * 2 - 20,),
+            )
+        for budget, calls in [("1", 0), ("2", 1), (None, 2)]:
+            options = [] if budget is None else ["--max-pixels", budget]
+            result = subprocess.run(
+                command + ["--retag", "--gifs", *options],
+                env=env,
+                capture_output=True,
+                timeout=60,
+            )
+            assert result.returncode == (1 if budget == "1" else 0), result.stderr
+            assert len(requests) == calls, result.stdout
+            assert (
+                b"tagged 0 of 1" if budget == "1" else b"tagged 1 of 1"
+            ) in result.stdout
+        for request in requests:
+            assert (
+                request["messages"][0]["content"][0]["source"]["media_type"]
+                == "image/jpeg"
+            )
+    finally:
+        model.shutdown()
+        model.server_close()
+        thread.join(timeout=5)

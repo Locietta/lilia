@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -56,7 +57,7 @@ void print_usage(FILE *output) {
                "       lilia jargon [--limit <n>] | --set <term> <meaning> | --delete <term>\n"
                "       lilia retrieval [--query <text>]... [--labels <labels.json>] [--db <lilia.db>] [--config <path>]\n"
                "       lilia web-search <query> [--config <path>]\n"
-               "       lilia stickers --db <copy.db> [--retag [--gifs] [--prompt <sticker.md>] [--limit <n>]]\n"
+               "       lilia stickers --db <copy.db> [--retag [--gifs] [--max-pixels <n>] [--prompt <sticker.md>] [--limit <n>]]\n"
                "                      [--apply-from <retagged.db>] [--learn-usage] [--forget-group <id>] [--config <path>]\n"
                "       lilia --version | --help\n",
                output);
@@ -232,6 +233,7 @@ struct StickerTool {
     bool retag = false;
     bool gifs = false;
     usize limit = 0;
+    std::optional<u64> max_pixels;
     std::optional<std::filesystem::path> prompt;
     std::optional<std::filesystem::path> apply_from;
     /// Infers the usage of every registered sticker with enough snippets.
@@ -362,7 +364,9 @@ Task<int> run_stickers(const Config &config, std::optional<std::filesystem::path
         while (next < todo.size()) {
             const auto sticker = todo[next++];
             const auto bytes = collector.read(sticker);
-            const auto answer = bytes ? co_await collector.describe(sticker, *bytes, "") : std::nullopt;
+            const auto answer = bytes ?
+                                    co_await collector.describe(sticker, *bytes, "", tool.max_pixels.value_or(image::default_max_pixels)) :
+                                    std::nullopt;
             if (!answer) {
                 ++failed;
                 continue;
@@ -632,6 +636,15 @@ int main(int argc, char **argv) {
             stickers.retag = true;
         } else if (arg == "--gifs" && sticker_tool) {
             stickers.gifs = true;
+        } else if (arg == "--max-pixels" && sticker_tool && i + 1 < argc) {
+            const std::string_view value = argv[++i];
+            u64 pixels = 0;
+            const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), pixels);
+            if (error != std::errc{} || end != value.data() + value.size() || pixels == 0) {
+                log::error("--max-pixels needs a positive integer");
+                return 2;
+            }
+            stickers.max_pixels = pixels;
         } else if (arg == "--prompt" && sticker_tool && i + 1 < argc) {
             stickers.prompt = argv[++i];
         } else if (arg == "--learn-usage" && sticker_tool) {
@@ -671,6 +684,10 @@ int main(int argc, char **argv) {
             print_usage(stderr);
             return 2;
         }
+    }
+    if (stickers.max_pixels && (!stickers.retag || stickers.apply_from || stickers.learn_usage || stickers.forget_group)) {
+        log::error("--max-pixels requires the manual stickers --retag path");
+        return 2;
     }
     if (replay && !replay_log && (!probe_db || !labels_path)) {
         print_usage(stderr);

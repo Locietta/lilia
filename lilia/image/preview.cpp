@@ -192,14 +192,25 @@ std::optional<Picture> gif_contact_sheet(std::string_view bytes, const GifInfo &
     int sampled = 0;
     for (usize index = 0; index < gif.frames.size(); ++index) {
         const auto &frame = gif.frames[index];
-        if (frame.left + frame.width > width || frame.top + frame.height > height) return std::nullopt;
+        if (frame.width == 0 || frame.height == 0 || frame.left + frame.width > width || frame.top + frame.height > height)
+            return std::nullopt;
 
         std::string single(bytes.substr(0, gif.header_end));
         // stb fills untouched pixels with the logical background when its
         // index is nonzero. Each independent decode must start transparent.
         single[11] = 0;
         single.append(bytes.substr(frame.control.begin, frame.control.end - frame.control.begin));
+        const usize descriptor = single.size();
         single.append(bytes.substr(frame.begin, frame.end - frame.begin));
+        // Decode only the image rectangle. Its position belongs to our canvas,
+        // not the independent one-frame GIF passed to stb.
+        for (const usize at : {usize{6}, descriptor + 5}) {
+            single[at] = static_cast<char>(frame.width & 0xff);
+            single[at + 1] = static_cast<char>(frame.width >> 8);
+            single[at + 2] = static_cast<char>(frame.height & 0xff);
+            single[at + 3] = static_cast<char>(frame.height >> 8);
+        }
+        std::fill_n(single.data() + descriptor + 1, 4, '\0');
         single.push_back('\x3b');
         int decoded_width = 0;
         int decoded_height = 0;
@@ -208,13 +219,14 @@ std::optional<Picture> gif_contact_sheet(std::string_view bytes, const GifInfo &
                                                                                         static_cast<int>(single.size()), &decoded_width,
                                                                                         &decoded_height, &channels, 4),
                                                                   &stbi_image_free);
-        if (!rgba || decoded_width != width || decoded_height != height) return std::nullopt;
+        if (!rgba || decoded_width != frame.width || decoded_height != frame.height) return std::nullopt;
 
         if (frame.control.disposal == 3) previous = canvas;
         for (int y = frame.top; y < frame.top + frame.height; ++y) {
             for (int x = frame.left; x < frame.left + frame.width; ++x) {
                 const usize pixel = (static_cast<usize>(y) * width + x) * 4;
-                if (rgba.get()[pixel + 3] != 0) std::copy_n(rgba.get() + pixel, 4, canvas.data() + pixel);
+                const usize source = (static_cast<usize>(y - frame.top) * decoded_width + x - frame.left) * 4;
+                if (rgba.get()[source + 3] != 0) std::copy_n(rgba.get() + source, 4, canvas.data() + pixel);
             }
         }
 

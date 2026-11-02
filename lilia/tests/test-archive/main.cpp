@@ -361,6 +361,30 @@ void test_preview() {
                 "partial-frame disposal " + std::to_string(disposal) + " matches the composed reference");
     }
 
+    // Unequal offsets and a non-square rectangle expose canvas/source stride
+    // confusion. Touch the right and bottom edges, with different rows.
+    constexpr int patch_width = 7;
+    constexpr int patch_height = 3;
+    std::vector<u8> edge_patch(patch_width * patch_height);
+    auto edge_composed = red;
+    for (int y = 0; y < patch_height; ++y) {
+        for (int x = 0; x < patch_width; ++x) {
+            const u8 colour = static_cast<u8>(10 + y * 10 + x);
+            edge_patch[static_cast<usize>(y) * patch_width + x] = colour;
+            edge_composed[static_cast<usize>(29 + y) * canvas_side + 25 + x] = colour;
+        }
+    }
+    const std::vector<GifFrame> edge_frames{{.pixels = red},
+                                            {.pixels = edge_patch, .left = 25, .top = 29, .width = patch_width, .height = patch_height}};
+    const auto edge_sheet = image::for_model(make_gif(canvas_side, canvas_side, edge_frames, palette));
+    const auto edge_expected =
+        image::for_model(make_gif(canvas_side, canvas_side, std::vector<GifFrame>{{.pixels = red}, {.pixels = edge_composed}}, palette));
+    require(edge_sheet && edge_expected && edge_sheet->bytes == edge_expected->bytes,
+            "offset non-square partial frames use the decoded row stride");
+    auto outside = edge_frames;
+    outside.back().left = 26;
+    require(!image::for_model(make_gif(canvas_side, canvas_side, outside, palette)), "out-of-canvas rectangles are rejected");
+
     // With eight frames, frame 3 is not sampled, but its disposal still
     // affects sampled frames 4, 5 and 7.
     std::vector<GifFrame> unsampled(8, GifFrame{.pixels = invisible, .transparent = true});
@@ -446,6 +470,11 @@ void test_preview() {
         too_many_pixels[at + 1] = static_cast<char>(5000 >> 8);
     }
     require(!image::for_model(too_many_pixels), "the pixel limit applies to all animation frames together");
+    const auto override_sheet = image::for_model(too_many_pixels, 24, 400 * 1024, false, 50'000'000);
+    require(override_sheet && override_sheet->animated && override_sheet->frame_count == 2,
+            "an explicit pixel budget permits a GIF above the default cap");
+    require(!image::for_model(too_many_pixels, 24, 400 * 1024, false, 49'999'999), "the override still caps total canvas pixels");
+    require(!image::for_model(animation, 1024, 400 * 1024, false, 0), "a zero pixel budget rejects animation decoding");
     auto large_static = make_gif(1, 1, std::vector<u8>{1}, palette);
     for (const usize at : {usize{6}, usize{8}}) {
         large_static[at] = static_cast<char>(7000 & 0xff);

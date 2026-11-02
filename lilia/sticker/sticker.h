@@ -16,6 +16,7 @@
 #include <lighter/http/client.h>
 
 #include <lilia/config.h>
+#include <lilia/image/preview.h>
 #include <lilia/onebot/types.h>
 #include <lilia/provider/history.h>
 #include <lilia/provider/provider.h>
@@ -110,7 +111,8 @@ struct Collector {
 
     /// One vision call: the picture and the tagging prompt; nullopt when the
     /// call fails or the answer is off the format. Records the call.
-    lighter::Task<std::optional<Tagged>> describe(const store::Sticker &sticker, const std::string &bytes, std::string context);
+    lighter::Task<std::optional<Tagged>> describe(const store::Sticker &sticker, const std::string &bytes, std::string context,
+                                                  u64 max_pixels = image::default_max_pixels);
 
     /// Describes and tags `sticker` within the hourly and background budgets,
     /// then registers it when it is fit to send.

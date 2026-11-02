@@ -432,9 +432,10 @@ Task<> Collector::collect(std::string url, std::string context, std::shared_ptr<
     co_await tag(std::move(sticker), std::move(bytes), std::move(context));
 }
 
-Task<std::optional<Tagged>> Collector::describe(const store::Sticker &sticker, const std::string &bytes, std::string context) {
+Task<std::optional<Tagged>> Collector::describe(const store::Sticker &sticker, const std::string &bytes, std::string context,
+                                                u64 max_pixels) {
     if (!vision) co_return std::nullopt;
-    const auto picture = image::for_model(bytes);
+    const auto picture = image::for_model(bytes, 1024, 400 * 1024, false, max_pixels);
     if (!picture) co_return std::nullopt;
     std::string extra;
     if (!context.empty()) {

@@ -289,6 +289,18 @@ lighter::Task<> test_describe() {
     require(parts.size() == 2 && picture && picture->media_type == "image/gif" && prompt, "a GIF goes whole");
     require(!prompt->text.contains("无语、震惊、开心"), "no example tags to copy");
 
+    // Two tiny frames exercise the per-call budget without a large allocation.
+    auto animation = gif;
+    animation.pop_back();
+    animation.append(gif.substr(19)); // image descriptor, data and trailer
+    const auto before = state->requests.size();
+    require(!(co_await collector.describe(**db->sticker_by_id(*id), animation, "", 1)) && state->requests.size() == before,
+            "describe forwards the explicit total pixel cap before calling vision");
+    require((co_await collector.describe(**db->sticker_by_id(*id), animation, "", 2)).has_value(),
+            "describe forwards a sufficient pixel budget");
+    require((co_await collector.describe(**db->sticker_by_id(*id), animation, "")).has_value(),
+            "describe retains its safe default after an override");
+
     // Tagging respects the background budget and a person's edits.
     require(person_edit(*db, *id, "人工标签", "人工描述"), "edit");
     co_await collector.tag(**db->sticker_by_id(*id), gif, "");

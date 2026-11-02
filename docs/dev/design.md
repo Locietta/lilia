@@ -494,7 +494,14 @@ asks every configured engine and prints what each found.
      model's edits (`modified_by = 'MODEL'`) are never overwritten by machine
      tagging. `lilia stickers --retag --db <copy>` re-tags a copy
      so a change can be scored with `lilia retrieval --labels` first, and
-     `--apply-from` copies the winning tags.
+     `--apply-from` copies the winning tags. `--gifs` restricts retagging to GIFs.
+     For a manual retry of large animations, use
+     `lilia stickers --retag --gifs --db <copy> --max-pixels 70000000`.
+     This positive integer overrides the total decode pixel budget for that
+     retag run (canvas width × height × frame count); the default remains
+     `40 << 20` (41,943,040). Raising it increases decoding work and memory use.
+     Chat and automatic sticker tagging retain the default; this flag requires
+     `--retag` and cannot be combined with the other sticker maintenance modes.
    - The model sends and corrects them itself (2026-10-11):
      `find_sticker(feeling)` shows the closest few of the whole pool
      (`retrieval/` over tags and description; word matching plus a uniform
