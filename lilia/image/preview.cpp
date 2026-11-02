@@ -321,10 +321,12 @@ std::optional<Picture> for_model(std::string_view bytes, u32 max_side, usize max
     if (gif) {
         const auto &frame = gif->frames.front();
         if (frame.left + frame.width > width || frame.top + frame.height > height) return std::nullopt;
+        auto background = gif->background;
+        if (frame.control.transparent) background = {};
         for (int y = 0; y < height; ++y) {
             for (int x = 0; x < width; ++x) {
                 if (x < frame.left || x >= frame.left + frame.width || y < frame.top || y >= frame.top + frame.height)
-                    std::copy_n(gif->background.data(), 4, rgba.get() + (static_cast<usize>(y) * width + x) * 4);
+                    std::copy_n(background.data(), 4, rgba.get() + (static_cast<usize>(y) * width + x) * 4);
             }
         }
     }

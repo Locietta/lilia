@@ -226,6 +226,10 @@ void test_preview() {
                          1024, 400 * 1024, true);
     require(partial_clean && coalesced && partial_clean->media_type == "image/png" && partial_clean->bytes == coalesced->bytes,
             "a partial still GIF preserves its transparent canvas like a coalesced decode");
+    partial_still[11] = 10;
+    const auto different_background = image::for_model(partial_still, 1024, 400 * 1024, true);
+    require(different_background && different_background->bytes == coalesced->bytes,
+            "a transparent partial still starts transparent even when its background index differs");
     auto million = *net::base64_decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==");
     // Complete three-bit clear/pixel/end codes: 4, 1, 5 -> 0x4c, 0x01.
     // Each valid frame block is 15 bytes, so the source is about 15 MB.
