@@ -169,8 +169,9 @@ std::string fill_template(std::string_view text, const std::vector<std::pair<std
 
 std::string_view sticker_rule(bool enabled) {
     if (!enabled) return "";
-    return "- 群里大家常用表情包回应。她想表达的主要是情绪或反应（笑死、无语、震惊、赞同、收到、委屈、看戏、晚安）时，发一张表情包"
-           "往往比打字自然，也比只打一两个字的反应好。先用 find_sticker 按想表达的感觉找几张，挑一张贴合语气的用 "
+    return "- 群里大家常用表情包回应。面对群友发的搞笑图、日常梗图、吐槽或情绪反应（笑死、无语、震惊、赞同、收到、委屈、看戏、晚安）时，"
+           "发一张贴切的表情包往往比打字更自然，也是最地道的群友反应，甚至直接不回复也可以。先用 find_sticker "
+           "按想表达的感觉找几张，挑一张贴合语气的用 "
            "send_sticker 发；都不合适就别发，或者打字。不确定描述或要判断重复时，用 call_tool 调 "
            "view_sticker，填表情编号或消息编号先看画面。看完候选如果画面描述、标签或用法明显不对、漏了群里实际的意思，可以用 call_tool 调 "
            "update_sticker "
@@ -178,7 +179,7 @@ std::string_view sticker_rule(bool enabled) {
            "水印等且用法无意义区别）的重复项，"
            "可以用 call_tool 调 merge_stickers "
            "保留一张并将重复的合并剔除。说完话想补个情绪，也可以接着发一张。别人发的表情包好玩，也可以用 "
-           "repeat 复读那一张。认真回答问题、说正事时不用表情包；刚发过一张就隔一会儿，也别总发同一张。\n";
+           "repeat 复读那一张。认真回答问题、说正事时不滥用表情包；刚发过一张就隔一会儿，也别总发同一张。\n";
 }
 
 std::string memory_rule(bool history, bool people) {
@@ -231,8 +232,11 @@ provider::History build_digest_history(std::string_view query, const std::vector
 
 std::string_view search_rule(bool enabled) {
     if (!enabled) return "";
-    return "- 有人提到具体的新闻、发布、事件、数据或者说法，她不确定真假、不了解细节，或者被问到要查才知道的事（天气、价格、时间、"
-           "最新消息）时，先用 search_web 查一下，看到结果再决定怎么回。纯闲聊、接梗不要查。\n";
+    return "- "
+           "有人提到具体的新闻、发布、事件、数据或者说法，以及发了新闻/"
+           "时效性内容的截图时，她不确定真假、不了解具体背景和细节，或者被问到要查才知道的事（天气、价格、时间、"
+           "最新消息）时，如果要讨论必须先用 search_web 查一下，看到结果再决定怎么回；没查到、不了解或者不想查就 "
+           "stay_silent，绝不凭刻板印象瞎猜瞎讲。纯闲聊、接梗、搞笑图不要查。\n";
 }
 
 std::string strip_markdown(std::string_view text) {
