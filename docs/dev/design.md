@@ -417,9 +417,12 @@ asks every configured engine and prints what each found.
      (真菜), not inside common words like 区别 or 菜单 (2026-10-13).
    - MaiBot-style learning (2026-10-09). Patterns are kept per source chat
      (`expression_groups` decides which chats share them), reviewed before
-     storing with every verdict logged, and embedded. Since 2026-10-31 no
-     expressions are prefetched into the turn; `find_expressions` retrieves up
-     to eight on demand. Jargon
+     storing with every verdict logged, and embedded. Each turn retrieves up to four expressions against the newest three
+     non-self messages, using the existing sharing/review filters and semantic
+     MMR retrieval (query-matched, count-weighted fallback without memory). Even a single
+     learned expression is eligible. Automatic retrieval has a 750 ms deadline. A bounded, escaped reference section in the changing
+     tail encourages adapting the phrasing rather than copying it; empty stores
+     add nothing. `find_expressions` still retrieves up to eight on demand. Jargon
      is mined from the same batches: each sighting keeps an anonymised ±3-line
      snippet (at most 10 per term), filtering out common `jieba` dictionary
      words (`dictionary_frequency >= 500`) and pure numbers
@@ -606,3 +609,45 @@ receives an unavailable receipt. Dead children restart with
 backoff capped at 60 seconds. Shutdown kills process trees. Stderr is drained,
 redacted for configured environment values, and rate-limited at debug level.
 HTTP, subscriptions, image blocks, and MCP server mode are deferred.
+
+## Scratch scripts
+
+`run_script`, deferred through `call_tool`, accepts `language` (`python` or
+`shell`) and `code` (at most 16 KiB), twice per turn. Each chat keeps files in
+`<data_dir>/workspace/<chat-type>-<chat-id>`, mounted as `/workspace`.
+The tool requires Linux, `/usr/bin/bwrap`, `/usr/bin/prlimit`, and a kernel
+that permits Bubblewrap's unprivileged namespaces. Unsupported hosts refuse
+execution; sandbox setup failures return stderr without an unsandboxed retry.
+Python uses `/usr/bin/python3` with isolated mode; shell uses `/bin/sh`.
+
+The sandbox exposes `/usr`, `/bin` and the library directories read-only,
+private process/device namespaces and only the current chat's writable directory.
+The root and proc mounts are read-only. Home directories, configuration,
+databases and host environment secrets are absent; the environment is replaced
+with a fixed PATH, locale, HOME and TMPDIR. All namespaces are unshared,
+including networking; capabilities are dropped and a new session prevents
+terminal access. The service needs a non-root account. Bubblewrap's PID
+namespace and parent-death handling contain descendants; cancellation and the
+12-second wall deadline kill the process group. Runtime limits bound CPU (10s),
+address space (128 MiB per process), data segment (64 MiB), file size (8 MiB), open descriptors (64),
+processes (64 per real user), and disable core dumps. Root execution is refused;
+user and network namespaces are mandatory. A libseccomp filter denies socket,
+socketpair, io_uring_setup, and memfd_create for all address families; missing seccomp support fails
+closed. At most two scripts run globally, with one run per workspace.
+Scripts write into a 32 MiB tmpfs seeded from a read-only workspace snapshot.
+After successful sandbox completion, at most 24 MiB and 256 regular files are
+validated and persisted; symlinks and special files are not persisted. A failed
+wrapper or wall timeout leaves the previous snapshot intact. Replay and database
+probes disable scripts. This also requires Python 3 and libseccomp.so.2.
+Stdout and stderr drain concurrently and each retain at most 4 KiB, with exit,
+signal, timeout and truncation fields in the receipt. No host shell interpolation
+is used to launch the sandbox. PowerShell and Windows execution are not offered.
+
+`test-chat` exercises the refusal path when Bubblewrap is missing. To exercise
+actual Linux execution without a system installation, set `LILIA_TEST_BWRAP`
+to an absolute path to a trusted Bubblewrap binary when running that test.
+This override is read by the test executable only; chat tool arguments cannot
+select the sandbox executable. The execution tests cover calculations,
+persistent workspace writes, both streams and nonzero exits, absolute and
+symlink/traversal write denial, hidden host files/environment, output flooding,
+and the wall deadline with a sleeping descendant.

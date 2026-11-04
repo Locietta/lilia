@@ -262,6 +262,7 @@ std::unique_ptr<chat::Responder> probe_responder(const Config &config, store::St
     responder->fallbacks = make_fallbacks(config.model);
     responder->chat_prompt = chat_prompt;
     responder->realtime = false;
+    responder->scripts_enabled = false;
     return responder;
 }
 
@@ -374,6 +375,7 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
     }
     responder.self = {.user_id = k_replay_self, .nickname = config.chat.name};
     responder.realtime = false;
+    responder.scripts_enabled = false;
     archive::Archiver archiver(config.archive, config.data_dir, *store);
     responder.archiver = &archiver;
 

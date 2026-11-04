@@ -119,6 +119,12 @@ i64 local_day_start(i64 unix_seconds, i32 utc_offset_minutes);
 /// Replaces every "{key}" with its value.
 std::string fill_template(std::string_view text, const std::vector<std::pair<std::string_view, std::string_view>> &values);
 
+/// Escapes structural and control characters for untrusted style examples.
+std::string sanitize_untrusted_text(std::string_view input, usize max_bytes = 300);
+
+/// Up to four concise learned references (empty when none), at most 1600 bytes.
+std::string expression_reference(const std::vector<std::string> &expressions);
+
 /// Removes Markdown that QQ shows literally: heading markers and **bold**.
 std::string strip_markdown(std::string_view text);
 

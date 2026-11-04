@@ -230,6 +230,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                               .react = chat.type == "group",
                               .onebot = true,
                               .facts = knows_people,
+                              .scripts = scripts_enabled,
                               .jargon = config.learning.enabled && config.learning.jargon};
     const auto deferred = deferred_tools(offered);
     auto mcp_tools = mcp ? mcp->snapshot(chat.id) : std::vector<mcp::Tool>{};
@@ -250,6 +251,19 @@ Task<> Responder::run_turn(store::ChatKey chat) {
     // Notes for this turn: in the tail of every round, never in the history.
     TurnTail notes{.presence = std::exchange(state.presence_note, {}), .utc_offset_minutes = settings.utc_offset_minutes};
     notes.jargon = jargon_notes(this, chat, rows);
+    const auto expression_notes = [&]() -> Task<std::string> {
+        std::string query;
+        usize lines = 0;
+        for (auto it = rows.rbegin(); it != rows.rend() && lines < 3; ++it) {
+            if (it->from_self || is_notice(*it) || trim(it->text).empty()) continue;
+            query += bounded_utf8(without_quote(it->text), 400) + "\n";
+            ++lines;
+        }
+        if (query.empty()) co_return std::string();
+        auto found = co_await lighter::with_timeout(find_expressions_for(this, chat, std::move(query), 4), std::chrono::milliseconds(750));
+        co_return found ? expression_reference(*found) : std::string();
+    };
+    notes.expressions = co_await expression_notes();
     if (knows_people) {
         if (const auto count = memory->visible_fact_count(self.user_id, chat); count > 0)
             notes.self_hint = std::format("她记得自己的 {} 件事（look_up_person self）。", count);
@@ -264,8 +278,8 @@ Task<> Responder::run_turn(store::ChatKey chat) {
     }
     // Recall may need an embedding.
     if (memory) {
-        if (auto recalled = co_await memory->recall(chat, rows)) {
-            notes.recall_hint = memory::render_recall_hint(*recalled, settings.utc_offset_minutes);
+        if (auto recalled = co_await lighter::with_timeout(memory->recall(chat, rows), std::chrono::milliseconds(1000))) {
+            if (*recalled) notes.recall_hint = memory::render_recall_hint(**recalled, settings.utc_offset_minutes);
         }
     }
     log::info("{} ready for her turn in {} ms", describe(chat),
@@ -343,6 +357,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         if (auto latest = log_window(chat); !latest.empty()) {
             rows = std::move(latest);
             notes.jargon = jargon_notes(this, chat, rows);
+            if (!arrived.empty()) notes.expressions = co_await expression_notes();
         }
         if (!arrived.empty()) newest = arrived.back().message_id;
     };

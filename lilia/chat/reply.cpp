@@ -24,9 +24,6 @@ using namespace detail;
 
 namespace {
 
-/// Retrieve expressions only when at least five have been learned.
-constexpr usize k_min_candidates = 5;
-
 /// MaiBot's fallback sample (without embeddings) and its MMR weighting.
 constexpr usize k_fallback_draw = 5;
 constexpr usize k_min_repeated = 10;
@@ -42,64 +39,41 @@ std::string speaker(const Responder *r, const store::StoredMessage &message) {
     return message.sender_name.empty() ? std::to_string(message.sender_id) : message.sender_name;
 }
 
-std::string_view quoted_phrase(std::string_view style) {
-    for (const auto [open, close] : {
-             std::pair{std::string_view("\""), std::string_view("\"")},
-             std::pair{std::string_view("“"), std::string_view("”")},
-             std::pair{std::string_view("「"), std::string_view("」")},
-             std::pair{std::string_view("『"), std::string_view("』")},
-             std::pair{std::string_view("‘"), std::string_view("’")},
-             std::pair{std::string_view("'"), std::string_view("'")},
-         }) {
-        const auto start = style.find(open);
-        if (start != std::string_view::npos) {
-            const auto end = style.find(close, start + open.size());
-            if (end != std::string_view::npos) {
-                return style.substr(start + open.size(), end - (start + open.size()));
-            }
-        }
-    }
-    return style;
-}
-
 /// The learned expressions `chat` may use, retrieved against `query` by
-/// embedding (MMR for variety, at most `top_k`), or a weighted sample without
-/// embeddings; empty when too few are learned.
+/// embedding (MMR for variety, at most `top_k`), or a relevance-filtered weighted sample without
+/// embeddings; empty when no visible patterns match.
 Task<std::vector<store::Expression>> expression_candidates(Responder *r, store::ChatKey chat, std::string query, usize top_k) {
     const auto &learning = r->config.learning;
     if (!learning.enabled) co_return std::vector<store::Expression>{};
     auto rows = r->store.expressions(0);
     if (rows.has_error()) co_return std::vector<store::Expression>{};
-    const auto frequent = r->store.frequent_terms(chat);
     std::erase_if(*rows, [&](const store::Expression &row) {
         if (learning.checked_only && !row.checked) return true;
-        if (learn::shares(learning.expression_groups, chat.id, row.chat.id)) return false;
-        if (!learning.expression_groups.empty() && row.chat.type != "private" && chat.type != "private" && frequent.has_value()) {
-            const auto phrase = quoted_phrase(row.style);
-            const auto norm_phrase = learn::normalize_match_text(phrase);
-            const auto norm_style = learn::normalize_match_text(row.style);
-            if (std::ranges::any_of(*frequent, [&](const store::FrequentTerm &ft) {
-                    const auto norm_ft = learn::normalize_match_text(ft.term);
-                    return (!norm_phrase.empty() && norm_ft == norm_phrase) || norm_ft == norm_style;
-                })) {
-                return false;
-            }
-        }
-        return true;
+        return !learn::shares(learning.expression_groups, chat.id, row.chat.id);
     });
-    if (rows->size() < k_min_candidates) co_return std::vector<store::Expression>{};
+    if (rows->empty()) co_return std::vector<store::Expression>{};
 
     std::vector<store::Expression> candidates;
     if (r->memory) {
         // MaiBot's expression retrieval: by meaning, MMR for variety.
         std::vector<retrieval::Document> documents;
         for (const auto &row : *rows) documents.push_back({.id = row.id, .texts = {learn::expression_text(row.situation, row.style)}});
-        const auto matches = co_await r->memory->retriever.search(retrieval::k_expression_task, std::move(query), documents,
-                                                                  {.top_k = top_k, .mmr_lambda = k_mmr_lambda});
+        const auto matches = co_await r->memory->retriever.search(retrieval::k_expression_task, query, documents,
+                                                                  {.top_k = top_k, .min_similarity = 0.35, .mmr_lambda = k_mmr_lambda});
         for (const auto &match : matches) candidates.push_back((*rows)[match.index]);
-        if (candidates.size() < std::min(k_min_candidates, top_k)) candidates.clear();
     }
-    if (candidates.empty()) candidates = sample_fallback(*std::move(rows), r->rng);
+    if (candidates.empty()) {
+        const auto query_terms = learn::meaningful_terms(query);
+        std::erase_if(*rows, [&](const store::Expression &row) {
+            const auto row_terms = learn::meaningful_terms(row.situation + " " + row.style);
+            return std::ranges::none_of(query_terms, [&](const auto &q) {
+                const auto norm_q = learn::normalize_match_text(q);
+                if (norm_q.empty()) return false;
+                return std::ranges::any_of(row_terms, [&](const auto &r) { return norm_q == learn::normalize_match_text(r); });
+            });
+        });
+        candidates = sample_fallback(*std::move(rows), r->rng);
+    }
     if (candidates.size() > top_k) candidates.resize(top_k);
     co_return candidates;
 }
@@ -134,15 +108,9 @@ std::vector<store::Jargon> visible_jargon_terms(Responder *r, const store::ChatK
 Task<std::vector<std::string>> find_expressions_for(Responder *r, store::ChatKey chat, std::string situation, usize count) {
     const auto candidates = co_await expression_candidates(r, chat, std::move(situation), count);
     std::vector<std::string> out;
-    std::vector<i64> ids;
     out.reserve(candidates.size());
-    ids.reserve(candidates.size());
     for (const auto &row : candidates) {
         out.push_back(std::format("当{}时，可以{}", row.situation, row.style));
-        ids.push_back(row.id);
-    }
-    if (!ids.empty()) {
-        std::ignore = r->store.touch_expressions(ids, r->now());
     }
     co_return out;
 }

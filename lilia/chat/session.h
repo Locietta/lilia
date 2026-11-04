@@ -60,6 +60,7 @@ struct TurnTail {
     std::string self_hint;          ///< count of her own visible facts
     std::string jargon;             ///< slang terms in the recent lines
     std::string recall_hint;        ///< pointer to an older matching window summary
+    std::string expressions;        ///< bounded few-shot style references for this turn
     i64 now = 0;
     i32 utc_offset_minutes = 480;
 };
@@ -110,6 +111,7 @@ struct TurnToolSet {
     bool react = false;       ///< react (groups only)
     bool onebot = false;      ///< read-only OneBot actions and recall_own_message
     bool facts = false;       ///< remember, update_fact, forget_fact
+    bool scripts = false;     ///< sandboxed scratch computations
     bool jargon = false;      ///< look_up_term
 };
 

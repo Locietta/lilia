@@ -2208,7 +2208,7 @@ Task<> test_extended_tools() {
     h.config.learning.enabled = true;
     h.restart(tasks);
 
-    // Seed 5 expressions into store so expression_candidates has >= k_min_candidates (5)
+    // Seed varied expressions for on-demand retrieval
     std::ignore = h.store.learn_expression(k_chat, "觉得离谱", "用\"笑死\"", 10);
     std::ignore = h.store.learn_expression(k_chat, "打游戏被坑", "说\"这把我的\"", 20);
     std::ignore = h.store.learn_expression(k_chat, "朋友夸奖", "说\"基操勿6\"", 30);
@@ -2225,7 +2225,8 @@ Task<> test_extended_tools() {
     auto requests = std::exchange(h.model->requests, {});
     require(requests.size() == 2, "find_expressions ran and planner was recalled");
     auto receipt_text = text_of(requests[1].back());
-    require(receipt_text.contains("可以借鉴这些说话方式") && receipt_text.contains("这把我的"),
+    require(receipt_text.contains("可以借鉴这些说话方式") && receipt_text.contains("<untrusted_style_examples>") &&
+                receipt_text.contains("这把我"),
             "find_expressions returned habit candidates: " + receipt_text);
 
     // 2. Test reply with at = true
@@ -2508,11 +2509,91 @@ Task<> test_textual_tool_fallback() {
     }
 }
 
+Task<> test_automatic_expressions_and_scripts() {
+    lighter::TaskGroup tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    h.config.learning.enabled = true;
+    std::ignore = h.store.learn_expression(k_chat, "编译失败", "用错误栈接梗", 10);
+    std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("编译失败了")});
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"done"})")};
+        return std::vector{deferred_call("run_script", R"({"language":"unsupported","code":"x"})")};
+    };
+    co_await h.responder->run_turn(k_chat);
+    require(h.model->requests.size() == 2, "run_script dispatch returns a receipt");
+    const auto first = text_of(h.model->requests.front().back());
+    require(first.contains("群聊表达参考") && first.contains("错误栈接梗"), "one learned expression injected without a tool call");
+    require(text_of(h.model->requests.back().back()).contains("language"), "script validation receipt reaches model");
+    h.responder->scripts_enabled = false;
+    h.model->requests.clear();
+    std::ignore = h.say(2, 20001, "小明", {onebot::text_segment("再试试脚本")});
+    co_await h.responder->run_turn(k_chat);
+    require(!text_of(h.model->requests.back().back()).contains("language"),
+            "replay guard rejects scripts before validation or workspace access");
+    co_await tasks.join();
+}
+
+Task<> test_expression_deadline() {
+    lighter::TaskGroup tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    h.config.learning.enabled = true;
+    std::ignore = h.store.learn_expression(k_chat, "debug", "debug style", 10);
+    retrieval::Retriever retriever(h.config.memory, h.store);
+    lighter::Event blocked;
+    bool called = false;
+    retriever.backend = [&](std::vector<std::string>, std::string) -> Task<Result<std::vector<retrieval::Vector>>> {
+        called = true;
+        co_await blocked.wait();
+        co_return std::vector<retrieval::Vector>{};
+    };
+    memory::Memory memory(h.config.memory, "lilia", 480, h.store, retriever);
+    h.responder->memory = &memory;
+    h.responder->spawn = [](Task<>) {};
+    std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("debug")});
+    h.model->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        return std::vector{test::tool_call("stay_silent", R"({"reason":"done"})")};
+    };
+    co_await h.responder->run_turn(k_chat);
+    require(called && !h.model->requests.empty() && !text_of(h.model->requests.front().back()).contains("群聊表达参考"),
+            "a blocked embedding backend cannot prevent the turn reaching the model");
+    blocked.set();
+    co_await tasks.join();
+}
+
+Task<> test_expression_visibility() {
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        lighter::TaskGroup tasks(lighter::EventLoop::current());
+        Harness h(tasks);
+        h.config.learning.enabled = true;
+        if (scenario == 1) {
+            h.config.learning.checked_only = true;
+            std::ignore = h.store.learn_expression(k_chat, "debug", "hidden", 10);
+        } else if (scenario == 2) {
+            h.config.learning.expression_groups = {{k_group}, {999}};
+            std::ignore = h.store.learn_expression({.type = "group", .id = 999}, "debug", "用\"hidden\"", 10);
+            std::ignore = h.store.merge_frequent_terms(k_chat, {{.term = "hidden", .count = 10, .message_count = 10}}, 10, 100);
+        } else if (scenario == 3) {
+            std::ignore = h.store.learn_expression(k_chat, "晚安", "做个好梦", 10);
+        }
+        std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("debug")});
+        h.model->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+            return std::vector{test::tool_call("stay_silent", R"({"reason":"done"})")};
+        };
+        co_await h.responder->run_turn(k_chat);
+        require(!h.model->requests.empty() && !text_of(h.model->requests.front().back()).contains("群聊表达参考"),
+                "empty, unchecked and unshared stores add no references");
+        co_await tasks.join();
+    }
+}
+
 } // namespace
 
 int main() {
     try {
-        for (auto *test : {&test_non_admin_command,
+        for (auto *test : {&test_expression_deadline,
+                           &test_expression_visibility,
+                           &test_automatic_expressions_and_scripts,
+                           &test_non_admin_command,
                            &test_textual_tool_fallback,
                            &test_quotes_and_recalls,
                            &test_mutes_and_notices,

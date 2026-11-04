@@ -42,13 +42,15 @@ std::string render_tail(const TurnTail &tail, const ChatInfo &info) {
     const auto jargon = section_size();
     if (!tail.recall_hint.empty()) text += "\n" + tail.recall_hint + "\n";
     const auto recall = section_size();
+    if (!tail.expressions.empty()) text += "\n" + tail.expressions + "\n";
+    const auto expressions = section_size();
     if (!text.empty() && !text.ends_with('\n')) text += '\n';
     text += clock_line(tail.now, tail.utc_offset_minutes);
     const auto clock = section_size();
     log::info("{}:{} tail bytes: boundary={} first-new-row={} facts={} presence={} reminders={} caller_hint={} self_hint={} "
-              "jargon={} recall={} clock={} total={}",
+              "jargon={} recall={} expressions={} clock={} total={}",
               info.chat.type, info.chat.id, boundary, first_new_row, facts, presence, reminders, caller_hint, self_hint, jargon, recall,
-              clock, text.size());
+              expressions, clock, text.size());
     return text;
 }
 

@@ -106,6 +106,8 @@ struct Responder {
     Pause pause;
     /// Debounce and typing delays; replay turns them off.
     bool realtime = true;
+    /// Replay and probes cannot access persistent script workspaces.
+    bool scripts_enabled = true;
     /// Blind comparisons (replay --continue-at): until she has replied, the
     /// model may only reply (or look something up); a turn without a reply
     /// answers the newest message anyway.
