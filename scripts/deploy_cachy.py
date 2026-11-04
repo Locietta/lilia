@@ -17,7 +17,35 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from test_remote_linux import git_output, msys_path, run, ssh_command, worktree_files
+from test_remote_linux import git_output, worktree_files
+
+
+def find_system_ssh() -> str:
+    # Prefer Windows System32 OpenSSH when available
+    system_ssh = (
+        Path(os.environ.get("SystemRoot", "C:\\Windows"))
+        / "System32"
+        / "OpenSSH"
+        / "ssh.exe"
+    )
+    if system_ssh.exists():
+        return str(system_ssh)
+    ssh = shutil.which("ssh")
+    if ssh is not None:
+        return ssh
+    raise RuntimeError("system ssh was not found")
+
+
+def find_system_tar() -> str:
+    system_tar = (
+        Path(os.environ.get("SystemRoot", "C:\\Windows")) / "System32" / "tar.exe"
+    )
+    if system_tar.exists():
+        return str(system_tar)
+    tar = shutil.which("tar")
+    if tar is not None:
+        return tar
+    raise RuntimeError("tar executable was not found")
 
 
 def main() -> int:
@@ -25,7 +53,7 @@ def main() -> int:
     parser.add_argument(
         "--host",
         default=os.environ.get("LILIA_DEPLOY_HOST", "cachy"),
-        help="MSYS2 SSH host alias (default: cachy, or LILIA_DEPLOY_HOST)",
+        help="SSH host alias (default: cachy, or LILIA_DEPLOY_HOST)",
     )
     parser.add_argument(
         "--restart", action="store_true", help="restart lilia.service afterwards"
@@ -37,10 +65,8 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    msys2 = shutil.which("msys2")
-    if msys2 is None:
-        print("deploy: the msys2 wrapper was not found", file=sys.stderr)
-        return 1
+    ssh_bin = find_system_ssh()
+    tar_bin = find_system_tar()
 
     repo = Path(git_output(Path.cwd(), "rev-parse", "--show-toplevel").decode().strip())
     dirty = bool(
@@ -56,42 +82,45 @@ def main() -> int:
     files = worktree_files(repo)
     incoming = f"services/lilia/incoming/{uuid.uuid4().hex}"
 
-    print(f"Uploading {len(files)} files to {args.host}:{incoming}", flush=True)
+    print(
+        f"Uploading {len(files)} files to {args.host}:{incoming} using system ssh",
+        flush=True,
+    )
     manifest_path: Path | None = None
     try:
-        run(ssh_command(msys2, args.host, ["mkdir", "-p", "--", incoming]))
+        subprocess.run(
+            [ssh_bin, "-o", "BatchMode=yes", args.host, f"mkdir -p -- {incoming}"],
+            check=True,
+        )
         with tempfile.NamedTemporaryFile(
             prefix="lilia-deploy-", suffix=".files", delete=False
         ) as manifest:
-            manifest.write(b"\0".join(files))
-            manifest.write(b"\0")
+            for file_path in files:
+                manifest.write(file_path + b"\n")
             manifest_path = Path(manifest.name)
-        run(
-            [
-                msys2,
-                "rsync",
-                "--recursive",
-                "--links",
-                "--checksum",
-                "--compress",
-                "--relative",
-                "--from0",
-                f"--files-from={msys_path(manifest_path)}",
-                f"{msys_path(repo)}/",
-                f"{args.host}:{incoming}/",
-            ]
+
+        tar_proc = subprocess.Popen(
+            [tar_bin, "-czf", "-", "-T", str(manifest_path)],
+            cwd=str(repo),
+            stdout=subprocess.PIPE,
         )
-        remote = [
-            "bash",
-            f"{incoming}/scripts/deploy-remote.sh",
-            incoming,
-            commit,
-            "1" if dirty else "0",
-            "1" if args.restart else "0",
-        ]
-        return subprocess.run(
-            ssh_command(msys2, args.host, remote), check=False
-        ).returncode
+        ssh_proc = subprocess.Popen(
+            [ssh_bin, "-o", "BatchMode=yes", args.host, f"tar -xzf - -C {incoming}"],
+            stdin=tar_proc.stdout,
+        )
+        if tar_proc.stdout:
+            tar_proc.stdout.close()
+        ssh_proc.communicate()
+        if ssh_proc.returncode != 0:
+            raise RuntimeError(
+                f"tar upload failed with exit code {ssh_proc.returncode}"
+            )
+
+        remote_cmd = (
+            f"bash {incoming}/scripts/deploy-remote.sh "
+            f"{incoming} {commit} {'1' if dirty else '0'} {'1' if args.restart else '0'}"
+        )
+        return subprocess.run([ssh_bin, args.host, remote_cmd], check=False).returncode
     finally:
         if manifest_path is not None:
             manifest_path.unlink(missing_ok=True)
