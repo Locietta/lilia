@@ -1,12 +1,19 @@
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
+#include <glaze/json.hpp>
+
 #include <lighter/async/io/loop.h>
+#include <lighter/async/runtime/task_group.h>
+#include <lighter/async/runtime/timeout.h>
 
 #include <lilia/retrieval/lexical.h>
 #include <lilia/retrieval/retriever.h>
@@ -18,6 +25,177 @@ namespace {
 using namespace lilia;
 using lilia::test::require;
 using lighter::Task;
+
+/// Hold each wave until every request arrives, then reply in reverse order.
+/// This checks concurrency and ordering without timing assumptions.
+Task<> embedding_server(lighter::Tcp::Acceptor &listener, const MemoryConfig &config, const std::vector<std::string> &inputs,
+                        const std::vector<std::string> &replies, std::string instruction = {}, int status = 200,
+                        bool allow_early_stop = false, usize *received = nullptr) {
+    const bool multimodal = config.embedding_path.ends_with("/embeddings/multimodal") || config.embedding_path.ends_with("/multimodal");
+    const usize requests = multimodal ? inputs.size() : 1;
+    std::vector<bool> seen(inputs.size());
+    for (usize start = 0; start < requests; start += 8) {
+        std::vector<lighter::Tcp> connections;
+        std::vector<usize> indices;
+        for (usize i = start; i < std::min(requests, start + 8); ++i) {
+            auto accepted = co_await lighter::with_timeout(listener.accept(), std::chrono::seconds(2));
+            if (allow_early_stop && accepted.has_error() && accepted.error() == lighter::Error::k_connection_timed_out) break;
+            require(accepted.has_value(), "accept embedding request");
+            if (received) ++*received;
+            auto connection = *std::move(accepted);
+            std::string bytes;
+            while (!bytes.contains("\r\n\r\n")) {
+                auto chunk = co_await connection.read();
+                require(chunk.has_value() && !chunk->empty(), "read embedding headers");
+                bytes += *chunk;
+            }
+            const auto head_end = bytes.find("\r\n\r\n");
+            const auto head = bytes.substr(0, head_end);
+            require(head.starts_with("POST " + config.embedding_path + " HTTP/1.1\r\n"), "embedding POST path");
+            if (config.api_key.empty()) {
+                require(!head.contains("Authorization:"), "empty API key omits Authorization");
+            } else {
+                require(head.contains("Authorization: Bearer " + config.api_key), "embedding Bearer authorization");
+            }
+            const auto length_at = head.find("Content-Length: ");
+            require(length_at != std::string::npos, "embedding content length");
+            const auto length = std::stoull(head.substr(length_at + 16));
+            while (bytes.size() < head_end + 4 + length) {
+                auto chunk = co_await connection.read();
+                require(chunk.has_value() && !chunk->empty(), "read embedding body");
+                bytes += *chunk;
+            }
+            glz::generic json;
+            require(!glz::read_json(json, bytes.substr(head_end + 4, length)), "embedding JSON");
+            const auto &object = json.get_object();
+            require(object.at("model").get_string() == config.embedding_model, "embedding model");
+            const auto &input = object.at("input").get_array();
+            require(input.size() == (multimodal ? 1 : inputs.size()), "one entity per multimodal request");
+            std::string text;
+            if (multimodal) {
+                require(input[0].get_object().at("type").get_string() == "text", "multimodal text entity");
+                text = input[0].get_object().at("text").get_string();
+            } else {
+                for (usize k = 0; k < inputs.size(); ++k) require(input[k].get_string() == inputs[k], "OpenAI string inputs");
+                text = input[0].get_string();
+            }
+            const auto field = multimodal ? "instructions" : "instruction";
+            if (instruction.empty()) {
+                require(!object.contains("instruction") && !object.contains("instructions"), "no instruction for documents or none mode");
+            } else {
+                require(object.at(field).get_string() == instruction, "instruction field spelling");
+                require(!object.contains(multimodal ? "instruction" : "instructions"), "only the endpoint's instruction field");
+            }
+            const auto found = std::ranges::find(inputs, text);
+            require(found != inputs.end(), "expected embedding text");
+            const usize index = static_cast<usize>(found - inputs.begin());
+            require(!seen[index], "each entity requested once");
+            seen[index] = true;
+            indices.push_back(index);
+            connections.push_back(std::move(connection));
+        }
+        if (connections.empty()) co_return;
+        for (usize i = connections.size(); i > 0; --i) {
+            const auto &body = replies[indices[i - 1]];
+            const auto response = "HTTP/1.1 " + std::to_string(status) +
+                                  " Test\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
+                                  "\r\nConnection: close\r\n\r\n" + body;
+            require((co_await connections[i - 1].write(std::span<const char>(response.data(), response.size()))).has_value(),
+                    "write embedding response");
+        }
+    }
+}
+
+Task<> test_http_embeddings() {
+    auto listener = lighter::Tcp::listen("127.0.0.1", 0, {}, lighter::EventLoop::current());
+    require(listener.has_value(), "embedding listener");
+    auto port = lighter::Tcp::local_port(*listener);
+    require(port.has_value(), "embedding port");
+    auto db = store::Store::open_memory();
+    require(db.has_value(), "open");
+    MemoryConfig config{.embedding_url = "http://127.0.0.1:" + std::to_string(*port),
+                        .embedding_path = "/api/v3/embeddings/multimodal",
+                        .embedding_model = "doubao-embedding-vision-251215",
+                        .api_key = "test-key",
+                        .instruction_mode = "field"};
+    retrieval::Retriever retriever(config, *db);
+    {
+        const std::vector<std::string> inputs{"query"}, replies{R"({"data":{"embedding":[3,4],"object":"embedding"},"usage":{}})"};
+        lighter::TaskGroup tasks(lighter::EventLoop::current());
+        tasks.spawn(embedding_server(*listener, config, inputs, replies, "Find it"));
+        const auto result = co_await retriever.query("Find it", "query");
+        co_await tasks.join();
+        require(result && std::abs((*result)[0] - 0.6f) < 1e-6 && std::abs((*result)[1] - 0.8f) < 1e-6,
+                "multimodal query parses data object and normalizes");
+    }
+    std::vector<std::string> inputs, replies;
+    for (usize i = 0; i < 19; ++i) {
+        inputs.push_back("document " + std::to_string(i));
+        replies.push_back("{\"data\":{\"embedding\":[" + std::to_string(i) + ",1],\"object\":\"embedding\"}}");
+    }
+    {
+        lighter::TaskGroup tasks(lighter::EventLoop::current());
+        tasks.spawn(embedding_server(*listener, config, inputs, replies));
+        const auto result = co_await retriever.backend(inputs, {});
+        co_await tasks.join();
+        require(result.has_value() && result->size() == inputs.size(), "multimodal batch size");
+        for (usize i = 0; i < inputs.size(); ++i)
+            require((*result)[i] == retrieval::Vector{static_cast<float>(i), 1}, "multimodal vectors retain input order");
+    }
+    // A failure in one wave must fail the whole batch, including malformed envelopes.
+    for (const std::string bad : {"invalid JSON", "{\"data\":[{\"embedding\":[1,2]}]}", "{\"data\":{}}", "{\"data\":{\"embedding\":[]}}"}) {
+        auto broken = replies;
+        broken[3] = bad;
+        lighter::TaskGroup tasks(lighter::EventLoop::current());
+        tasks.spawn(embedding_server(*listener, config, inputs, broken, {}, 200, true));
+        const auto result = co_await retriever.backend(inputs, {});
+        co_await tasks.join();
+        require(result.has_error(), "any invalid entity fails the batch");
+    }
+    {
+        // Every in-flight request fails: none of the remaining eleven may start.
+        const std::vector<std::string> broken(inputs.size(), "invalid JSON");
+        usize received = 0;
+        lighter::TaskGroup tasks(lighter::EventLoop::current());
+        tasks.spawn(embedding_server(*listener, config, inputs, broken, {}, 200, true, &received));
+        const auto result = co_await retriever.backend(inputs, {});
+        co_await tasks.join();
+        require(result.has_error() && received == 8, "failure stops scheduling beyond the in-flight workers");
+    }
+    {
+        const std::vector<std::string> single{"error"}, bodies{"{}"};
+        lighter::TaskGroup tasks(lighter::EventLoop::current());
+        tasks.spawn(embedding_server(*listener, config, single, bodies, {}, 429));
+        const auto result = co_await retriever.backend(single, {});
+        co_await tasks.join();
+        require(result.has_error(), "multimodal HTTP failure");
+    }
+    config.instruction_mode = "none";
+    config.api_key.clear();
+    config.embedding_path = "/multimodal";
+    {
+        const std::vector<std::string> single{"bare"}, bodies{replies.front()};
+        lighter::TaskGroup tasks(lighter::EventLoop::current());
+        tasks.spawn(embedding_server(*listener, config, single, bodies));
+        const auto result = co_await retriever.backend(single, "ignored");
+        co_await tasks.join();
+        require(result.has_value(), "none mode omits instructions even if supplied");
+    }
+    config.instruction_mode = "field";
+    for (const std::string path : {"/v1/embeddings", "/multimodal-proxy/v1/embeddings", "/v1/notmultimodal"}) {
+        config.embedding_path = path;
+        const std::vector<std::string> batch{"a", "b"},
+            bodies{R"({"data":[{"index":1,"embedding":[0,1]},{"index":0,"embedding":[1,0]}],"usage":{}})"};
+        lighter::TaskGroup tasks(lighter::EventLoop::current());
+        tasks.spawn(embedding_server(*listener, config, batch, bodies, "Find it"));
+        const auto result = co_await retriever.backend(batch, "Find it");
+        co_await tasks.join();
+        require(result.has_value() && *result == std::vector<retrieval::Vector>{{1, 0}, {0, 1}}, "OpenAI batch sorts data array by index");
+    }
+    config.embedding_path = "/api/v3/embeddings/multimodal";
+    const auto empty = co_await retriever.backend({}, {});
+    require(empty.has_value() && empty->empty(), "empty multimodal batch needs no requests");
+}
 
 /// A fake embedding service: a direction per known word (unknown text points
 /// elsewhere), counting what it is asked to embed.
@@ -192,6 +370,20 @@ Task<> test_instruction_field() {
     require(found[0] && service.last_batch.front() == "无语的猫" && service.last_instruction.empty(), "documents carry no instruction");
 }
 
+/// "none" mode sends the query text bare without task or instruction.
+Task<> test_instruction_none() {
+    auto db = store::Store::open_memory();
+    require(db.has_value(), "open");
+    FakeService service;
+    const MemoryConfig config{.embedding_model = "fake", .instruction_mode = "none"};
+    retrieval::Retriever retriever(config, *db);
+    retriever.backend = service.backend();
+    std::ignore = co_await retriever.query("Find stickers", "无语");
+    require(service.last_batch == std::vector<std::string>{"无语"} && service.last_instruction.empty(), "the query goes completely bare");
+    std::ignore = co_await retriever.query("Find chats", "无语");
+    require(service.requests == 1, "different tasks with the same query text share the cached vector in none mode");
+}
+
 } // namespace
 
 int main() {
@@ -199,7 +391,7 @@ int main() {
         test_vectors_and_text();
         test_lexical();
         test_fusion();
-        for (auto *test : {&test_cache, &test_search, &test_instruction_field}) {
+        for (auto *test : {&test_cache, &test_search, &test_instruction_field, &test_instruction_none, &test_http_embeddings}) {
             lighter::EventLoop loop;
             auto task = test();
             loop.schedule(task);

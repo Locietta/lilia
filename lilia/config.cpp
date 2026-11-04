@@ -70,9 +70,8 @@ void expand_paths(Config &config) {
 /// Every secret setting, with its name for error messages.
 std::vector<std::pair<std::string *, std::string>> secret_fields(Config &config) {
     std::vector<std::pair<std::string *, std::string>> fields{
-        {&config.onebot.access_token, "onebot.access_token"},
-        {&config.model.api_key, "model.api_key"},
-        {&config.model.chat_api_key, "model.chat_api_key"},
+        {&config.onebot.access_token, "onebot.access_token"},     {&config.model.api_key, "model.api_key"},
+        {&config.model.chat_api_key, "model.chat_api_key"},       {&config.memory.api_key, "memory.api_key"},
         {&config.search.hosted.api_key, "search.hosted.api_key"},
     };
     for (auto &fallback : config.model.fallbacks) fields.emplace_back(&fallback.api_key, "model.fallbacks.api_key");
@@ -102,8 +101,9 @@ Result<Config> parse_config(std::string_view text) {
     if (auto ec = glz::read<k_config_opts>(config, text)) {
         return lighter::outcome_error(Error::config("invalid config: " + glz::format_error(ec, text)));
     }
-    if (config.memory.instruction_mode != "inline" && config.memory.instruction_mode != "field") {
-        return lighter::outcome_error(Error::config("memory.instruction_mode must be \"inline\" or \"field\""));
+    if (config.memory.instruction_mode != "inline" && config.memory.instruction_mode != "field" &&
+        config.memory.instruction_mode != "none") {
+        return lighter::outcome_error(Error::config("memory.instruction_mode must be \"inline\", \"field\" or \"none\""));
     }
     std::set<std::string> names;
     for (const auto &server : config.mcp.servers) {
@@ -142,8 +142,14 @@ Result<Config> load_config(const std::filesystem::path &path, bool resolve_secre
     auto config = parse_config(buffer.str());
     if (config.has_error()) return config;
     const auto secrets = secret_fields(*config);
+    // Model names and URLs may reference the environment, but their literal
+    // values are public configuration and do not require a private file.
+    std::vector<std::pair<std::string *, std::string>> references;
+    if (is_reference(config->memory.embedding_model)) references.emplace_back(&config->memory.embedding_model, "memory.embedding_model");
+    if (is_reference(config->memory.embedding_url)) references.emplace_back(&config->memory.embedding_url, "memory.embedding_url");
     if (!resolve_secrets) {
         for (const auto &[secret, field] : secrets) secret->clear();
+        for (const auto &[value, field] : references) value->clear();
         expand_paths(*config);
         return config;
     }
@@ -153,7 +159,13 @@ Result<Config> load_config(const std::filesystem::path &path, bool resolve_secre
         auto checked = check_private(path);
         if (checked.has_error()) return lighter::outcome_error(std::move(checked).error());
     }
-    for (const auto &[secret, field] : secrets) {
+    auto fields = secrets;
+    fields.insert(fields.end(), references.begin(), references.end());
+    for (const auto &[secret, field] : fields) {
+        if (!config->memory.enabled && field.starts_with("memory.") && is_reference(*secret)) {
+            secret->clear();
+            continue;
+        }
         auto resolved = resolve_secret(*secret, field);
         if (resolved.has_error()) return lighter::outcome_error(std::move(resolved).error());
         *secret = *std::move(resolved);

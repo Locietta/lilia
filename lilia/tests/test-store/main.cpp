@@ -221,6 +221,10 @@ void test_config() {
     require(parse_config(R"({"search": {"engines": [{"kind": "bing"}]}})").has_error(), "an unknown engine is refused");
     require(parse_config(R"({"model": {"fallbacks": [{"model": "m", "provider": "x"}]}})").has_error(), "a fallback's too");
 
+    auto memory_cfg = parse_config(R"({"memory": {"instruction_mode": "none", "api_key": "$LILIA_TEST_KEY"}})");
+    require(memory_cfg.has_value() && memory_cfg->memory.instruction_mode == "none" && memory_cfg->memory.api_key == "$LILIA_TEST_KEY",
+            "memory instruction_mode none and api_key parse");
+
     set_env("LILIA_TEST_KEY", "sk-test");
     auto resolved = resolve_secret("$LILIA_TEST_KEY", "model.api_key");
     require(resolved.has_value() && *resolved == "sk-test", "secret reference resolves");
@@ -239,6 +243,48 @@ void test_config() {
     require(loaded.has_value(), loaded ? std::string() : loaded.error().message());
     require(loaded->onebot.access_token == "tok" && loaded->model.api_key == "sk-test", "load_config resolves secrets");
     require(!loaded->data_dir.starts_with("~"), "data_dir expands ~");
+
+    set_env("LILIA_TEST_EMBEDDING_MODEL", "embedding-test");
+    set_env("LILIA_TEST_EMBEDDING_URL", "http://127.0.0.1:8090");
+    set_env("LILIA_TEST_UNSET_VARIABLE", "");
+    std::ofstream(path) << R"({"model":{"api_key":"$LILIA_TEST_KEY"},
+        "memory":{"enabled":true,"api_key":"$LILIA_TEST_KEY",
+                  "embedding_model":"$LILIA_TEST_EMBEDDING_MODEL","embedding_url":"$LILIA_TEST_EMBEDDING_URL"}})";
+    loaded = load_config(path);
+    require(loaded.has_value() && loaded->memory.api_key == "sk-test" && loaded->memory.embedding_model == "embedding-test" &&
+                loaded->memory.embedding_url == "http://127.0.0.1:8090",
+            "load_config resolves memory key, model and URL references");
+    auto without_secrets = load_config(path, false);
+    require(without_secrets.has_value() && without_secrets->memory.api_key.empty() && without_secrets->memory.embedding_model.empty() &&
+                without_secrets->memory.embedding_url.empty(),
+            "unresolved memory references are cleared when secret resolution is disabled");
+    for (const std::string field : {"api_key", "embedding_model", "embedding_url"}) {
+        for (const bool enabled : {false, true}) {
+            std::ofstream(path) << "{\"model\":{\"api_key\":\"$LILIA_TEST_KEY\"},\"memory\":{\"enabled\":" << (enabled ? "true" : "false")
+                                << ",\"" << field << "\":\"$LILIA_TEST_UNSET_VARIABLE\"}}";
+            loaded = load_config(path);
+            require(enabled ? loaded.has_error() && loaded.error().code == ErrorCode::AUTH_NOT_CONFIGURED : loaded.has_value(),
+                    "missing memory environment references are required only when enabled");
+        }
+    }
+    std::ofstream(path) << R"({"model":{"api_key":"$LILIA_TEST_KEY"},
+        "memory":{"enabled":true,"embedding_model":"public-model","embedding_url":"http://127.0.0.1:8090"}})";
+#ifndef _WIN32
+    std::filesystem::permissions(path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write |
+                                           std::filesystem::perms::group_read | std::filesystem::perms::others_read);
+#endif
+    loaded = load_config(path);
+    require(loaded.has_value() && loaded->memory.api_key.empty() && loaded->memory.embedding_model == "public-model",
+            "literal model and URL are public configuration; memory key is optional");
+    std::ofstream(path) << R"({"model":{"api_key":"$LILIA_TEST_KEY"},"memory":{"enabled":true,"api_key":"embedding-literal"}})";
+#ifndef _WIN32
+    require(load_config(path).has_error(), "a world-readable literal memory key is refused");
+    std::filesystem::permissions(path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+#endif
+    loaded = load_config(path);
+    require(loaded.has_value() && loaded->memory.api_key == "embedding-literal", "a private literal memory key is accepted");
+    without_secrets = load_config(path, false);
+    require(without_secrets.has_value() && without_secrets->memory.api_key.empty(), "memory key is cleared without secret resolution");
 
 #ifndef _WIN32
     std::ofstream(path) << R"({"model": {"api_key": "sk-literal"}})";

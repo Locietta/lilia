@@ -11,6 +11,7 @@
 
 #include <glaze/json.hpp>
 
+#include <lighter/async/async.h>
 #include <lighter/http/bound_client.h>
 
 #include <lilia/log.h>
@@ -27,6 +28,7 @@ namespace {
 constexpr usize k_batch = 32;
 constexpr usize k_kept_queries = 64;
 constexpr usize k_backfill_step = 256;
+constexpr usize k_multimodal_concurrency = 8;
 /// Bumped when what is embedded for a corpus changes shape.
 constexpr std::string_view k_format_version = "v1";
 
@@ -45,8 +47,27 @@ struct EmbeddingRequest {
     std::optional<std::string> instruction;
 };
 
+struct MultimodalText {
+    std::string type = "text";
+    std::string text;
+};
+
+struct MultimodalRequest {
+    std::string model;
+    std::vector<MultimodalText> input;
+    std::optional<std::string> instructions;
+};
+
+struct MultimodalResponse {
+    struct Data {
+        std::optional<Vector> embedding;
+    };
+    Data data;
+};
+
 /// The query's cache key: its text with the task it was embedded for.
 std::string query_key(const MemoryConfig &config, std::string_view task, std::string_view text) {
+    if (config.instruction_mode == "none") return std::string(text);
     return config.instruction_mode == "field" ? std::format("{}\x1f{}", task, text) : query_text(task, text);
 }
 
@@ -166,12 +187,63 @@ std::vector<Match> fuse(const std::vector<std::optional<double>> &dense, const s
 
 Retriever::Retriever(const MemoryConfig &config, store::Store &store) : config(config), store(store), profile(profile_of(config)) {
     backend = [this](std::vector<std::string> inputs, std::string instruction) -> Task<Result<std::vector<Vector>>> {
+        if (this->config.embedding_path.ends_with("/embeddings/multimodal") || this->config.embedding_path.ends_with("/multimodal")) {
+            const auto embed = [&](std::string text) -> Task<Result<Vector>> {
+                MultimodalRequest payload{.model = this->config.embedding_model, .input = {{.text = std::move(text)}}};
+                if (!instruction.empty() && this->config.instruction_mode == "field") payload.instructions = instruction;
+                auto body = glz::write_json(payload);
+                if (!body) co_return lighter::outcome_error(Error::protocol("cannot encode the embedding request"));
+                auto request = http.on().post(this->config.embedding_url + this->config.embedding_path);
+                request.json_text(*std::move(body));
+                if (!this->config.api_key.empty()) request.header("Authorization", "Bearer " + this->config.api_key);
+                request.timeout(std::chrono::seconds(60));
+                auto response = co_await std::move(request).send();
+                if (response.has_error())
+                    co_return lighter::outcome_error(Error::protocol("embedding request failed: " + response.error().message()));
+                if (!response->ok())
+                    co_return lighter::outcome_error(
+                        Error::protocol("embedding service returned HTTP " + std::to_string(response->status)));
+                MultimodalResponse parsed;
+                if (glz::read<glz::opts{.null_terminated = false, .error_on_unknown_keys = false}>(parsed, response->text()) ||
+                    !parsed.data.embedding || parsed.data.embedding->empty()) {
+                    co_return lighter::outcome_error(Error::protocol("cannot read the embedding response"));
+                }
+                co_return std::move(*parsed.data.embedding);
+            };
+            std::vector<Vector> vectors(inputs.size());
+            if (inputs.size() == 1) {
+                auto result = co_await embed(std::move(inputs.front()));
+                if (result.has_error()) co_return lighter::outcome_error(std::move(result.error()));
+                vectors.front() = *std::move(result);
+            } else if (!inputs.empty()) {
+                // Workers share the event loop; each owns its output slot across suspension.
+                usize next = 0;
+                std::optional<Error> error;
+                const auto worker = [&]() -> Task<> {
+                    while (!error && next < inputs.size()) {
+                        const usize index = next++;
+                        auto result = co_await embed(std::move(inputs[index]));
+                        if (result.has_error()) {
+                            if (!error) error = std::move(result.error());
+                        } else {
+                            vectors[index] = *std::move(result);
+                        }
+                    }
+                };
+                lighter::TaskGroup tasks(lighter::EventLoop::current());
+                for (usize i = 0; i < std::min(inputs.size(), k_multimodal_concurrency); ++i) tasks.spawn(worker());
+                co_await tasks.join();
+                if (error) co_return lighter::outcome_error(*std::move(error));
+            }
+            co_return vectors;
+        }
         EmbeddingRequest payload{.input = std::move(inputs), .model = this->config.embedding_model};
         if (!instruction.empty()) payload.instruction = std::move(instruction);
         auto body = glz::write_json(payload);
         if (!body) co_return lighter::outcome_error(Error::protocol("cannot encode the embedding request"));
         auto request = http.on().post(this->config.embedding_url + this->config.embedding_path);
         request.json_text(*std::move(body));
+        if (!this->config.api_key.empty()) request.header("Authorization", "Bearer " + this->config.api_key);
         request.timeout(std::chrono::seconds(60));
         auto response = co_await std::move(request).send();
         if (response.has_error())

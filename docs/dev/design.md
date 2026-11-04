@@ -406,11 +406,23 @@ asks every configured engine and prints what each found.
        heals itself.
      - Queries carry one task per corpus, inline as Qwen3-Embedding's
        `Instruct:` or as the request's `instruction` field
-       (`memory.instruction_mode`, qvl puts it in the system turn);
+       (`memory.instruction_mode: "inline"` or `"field"`, qvl puts the field
+       in the system turn); `"none"` omits the task and shares query cache
+       entries across tasks with identical text;
        documents are bare; vectors are normalized, so similarity is a dot
        product. Stickers are embedded as text only: their pictures (2026-10-12)
        won 1 of 480 query pairs and pulled in look-alikes, and a
        cross-encoder reranker scored below plain fusion at 2–5 s a search.
+     - Embedding routes ending in `/embeddings/multimodal` or `/multimodal`
+       use the Volcengine Ark multimodal protocol: each text gets its own
+       request, `field` mode uses `instructions` (plural), and the response
+       contains `data.embedding`. Up to eight requests run concurrently,
+       preserving input order; any failure stops further scheduling and fails
+       the batch after in-flight requests finish. Other routes use OpenAI-style
+       string batches and an indexed `data` array. A nonempty `memory.api_key`
+       sends Bearer authorization; an empty key omits the header. The key,
+       `embedding_model` and `embedding_url` support `$VAR` references; disabled
+       memory does not require these environment variables to be set.
      - Dense (brute force) and, for chat search and stickers, BM25 over
        jieba words and Han pairs in memory (FTS5 cannot segment Chinese).
        Each leg ranks 4x what is wanted; RRF (k 60, 0.7/0.3) fuses them.

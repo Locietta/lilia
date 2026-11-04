@@ -165,20 +165,26 @@ struct LearningConfig {
 };
 
 struct MemoryConfig {
-    /// Searchable history of the allowed chats; needs the local embedding
-    /// service (deployment/embedding).
+    /// Searchable history of the allowed chats; needs an embedding service.
     bool enabled = false;
     std::string embedding_url = "http://127.0.0.1:8090";
     /// OpenAI-style embeddings route: /v1/embeddings (llama.cpp) or
-    /// /v3/embeddings (OpenVINO Model Server, qvl).
+    /// /v3/embeddings (OpenVINO Model Server, qvl). Routes ending in
+    /// /embeddings/multimodal or /multimodal use the Volcengine Ark protocol:
+    /// one text entity per request and a data object containing the embedding.
     std::string embedding_path = "/v1/embeddings";
     /// Sent as the request's model and stored with every vector; changing it drops and rebuilds all chunks.
     std::string embedding_model = "Qwen3-Embedding-0.6B";
+    /// Bearer token for cloud embedding APIs (OpenAI, DashScope, Ark, etc.);
+    /// empty sends no Authorization header (for local embedding servers).
+    std::string api_key;
     /// The task of chat-search queries; empty sends the query as is.
     std::string query_instruction = "Given a question about a group chat, retrieve the chat messages that answer it";
     /// How a query's task reaches the model: "inline" prefixes it in
     /// Qwen3-Embedding's "Instruct: …\nQuery:…" form; "field" sends it as the
-    /// request's "instruction", which qvl puts in Qwen3-VL-Embedding's system turn.
+    /// request's "instruction", which qvl puts in Qwen3-VL-Embedding's system turn
+    /// ("instructions" for the Ark multimodal endpoint);
+    /// "none" sends the query text bare without instruction (Doubao, OpenAI, BGE-M3).
     std::string instruction_mode = "inline";
     /// Messages per chunk, and the pause that starts a new chunk.
     usize chunk_messages = 6;
