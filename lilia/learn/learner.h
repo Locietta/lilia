@@ -77,9 +77,10 @@ LearnerRequest build_learner_request(std::string_view prompt, const std::vector<
 
 /// Reads record_expressions. nullopt: more than 20 items, the whole batch is
 /// discarded (MaiBot). Drops items citing a missing or [SELF] line, mentioning
-/// SELF/images/stickers, equal to one of `names`, too long, or put-downs, and
+/// SELF, equal to one of `names`, too long, or put-downs, and
 /// styles whose quoted words (each part of 用"…", cut at ellipses) are not
-/// in their source line; those last are counted in `ungrounded`.
+/// in their source line; those last are counted in `ungrounded`. Fixed silence
+/// and sticker-only behaviours need no quotation and may cite media context.
 std::optional<std::vector<Learned>> parse_learned(const std::vector<provider::OutputItem> &items, const std::vector<Line> &lines,
                                                   const std::vector<std::string> &names, usize *ungrounded = nullptr);
 
@@ -91,12 +92,14 @@ std::optional<std::vector<Learned>> parse_learned(const std::vector<provider::Ou
 bool blocked_expression(std::string_view situation, std::string_view style);
 
 /// One spelling per style: 「」“”『』 become ASCII quotes and 说"…"/回"…"/使用"…"
-/// become 用"…", so the same phrase learned twice counts up.
+/// become 用"…", so the same phrase learned twice counts up. Fixed silence
+/// and sticker-only aliases also share one spelling.
 std::string normalize_style(std::string_view style);
 
 /// The review (MaiBot's suitability check): which of `learned` to drop and
 /// why (tool review_expressions, field reject: [{id, reason}]).
-LearnerRequest build_review_request(std::string_view prompt, const std::vector<Learned> &learned);
+LearnerRequest build_review_request(std::string_view prompt, const std::vector<Learned> &learned, const std::vector<Line> &lines = {},
+                                    std::string_view self_name = {});
 
 /// nullopt when the review tool was not called.
 std::optional<std::vector<Rejected>> parse_review(const std::vector<provider::OutputItem> &items, usize count);
@@ -154,8 +157,8 @@ std::string_view first_sentence(std::string_view meaning);
 std::vector<const store::Jargon *> jargon_matches(const std::vector<store::Jargon> &terms, const std::vector<store::StoredMessage> &log,
                                                   const std::vector<store::FrequentTerm> &frequent, usize limit);
 
-/// Text worth learning from: plain text segments only (no media, mentions or
-/// replies), trimmed; empty when the message has none.
+/// Text and fixed image/face placeholders, trimmed; mentions and replies omitted.
+/// Empty for commands, overlong messages or messages without supported segments.
 std::string learnable_text(const onebot::Message &message);
 
 struct Learner {
@@ -181,7 +184,7 @@ struct Learner {
     void count_frequent_terms(const store::ChatKey &chat, const std::vector<Line> &lines);
 
     /// The review call alone; nullopt when it failed. Recorded for `group`.
-    lighter::Task<std::optional<std::vector<Rejected>>> review(i64 group, const std::vector<Learned> &learned);
+    lighter::Task<std::optional<std::vector<Rejected>>> review(i64 group, std::vector<Learned> learned, std::vector<Line> lines = {});
 
     /// Slang from one batch: candidates, known terms, evidence, inference.
     lighter::Task<> learn_jargon(i64 group, std::vector<Line> lines);

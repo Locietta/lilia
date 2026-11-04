@@ -67,6 +67,10 @@ void test_usage_helpers() {
     require(snippet == "群友1: 群友2你看 [链接] 这个\n群友2: @某人 笑死 我的号是 [数字]\n群友1: [这张表情包]\n[SELF] 莉莉娅: 草\n群友3: " +
                            std::string(80, 'x') + "…\n",
             "speakers anonymised, names, links, mentions and numbers scrubbed, the sticker marked, long lines cut");
+    require(sticker::usage_snippet({{.sender = 1, .text = "[图片]"}, {.sender = 2, .text = "[表情]"}}, 0, "莉莉娅") ==
+                    "群友1: [这张表情包]\n群友2: [表情]\n" &&
+                sticker::usage_snippet({{.sender = 1, .text = "好耶 [图片]"}}, 0, "莉莉娅") == "群友1: 好耶 [这张表情包]\n",
+            "generic target placeholders collapse to the sticker marker while captions and surrounding media survive");
 
     require(!sticker::usage_due(2, 0) && sticker::usage_due(3, 0) && !sticker::usage_due(5, 3) && sticker::usage_due(6, 3) &&
                 sticker::usage_due(30, 6) && !sticker::usage_due(200, 96),
@@ -221,6 +225,11 @@ lighter::Task<> test_sightings() {
         ++clock;
         collector.observe(group_message(7, 2002, "小红", {sticker}), 10);
         require(collector.sightings.size() == 1 && collector.sightings.back().before.size() == 1, "a sighting opens with the line before");
+        require(collector.sightings.back().line.text == "[表情]", "sticker target uses the sticker placeholder");
+        // Pure media spam must not consume any of the following evidence slots.
+        for (int i = 0; i < 5; ++i) collector.observe(group_message(7, 2003, "路人", {onebot::Segment{.type = "image"}}), 10);
+        require(collector.sightings.back().after.empty() && collector.recent[7].size() == 1,
+                "pure placeholders do not displace useful usage evidence");
         // collect() would download it and fill in the id.
         *collector.sightings.back().sticker_id = *id;
         collector.observe(group_message(7, 2001, "阿明", {onebot::text_segment("好吧")}), 10);

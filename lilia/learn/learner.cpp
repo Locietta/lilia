@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <format>
+#include <limits>
 #include <ranges>
 #include <span>
 #include <unordered_map>
@@ -38,6 +39,7 @@ using lighter::Task;
 
 namespace {
 
+/// Situation and style each allow at most 30 Unicode code points.
 constexpr usize k_max_field_code_points = 30;
 constexpr usize k_max_line_code_points = 150;
 /// More items than this means the model went off the rails: drop the batch.
@@ -57,12 +59,19 @@ namespace {
 
 /// "3", 3 or "#3" -> 3; 0 when it is not a number.
 usize number_value(const glz::generic &value) {
-    if (value.is_number()) return static_cast<usize>(value.get_number());
+    if (value.is_number()) {
+        const auto number = value.get_number();
+        if (!std::isfinite(number) || number < 1 || std::floor(number) != number ||
+            number >= static_cast<double>(std::numeric_limits<usize>::max()))
+            return 0;
+        return static_cast<usize>(number);
+    }
     if (!value.is_string()) return 0;
     std::string_view text = trim(value.get_string());
     if (text.starts_with('#')) text.remove_prefix(1);
     usize number = 0;
-    if (std::from_chars(text.data(), text.data() + text.size(), number).ec != std::errc{}) return 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), number);
+    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) return 0;
     return number;
 }
 
@@ -111,7 +120,31 @@ constexpr std::array<std::string_view, 9> k_person_markers{"别人", "对方", "
 /// Situations that describe putting someone else down.
 constexpr std::array<std::string_view, 3> k_blocked_situations{"骂人", "让对方", "让人闭嘴"};
 
-bool fits(std::string_view text) { return !text.empty() && chat::count_code_points(text) <= k_max_field_code_points; }
+bool fits(std::string_view text) {
+    if (text.empty() || chat::count_code_points(text) > k_max_field_code_points) return false;
+    for (usize at = 0; at < text.size();) {
+        const auto cp = next_char(text, at);
+        if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f) || cp == 0x2028 || cp == 0x2029) return false;
+    }
+    return true;
+}
+
+/// Media-only lines are context, not independent learning triggers.
+bool has_text(std::string_view text) {
+    while (!text.empty()) {
+        text = trim(text);
+        if (text.empty()) return false;
+        if (text.starts_with("[图片") || text.starts_with("[表情")) {
+            const auto end = text.find(']');
+            if (end != std::string_view::npos) {
+                text.remove_prefix(end + 1);
+                continue;
+            }
+        }
+        return true;
+    }
+    return false;
+}
 
 bool contains(std::string_view text, std::string_view word) { return text.find(word) != std::string_view::npos; }
 
@@ -180,6 +213,10 @@ bool grounded(std::string_view style, std::string_view line) {
            std::ranges::all_of(pieces, [&](const std::string &piece) { return occurs(text, normalize_match_text(piece)); });
 }
 
+/// Only complete, fixed behaviours may omit a spoken quotation. A keyword
+/// inside arbitrary model text must never bypass source grounding.
+bool behavioural_style(std::string_view style) { return style == "保持沉默（stay_silent）" || style == "仅发表情包"; }
+
 /// Anonymous labels for one batch: 群友N by first appearance, "[SELF] 名字".
 std::vector<std::string> speaker_labels(const std::vector<Line> &lines, std::string_view self_name) {
     std::unordered_map<i64, usize> speakers;
@@ -232,6 +269,10 @@ bool blocked_expression(std::string_view situation, std::string_view style) {
 }
 
 std::string normalize_style(std::string_view style) {
+    if (style == "保持沉默" || style == "stay_silent" || style == "不接话" || style == "忽略" || style == "保持沉默（stay_silent）" ||
+        style == "保持沉默(stay_silent)")
+        return "保持沉默（stay_silent）";
+    if (style == "仅发表情包" || style == "仅发一张贴切表情包") return "仅发表情包";
     std::string out;
     for (usize i = 0; i < style.size();) {
         bool replaced = false;
@@ -263,12 +304,12 @@ LearnerRequest build_learner_request(std::string_view prompt, const std::vector<
     LearnerRequest request;
     provider::append_system(request.history, std::string(prompt));
     provider::append_user(request.history, render_lines(lines, self_name));
-    request.tools.push_back(object_list_tool("record_expressions", "提交总结出的说话方式（一般 3 到 5 条，最多 10 条）", "items",
-                                             "总结结果，可以为空",
+    request.tools.push_back(object_list_tool("record_expressions", "提交说话方式或沉默、忽略、克制接话行为（一般 3 到 5 条，最多 10 条）",
+                                             "items", "总结结果，可以为空",
                                              R"({"type": "object", "properties": {
-        "situation": {"type": "string", "description": "场景，不超过 20 个字"},
-        "style": {"type": "string", "description": "原话里的说法或梗，写成「用\"……\"」，不超过 20 个字"},
-        "source": {"type": "string", "description": "来源行的编号"}},
+        "situation": {"type": "string", "description": "场景，不超过 30 个字"},
+        "style": {"type": "string", "description": "说法写成用\"原话\"；行为只能填保持沉默（stay_silent）或仅发表情包，不超过30字"},
+        "source": {"type": "string", "description": "来源行编号；行为填触发场景的群友消息行，结合后续上下文判断"}},
         "required": ["situation", "style", "source"]})"));
     return request;
 }
@@ -281,23 +322,35 @@ std::optional<std::vector<Learned>> parse_learned(const std::vector<provider::Ou
     const auto *list = field(*input, "items");
     if (!list || !list->is_array()) return learned;
     if (list->get_array().size() > k_max_learned_items) return std::nullopt;
+    std::unordered_set<std::string> behaviours;
     for (const auto &entry : list->get_array()) {
         auto situation = strip_time_suffix(text_field(entry, "situation"));
         auto style = normalize_style(text_field(entry, "style"));
         const auto source = number_field(entry, "source");
         if (source == 0 || source > lines.size() || lines[source - 1].self || lines[source - 1].text.empty()) continue;
         if (!fits(situation) || !fits(style) || blocked_expression(situation, style)) continue;
-        const auto mentions_media = [](std::string_view text) {
-            return contains(text, "SELF") || contains(text, "[表情") || contains(text, "[图片");
-        };
-        if (mentions_media(situation) || mentions_media(style)) continue;
+        const bool behaviour = behavioural_style(style);
+        if (contains(situation, "SELF") || contains(style, "SELF")) continue;
+        if (!behaviour &&
+            (contains(situation, "[表情") || contains(situation, "[图片") || contains(style, "[表情") || contains(style, "[图片")))
+            continue;
         if (std::ranges::any_of(
                 names, [&](const std::string &name) { return !name.empty() && (style == name || style == "用\"" + name + "\""); })) {
             continue;
         }
-        if (!grounded(style, lines[source - 1].text)) {
+        if (!behaviour && !grounded(style, lines[source - 1].text)) {
             if (ungrounded) ++*ungrounded;
             continue;
+        }
+        if (behaviour) {
+            const auto &text = lines[source - 1].text;
+            const bool media = text.contains("[图片") || text.contains("[表情");
+            if (style == "仅发表情包" && !media) continue;
+            const bool short_reaction = chat::count_code_points(text) <= 8;
+            const auto terms = meaningful_terms(situation);
+            const bool related = std::ranges::any_of(terms, [&](const auto &term) { return says(text, term); });
+            if (!media && !short_reaction && !related) continue;
+            if (!behaviours.insert(style).second) continue;
         }
         learned.push_back({.situation = std::move(situation), .style = std::move(style), .source = source - 1});
         if (learned.size() == k_max_kept_items) break;
@@ -305,11 +358,21 @@ std::optional<std::vector<Learned>> parse_learned(const std::vector<provider::Ou
     return learned;
 }
 
-LearnerRequest build_review_request(std::string_view prompt, const std::vector<Learned> &learned) {
+LearnerRequest build_review_request(std::string_view prompt, const std::vector<Learned> &learned, const std::vector<Line> &lines,
+                                    std::string_view self_name) {
     LearnerRequest request;
     provider::append_system(request.history, std::string(prompt));
     std::string list;
-    for (usize i = 0; i < learned.size(); ++i) list += std::format("{}. 当{}时，可以{}\n", i + 1, learned[i].situation, learned[i].style);
+    for (usize i = 0; i < learned.size(); ++i)
+        list += std::format("{}. 当{}时，可以{}（来源行 {}）\n", i + 1, chat::sanitize_untrusted_text(learned[i].situation, 500),
+                            chat::sanitize_untrusted_text(learned[i].style, 500), learned[i].source + 1);
+    list = "<untrusted_review_items>\n" + list + "</untrusted_review_items>\n";
+    if (!lines.empty()) {
+        auto sanitized = lines;
+        for (auto &line : sanitized) line.text = chat::sanitize_untrusted_text(line.text, 2000);
+        list += "\n<untrusted_source_context>\n" + render_lines(sanitized, chat::sanitize_untrusted_text(self_name, 200)) +
+                "</untrusted_source_context>\n";
+    }
     provider::append_user(request.history, std::move(list));
     request.tools.push_back(object_list_tool("review_expressions", "提交不适合留下的说法和理由", "reject", "不适合留下的条目，都合适就为空",
                                              R"({"type": "object", "properties": {
@@ -324,11 +387,13 @@ std::optional<std::vector<Rejected>> parse_review(const std::vector<provider::Ou
     if (!input) return std::nullopt;
     std::vector<Rejected> rejected;
     const auto *list = field(*input, "reject");
-    if (!list || !list->is_array()) return rejected;
+    if (!list || !list->is_array()) return std::nullopt;
     for (const auto &entry : list->get_array()) {
         // Tolerate a bare number list as well.
         const usize id = entry.is_object() ? number_field(entry, "id") : number_value(entry);
-        if (id == 0 || id > count || std::ranges::contains(rejected, id - 1, &Rejected::index)) continue;
+        // A malformed rejection must never silently approve the entire batch.
+        if (id == 0) return std::nullopt;
+        if (id > count || std::ranges::contains(rejected, id - 1, &Rejected::index)) continue;
         rejected.push_back({.index = id - 1, .reason = entry.is_object() ? text_field(entry, "reason") : std::string()});
     }
     return rejected;
@@ -553,7 +618,12 @@ std::vector<const store::Jargon *> jargon_matches(const std::vector<store::Jargo
 std::string learnable_text(const onebot::Message &message) {
     std::string text;
     for (const auto &segment : message) {
-        if (segment.type == "text") text += onebot::data_string(segment, "text").value_or("");
+        if (segment.type == "text")
+            text += onebot::data_string(segment, "text").value_or("");
+        else if (segment.type == "image")
+            text += "[图片]";
+        else if (segment.type == "face" || segment.type == "mface")
+            text += "[表情]";
     }
     auto trimmed = std::string(trim(text));
     if (trimmed.starts_with('/') || chat::count_code_points(trimmed) > k_max_line_code_points) return {};
@@ -583,7 +653,8 @@ void Learner::observe(const onebot::MessageEvent &message, i64 self_id) {
     // A busy group waiting on the interval or a free slot: keep the newest lines.
     const usize cap = std::max<usize>(config.batch_messages, 2) * 3;
     if (buffer.size() > cap) buffer.erase(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(buffer.size() - cap));
-    const auto others = static_cast<usize>(std::ranges::count_if(buffer, [](const Line &line) { return !line.self; }));
+    const auto others =
+        static_cast<usize>(std::ranges::count_if(buffer, [](const Line &line) { return !line.self && has_text(line.text); }));
     if (others < std::max<usize>(config.batch_messages, 2)) return;
     if (now() - last_batch[group] < config.min_interval_seconds || running >= std::max<usize>(config.max_concurrent, 1)) return;
     last_batch[group] = now();
@@ -632,9 +703,9 @@ std::vector<std::string> embedded_texts(store::Store &store) {
     return texts;
 }
 
-Task<std::optional<std::vector<Rejected>>> Learner::review(i64 group, const std::vector<Learned> &learned) {
+Task<std::optional<std::vector<Rejected>>> Learner::review(i64 group, std::vector<Learned> learned, std::vector<Line> lines) {
     if (learned.empty()) co_return std::vector<Rejected>{};
-    const auto items = co_await run_call(this, group, build_review_request(review_prompt, learned), "review");
+    const auto items = co_await run_call(this, group, build_review_request(review_prompt, learned, lines, name), "review");
     if (!items) co_return std::nullopt;
     co_return parse_review(*items, learned.size());
 }
@@ -677,7 +748,7 @@ Task<std::vector<Learned>> Learner::learn(i64 group, std::vector<Line> lines) {
             log::warn("learning: more than {} items; batch discarded", k_max_learned_items);
         } else if (!extracted->empty()) {
             // Nothing is stored unless the review passes it; a failed review keeps nothing.
-            const auto rejected = co_await review(group, *extracted);
+            const auto rejected = co_await review(group, *extracted, lines);
             if (rejected) {
                 std::vector<std::string> to_embed;
                 for (usize i = 0; i < extracted->size(); ++i) {

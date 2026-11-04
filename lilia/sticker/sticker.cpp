@@ -223,9 +223,13 @@ void Collector::observe(const onebot::MessageEvent &message, i64 self_id) {
     const i64 group = *message.group_id;
     if (std::ranges::contains(config.exclude_groups, group)) return;
     const auto urls = sticker_urls(message.message);
+    auto shown_message = message.message;
+    for (auto &segment : shown_message) {
+        if (segment.type == "image" && onebot::is_sticker(segment)) segment.type = "mface";
+    }
     ContextLine line{.sender = message.user_id,
                      .name = message.sender.card.empty() ? message.sender.nickname : message.sender.card,
-                     .text = learn::learnable_text(message.message),
+                     .text = learn::learnable_text(shown_message),
                      .time = now()};
     // The line before, for the tagging call: recent, short, not media.
     std::string context;
@@ -237,19 +241,16 @@ void Collector::observe(const onebot::MessageEvent &message, i64 self_id) {
         }
     }
     // Earlier sightings take this line as one after theirs; its own come next.
-    auto shown = line;
-    if (shown.text.empty()) {
-        const bool image = std::ranges::any_of(message.message, [](const onebot::Segment &segment) { return segment.type == "image"; });
-        shown.text = !urls.empty() ? "[表情]" : image ? "[图片]" : "";
-    }
-    remember(group, shown);
+    remember(group, line);
     for (auto url : urls) {
         auto found = std::make_shared<std::optional<i64>>();
         if (config.usage) {
             Sighting sighting{.group = group, .time = now(), .line = line, .sticker_id = found};
             const auto &lines = recent[group];
             // The ring already holds this line; take the ones before it.
-            const usize available = lines.empty() ? 0 : lines.size() - 1;
+            const bool includes_current =
+                !lines.empty() && lines.back().sender == line.sender && lines.back().time == line.time && lines.back().text == line.text;
+            const usize available = lines.size() - (includes_current ? 1 : 0);
             for (usize i = available > config.usage_context_lines ? available - config.usage_context_lines : 0; i < available; ++i) {
                 sighting.before.push_back(lines[i]);
             }
@@ -283,7 +284,11 @@ void Collector::observe_own(i64 group, i64 sticker_id) {
 }
 
 void Collector::remember(i64 group, ContextLine line) {
-    if (line.text.empty()) return;
+    auto text = line.text;
+    for (const std::string_view placeholder : {"[图片]", "[表情]"}) {
+        for (auto at = text.find(placeholder); at != std::string::npos; at = text.find(placeholder)) text.erase(at, placeholder.size());
+    }
+    if (trim(text).empty()) return;
     for (auto &sighting : sightings) {
         if (sighting.group == group && sighting.after.size() < config.usage_context_lines) sighting.after.push_back(line);
     }

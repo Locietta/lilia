@@ -2522,7 +2522,7 @@ Task<> test_automatic_expressions_and_scripts() {
     co_await h.responder->run_turn(k_chat);
     require(h.model->requests.size() == 2, "run_script dispatch returns a receipt");
     const auto first = text_of(h.model->requests.front().back());
-    require(first.contains("群聊表达参考") && first.contains("错误栈接梗"), "one learned expression injected without a tool call");
+    require(first.contains("群聊表达与行为参考") && first.contains("错误栈接梗"), "one learned expression injected without a tool call");
     require(text_of(h.model->requests.back().back()).contains("language"), "script validation receipt reaches model");
     h.responder->scripts_enabled = false;
     h.model->requests.clear();
@@ -2554,7 +2554,7 @@ Task<> test_expression_deadline() {
         return std::vector{test::tool_call("stay_silent", R"({"reason":"done"})")};
     };
     co_await h.responder->run_turn(k_chat);
-    require(called && !h.model->requests.empty() && !text_of(h.model->requests.front().back()).contains("群聊表达参考"),
+    require(called && !h.model->requests.empty() && !text_of(h.model->requests.front().back()).contains("群聊表达与行为参考"),
             "a blocked embedding backend cannot prevent the turn reaching the model");
     blocked.set();
     co_await tasks.join();
@@ -2580,10 +2580,35 @@ Task<> test_expression_visibility() {
             return std::vector{test::tool_call("stay_silent", R"({"reason":"done"})")};
         };
         co_await h.responder->run_turn(k_chat);
-        require(!h.model->requests.empty() && !text_of(h.model->requests.front().back()).contains("群聊表达参考"),
+        require(!h.model->requests.empty() && !text_of(h.model->requests.front().back()).contains("群聊表达与行为参考"),
                 "empty, unchecked and unshared stores add no references");
         co_await tasks.join();
     }
+}
+
+Task<> test_media_behaviour_retrieval() {
+    lighter::TaskGroup tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    h.config.learning.enabled = true;
+    std::ignore = h.store.learn_expression(k_chat, "群友无配文丢图", "保持沉默（stay_silent）", 10);
+    std::ignore = h.store.learn_expression(k_chat, "群友发图接梗", "仅发表情包", 10);
+    for (const auto query : {"[图片: 随手发图]", "[表情回应]", "[表情: 猫猫]"}) {
+        const auto found = co_await chat::detail::find_expressions_for(h.responder.get(), k_chat, query);
+        require(found.size() == 1, "media and sticker prefixes retrieve at most one behaviour");
+    }
+    std::ignore = h.store.learn_expression(k_chat, "两位群友对聊特定事情", "保持沉默（stay_silent）", 11);
+    const auto dialogue = co_await chat::detail::find_expressions_for(h.responder.get(), k_chat, "两位群友对聊");
+    require(!dialogue.empty(), "dialogue scenes retrieve behavioural patterns");
+    std::ignore = h.say(1, 20001, "小明", {onebot::Segment{.type = "image"}});
+    h.model->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        return std::vector{test::tool_call("stay_silent", R"({"reason":"随手丢图无需接话"})")};
+    };
+    co_await h.responder->run_turn(k_chat);
+    require(!h.model->requests.empty(), "media-only messages reach the model");
+    const auto tail = text_of(h.model->requests.front().back());
+    require((tail.contains("保持沉默") != tail.contains("仅发表情包")),
+            "media-only fallback retrieves behavioural references into the automatic tail");
+    co_await tasks.join();
 }
 
 } // namespace
@@ -2591,6 +2616,7 @@ Task<> test_expression_visibility() {
 int main() {
     try {
         for (auto *test : {&test_expression_deadline,
+                           &test_media_behaviour_retrieval,
                            &test_expression_visibility,
                            &test_automatic_expressions_and_scripts,
                            &test_non_admin_command,

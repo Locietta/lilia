@@ -65,6 +65,12 @@ Task<std::vector<store::Expression>> expression_candidates(Responder *r, store::
     if (candidates.empty()) {
         const auto query_terms = learn::meaningful_terms(query);
         std::erase_if(*rows, [&](const store::Expression &row) {
+            // Media placeholders are stop words for term counting, but remain
+            // meaningful scene cues when no embedding match is available.
+            if ((query.contains("[图片") || query.contains("[表情")) && (row.situation.contains("图片") || row.situation.contains("发图") ||
+                                                                         row.situation.contains("丢图") || row.situation.contains("梗图")))
+                return false;
+            if ((query.contains("[图片") || query.contains("[表情")) && row.situation.contains("表情")) return false;
             const auto row_terms = learn::meaningful_terms(row.situation + " " + row.style);
             return std::ranges::none_of(query_terms, [&](const auto &q) {
                 const auto norm_q = learn::normalize_match_text(q);
@@ -109,7 +115,11 @@ Task<std::vector<std::string>> find_expressions_for(Responder *r, store::ChatKey
     const auto candidates = co_await expression_candidates(r, chat, std::move(situation), count);
     std::vector<std::string> out;
     out.reserve(candidates.size());
+    bool has_behaviour = false;
     for (const auto &row : candidates) {
+        const bool behaviour = row.style == "保持沉默（stay_silent）" || row.style == "仅发表情包";
+        if (behaviour && has_behaviour) continue;
+        has_behaviour |= behaviour;
         out.push_back(std::format("当{}时，可以{}", row.situation, row.style));
     }
     co_return out;

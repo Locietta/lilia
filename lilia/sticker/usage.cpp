@@ -80,7 +80,15 @@ std::string usage_snippet(const std::vector<ContextLine> &lines, usize target, s
     std::ranges::sort(names, [](const auto &a, const auto &b) { return a.first.size() > b.first.size(); });
     std::string snippet;
     for (usize i = 0; i < lines.size(); ++i) {
-        auto text = scrub(lines[i].text);
+        auto text = lines[i].text;
+        if (i == target) {
+            // The target has a specific sticker marker below; generic media
+            // placeholders from learning context would describe it twice.
+            replace_all(text, "[图片]", "");
+            replace_all(text, "[表情]", "");
+            text = std::string(trim(text));
+        }
+        text = scrub(text);
         for (const auto &[name, label] : names) replace_all(text, name, label);
         if (chat::count_code_points(text) > k_max_line_code_points) text = text.substr(0, prefix_bytes(text, k_max_line_code_points)) + "…";
         if (i == target) text = text.empty() ? std::string(k_sticker_marker) : text + " " + std::string(k_sticker_marker);

@@ -117,6 +117,19 @@ void test_opencode() {
     require(options.session_header == "x-opencode-session", "the conversation goes in OpenCode's header");
     require(options.user_agent.starts_with("lilia/"), "lilia names herself");
     require(options.model == "deepseek-v4.1-flash", "the rest is kept");
+    const auto argon = opencode::client_options({.base_url = std::string(opencode::k_base_url), .model = "gemini-4-argon"});
+    require(argon.model == "gemini-4-argon" && argon.session_header == "x-opencode-session" && argon.user_agent.starts_with("lilia/"),
+            "Argon uses the same model-agnostic OpenCode route and identity headers");
+    provider::History history;
+    provider::append_user(history, "发一张表情包");
+    const auto body = anthropic::protocol::encode_complete_request(history, {{.name = "send_sticker"}}, argon);
+    require(body.has_value(), "Argon tool request encodes");
+    glz::generic wire;
+    require(!glz::read_json(wire, *body), "Argon request is JSON");
+    require(field(wire, "model")->get_string() == "gemini-4-argon" &&
+                field(field(wire, "tools")->get_array().front(), "name")->get_string() == "send_sticker" && !field(wire, "service_tier") &&
+                !field(wire, "serviceTier"),
+            "Argon and sticker tools pass through without requesting a special service tier");
 
     const auto group = session_id({.type = "group", .id = 123456789});
     require(group == session_id({.type = "group", .id = 123456789}), "a chat keeps its session");

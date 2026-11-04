@@ -335,6 +335,27 @@ Model calls (2026-10-11):
   conversation (`provider::CallContext`): a hash of the chat key
   (`session_id()` in `calls.h`), stable across restarts and without the QQ
   number. Its hosted `web_search` does nothing (see web search below).
+  Model names pass through unchanged, including `gemini-4-argon`; no
+  model-specific allow-list or tool-call branch is needed. To switch only chat
+  while retaining the helper endpoint, set these fields in `model`:
+
+  ```json
+  {
+    "model": "gemini-4-argon",
+    "helper_model": "<existing helper model>",
+    "chat_provider": "opencode",
+    "chat_base_url": "https://opencode.ai/inference/go",
+    "chat_api_key": "$OPENCODE_API_KEY"
+  }
+  ```
+
+  Use the gateway root URL, without `/anthropic` (the adapter appends it).
+  The adapter sends `User-Agent: lilia/<version>` and `x-opencode-session`.
+  Unit tests cover model-name passthrough and request encoding, not remote
+  availability. Preserve the existing `helper_model` explicitly before changing
+  `model`, since an empty helper name inherits it. Validate the merged config
+  with `lilia --check-config`.
+
 - A `retry-after` over 10 s (a used-up subscription window) is not waited out;
   the call fails and the fallbacks answer.
 - The roles on `base_url` (learning, judging, summaries, sticker tagging, the
@@ -409,12 +430,24 @@ asks every configured engine and prints what each found.
    - Then: ranking by recency and use.
 3. **lilia's own style.**
    - Expression learning (done 2026-10-07, `learn/`). Every group the
-     account is in feeds an in-memory buffer; batches of 30 lines become
+     account is in feeds an in-memory buffer; batches of 30 text-bearing lines become
      "当[情境]时，可以[说法]" patterns with counts, and the text is dropped.
-     Other groups are read-only. A pattern must quote its source line: each
+     Other groups are read-only. Spoken patterns must quote their source line: each
      part of 用"…", cut at ellipses, has to occur in it. Put-downs like 区
      and 菜 count as words of their own in jieba's cut or inside rare ones
      (真菜), not inside common words like 区别 or 菜单 (2026-10-13).
+     Image and face placeholders remain in learning batches as context, but media-only
+     lines do not count toward the batch threshold. Fixed behaviours
+     `保持沉默（stay_silent）` and `仅发表情包` may omit quotations; aliases
+     such as `不接话` normalize to the silence form. Source bounds, self exclusion
+     and suitability checks still apply. Each batch keeps at most one of each
+     behaviour, with a relevant source; each field allows 30 Unicode code points
+     and must stay on one line. Review sees sanitized, untrusted wrappers around candidates and numbered source context;
+     prompts require subsequent conversation evidence, not an unfinished slice,
+     to infer silence. Both behaviours use existing storage, embeddings and
+     retrieval. Automatic references include at most one behaviour per turn, with guidance only
+     when that example is present. References demonstrate turn-taking as well as phrasing; media
+     cues also survive lexical fallback.
    - MaiBot-style learning (2026-10-09). Patterns are kept per source chat
      (`expression_groups` decides which chats share them), reviewed before
      storing with every verdict logged, and embedded. Each turn retrieves up to four expressions against the newest three
@@ -430,7 +463,7 @@ asks every configured engine and prints what each found.
      and 100 sightings, with and without context; a term counts as slang
      only when the two readings differ. Matched terms in the recent chat reach
      the model as a term list; `look_up_term` returns a meaning on request.
-     Not ported: clustering, and behaviour learning,
+     Not ported: clustering and MaiBot's separate behaviour-learning subsystem,
      which MaiBot itself removed on 2026-10-10.
    - High-frequency terms (2026-10-09). `learn/segment.*` ports jieba's
      default `cut` (dictionary DAG plus HMM, jieba's own data embedded);

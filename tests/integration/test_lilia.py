@@ -683,12 +683,19 @@ def test_reply_and_reconnect(tmp_path):
     assert len(reviews) == 1, "the extracted patterns are reviewed before storing"
     assert len(jargons) == 1, "the same batch is mined for slang"
     reviewed = reviews[0]["messages"][-1]["content"][0]["text"]
-    assert (
-        reviewed
-        == '1. 当觉得离谱时，可以用"笑死 这也行"\n2. 当不想理人时，可以用"别理我"'
+    assert reviewed == (
+        "<untrusted_review_items>\n"
+        r"1. 当觉得离谱时，可以用\u0022笑死 这也行\u0022（来源行 2）"
+        "\n"
+        r"2. 当不想理人时，可以用\u0022别理我\u0022（来源行 1）"
+        "\n"
+        "</untrusted_review_items>\n\n<untrusted_source_context>\n"
+        r"1. 群友1: 别理我\u005b图片\u005d"
+        "\n"
+        "2. 群友1: 笑死 这也行\n</untrusted_source_context>"
     ), reviewed
     learned_from = learners[0]["messages"][-1]["content"][0]["text"]
-    assert learned_from == "1. 群友1: 别理我\n2. 群友1: 笑死 这也行", learned_from
+    assert learned_from == "1. 群友1: 别理我[图片]\n2. 群友1: 笑死 这也行", learned_from
     assert len(turns) == 2, "a chat round and the round after the reply"
     # Chat fallbacks went through OpenCode,
     # each with the group's conversation id: a hash, not the group number.
@@ -802,7 +809,7 @@ def test_reply_and_reconnect(tmp_path):
     slang = db.execute("SELECT content, count, is_jargon FROM jargon").fetchall()
     assert slang == [("这也行", 1, -1)], slang
     evidence = db.execute("SELECT snippet FROM jargon_evidence").fetchall()
-    assert evidence == [("群友1: 别理我\n群友1: 笑死 这也行\n",)], evidence
+    assert evidence == [("群友1: 别理我[图片]\n群友1: 笑死 这也行\n",)], evidence
     assert db.execute(
         "SELECT count(*) FROM llm_calls WHERE chat_type = 'learn'"
     ).fetchone() == (3,), "learning, review and slang calls"
