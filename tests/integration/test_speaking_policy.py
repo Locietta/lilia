@@ -1,9 +1,11 @@
-"""Tests for scripts/eval_speaking_policy.py (no network, no real model)."""
+"""Tests for scripts/eval_speaking_policy.py and the chat prompt templates (no network,
+no real model)."""
 
 from __future__ import annotations
 
 import copy
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -284,6 +286,82 @@ def test_compose_prompt_replaces_only_situation_and_keeps_placeholders() -> None
 def test_compose_prompt_requires_exactly_one_situation(template: str) -> None:
     with pytest.raises(policy.EvalError, match="exactly one"):
         policy.compose_prompt(template, "candidate")
+
+
+PROMPTS = ROOT / "lilia" / "prompts"
+
+# The rules switch with the deployment, so only their presence matters here.
+PROMPT_RULES = {
+    "memory_rule": "- 有人问到以前的事时，先用 search_history 查。\n",
+    "search_rule": "- 有人提到具体的新闻时，先用 search_web 查一下。\n",
+    "sticker_rule": "- 群里大家常用表情包回应。\n",
+}
+SPEAKER_ROLE = (
+    "你在 QQ 聊天里就是{name}（下面说的「她」就是你）：每次决定她接下来要不要说话。"
+)
+PLACEHOLDER = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
+
+
+def fill_template(text: str, values: dict[str, str]) -> str:
+    """Fill known {key} placeholders in one pass, like chat::fill_template()."""
+
+    out: list[str] = []
+    index = 0
+    while index < len(text):
+        if text[index] == "{":
+            for key, value in values.items():
+                if text.startswith(key + "}", index + 1):
+                    out.append(value)
+                    index += len(key) + 2
+                    break
+            else:
+                out.append("{")
+                index += 1
+            continue
+        out.append(text[index])
+        index += 1
+    return "".join(out)
+
+
+def read_prompt(name: str) -> str:
+    return (PROMPTS / name).read_text(encoding="utf-8")
+
+
+def turn_prompt(chat_type: str) -> tuple[str, str]:
+    """Fill the real prompt files the way Responder::run_turn() does."""
+
+    name = "莉莉娅"
+    role = fill_template(SPEAKER_ROLE, {"name": name})
+    voice = read_prompt("voice.md").rstrip("\r\n")
+    reply_rules = fill_template(read_prompt("reply_text.md"), {"voice": voice})
+    reply_rules = reply_rules.rstrip("\n")
+    values = {
+        "name": name,
+        "role": role,
+        "reply_rules": reply_rules,
+        "persona": read_prompt("persona.md"),
+        **PROMPT_RULES,
+    }
+    situation = fill_template(read_prompt(f"chat_{chat_type}.md"), values).rstrip(
+        "\r\n"
+    )
+    values["situation"] = situation
+    return fill_template(read_prompt("chat.md"), values), situation
+
+
+def test_real_prompt_templates_fill_completely() -> None:
+    """The shipped templates leave no placeholder behind, in either chat kind."""
+
+    chat_template = read_prompt("chat.md")
+    assert chat_template.count("{situation}") == 1
+    voice = read_prompt("voice.md").rstrip("\r\n")
+    for chat_type in ("group", "private"):
+        assert "{situation}" not in read_prompt(f"chat_{chat_type}.md")
+        prompt, situation = turn_prompt(chat_type)
+        assert situation.strip(), chat_type
+        assert prompt.count(situation) == 1, chat_type
+        assert PLACEHOLDER.findall(prompt) == [], chat_type
+        assert voice in prompt, chat_type
 
 
 def test_run_config_changes_only_the_four_knobs() -> None:
