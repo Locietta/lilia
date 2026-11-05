@@ -27,6 +27,7 @@
 #include <lilia/onebot/session.h>
 #include <lilia/provider/anthropic.h>
 #include <lilia/provider/fallback.h>
+#include <lilia/provider/google.h>
 #include <lilia/provider/opencode.h>
 #include <lilia/store/store.h>
 
@@ -136,7 +137,25 @@ provider::Provider make_provider(const std::string &kind, anthropic::ClientOptio
 /// sent twice, where a cache write only costs more.
 provider::Provider make_client(const ModelConfig &model, const std::string &kind, const std::string &base_url, const std::string &api_key,
                                const std::string &name, u32 max_tokens, bool require_tool = false, bool bearer = false,
-                               const std::string &thinking_off = {}, bool cache = true, const std::optional<std::string> &effort = {}) {
+                               const std::string &thinking_off = {}, bool cache = true, const std::optional<std::string> &effort = {},
+                               const std::optional<std::string> &service_tier = {}) {
+    if (kind == "google" || kind == "google-vertex") {
+        std::optional<glz::generic> thinking;
+        if (const auto level = effort ? effort : model.reasoning_effort)
+            thinking = glz::generic::object_t{{"thinkingLevel", *level}};
+        else if (!model.thinking)
+            thinking = glz::generic::object_t{{"thinkingBudget", 0}};
+        return pro::make_proxy<provider::ProviderFacade, google::Client>(google::ClientOptions{
+            .auth = provider::api_key_auth(api_key, bearer),
+            .base_url = base_url,
+            .model = name,
+            .service_tier = service_tier ? service_tier : model.service_tier,
+            .max_tokens = max_tokens,
+            .thinking = std::move(thinking),
+            .kind = kind,
+            .require_tool = require_tool,
+        });
+    }
     return make_provider(kind, anthropic::ClientOptions{
                                    .auth = provider::api_key_auth(api_key, bearer),
                                    .base_url = base_url,
@@ -156,8 +175,8 @@ provider::Provider make_chat(const ModelConfig &model) {
     const bool own = !model.chat_base_url.empty();
     return make_client(model, model.chat_provider.empty() ? model.provider : model.chat_provider,
                        own ? model.chat_base_url : model.base_url, model.chat_api_key.empty() ? model.api_key : model.chat_api_key,
-                       model.model, model.max_tokens, false, own && model.chat_bearer, own ? model.chat_thinking_off : std::string(), true,
-                       model.chat_reasoning_effort);
+                       model.model, model.max_tokens, false, (own ? model.chat_bearer : model.bearer),
+                       own ? model.chat_thinking_off : std::string(), true, model.chat_reasoning_effort);
 }
 
 std::vector<chat::Responder::NamedProvider> make_fallbacks(const ModelConfig &model) {
@@ -168,7 +187,8 @@ std::vector<chat::Responder::NamedProvider> make_fallbacks(const ModelConfig &mo
             .model = fallback.model,
             .provider = make_client(model, own ? fallback.provider : model.provider, own ? fallback.base_url : model.base_url,
                                     fallback.api_key.empty() ? model.api_key : fallback.api_key, fallback.model, model.max_tokens, false,
-                                    !fallback.api_key.empty() && fallback.bearer, fallback.thinking_off, true, fallback.reasoning_effort),
+                                    (fallback.api_key.empty() ? model.bearer : fallback.bearer), fallback.thinking_off, true,
+                                    fallback.reasoning_effort, fallback.service_tier),
         });
     }
     return fallbacks;
@@ -179,14 +199,16 @@ namespace {
 /// A role on `base_url` calling `name`, with `model.helper_fallbacks` behind it.
 provider::Provider make_helper(const ModelConfig &model, const std::string &name, u32 max_tokens, bool require_tool = false) {
     std::vector<provider::Link> links;
-    links.push_back({name, make_client(model, model.provider, model.base_url, model.api_key, name, max_tokens, require_tool)});
+    links.push_back(
+        {name, make_client(model, model.provider, model.base_url, model.api_key, name, max_tokens, require_tool, model.bearer)});
     for (const auto &fallback : model.helper_fallbacks) {
         const bool own = !fallback.base_url.empty();
         links.push_back({
             fallback.model,
             make_client(model, own ? fallback.provider : model.provider, own ? fallback.base_url : model.base_url,
                         fallback.api_key.empty() ? model.api_key : fallback.api_key, fallback.model, max_tokens, require_tool,
-                        !fallback.api_key.empty() && fallback.bearer, fallback.thinking_off, true, fallback.reasoning_effort),
+                        (fallback.api_key.empty() ? model.bearer : fallback.bearer), fallback.thinking_off, true, fallback.reasoning_effort,
+                        fallback.service_tier),
         });
     }
     return provider::make_chain(std::move(links));
@@ -212,7 +234,8 @@ provider::Provider make_searcher(const Config &config) {
     const bool own = !hosted.base_url.empty();
     return make_client(model, own ? hosted.provider : model.provider, own ? hosted.base_url : model.base_url,
                        hosted.api_key.empty() ? model.api_key : hosted.api_key, hosted.model.empty() ? model.helper() : hosted.model, 1'200,
-                       false, !hosted.api_key.empty() && hosted.bearer, hosted.thinking_off, true, hosted.reasoning_effort);
+                       false, (hosted.api_key.empty() ? model.bearer : hosted.bearer), hosted.thinking_off, true, hosted.reasoning_effort,
+                       hosted.service_tier);
 }
 
 namespace {

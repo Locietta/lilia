@@ -23,6 +23,7 @@ struct OneBotConfig {
 
 /// A backup endpoint tried when the primary model fails.
 struct ModelFallback {
+    std::optional<std::string> service_tier;
     std::string model;
     std::string base_url; ///< empty means ModelConfig::base_url
     std::string api_key;  ///< secret; empty means ModelConfig::api_key
@@ -37,6 +38,8 @@ struct ModelFallback {
 };
 
 struct ModelConfig {
+    std::optional<std::string> service_tier;
+    bool bearer = false; ///< Treat api_key as a Bearer token (e.g. Vertex OAuth).
     std::string base_url = "https://api.deepseek.com/anthropic";
     std::string provider = "anthropic";
     std::string api_key; ///< secret

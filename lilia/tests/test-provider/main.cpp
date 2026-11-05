@@ -11,6 +11,8 @@
 #include <lighter/async/io/loop.h>
 
 #include <lilia/calls.h>
+#include <lilia/config.h>
+#include <lilia/provider/detail/google_protocol.h>
 #include <lilia/provider/detail/anthropic_protocol.h>
 #include <lilia/provider/detail/completion_retry.h>
 #include <lilia/provider/fallback.h>
@@ -111,6 +113,145 @@ void test_part_cache() {
     }
 }
 
+void test_google() {
+    using namespace google::protocol;
+    require(request_url({.model = "gemini-test"}) == "https://generativelanguage.googleapis.com/v1beta/models/gemini-test:generateContent",
+            "AI Studio route");
+    require(request_url({.base_url = "https://aiplatform.googleapis.com/", .model = "gemini-test", .kind = "google-vertex"}) ==
+                "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-test:generateContent",
+            "Vertex express route");
+    require(request_url({.base_url = "https://aiplatform.googleapis.com/v1/projects/p/locations/global",
+                         .model = "gemini-test",
+                         .kind = "google-vertex"}) ==
+                "https://aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/google/models/gemini-test:generateContent",
+            "Vertex standard route");
+    provider::History history;
+    provider::append_system(history, "persona");
+    provider::append_developer(history, "now");
+    provider::append_user(history, "hello");
+    const std::string response = R"({"candidates":[{"finishReason":"STOP","content":{"parts":[
+        {"text":"hello back"},{"functionCall":{"name":"lookup","args":{"query":"x"}},"thoughtSignature":"signed"}]}}],
+        "usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":3,"thoughtsTokenCount":2,"totalTokenCount":15}})";
+    std::vector<provider::OutputItem> items;
+    const auto decoded =
+        decode_response(response, {.on_item_completed = [&](const provider::OutputItem &item) { items.push_back(item); }}, "m");
+    require(decoded && decoded->stop == provider::StopKind::NEEDS_TOOL_RESULTS, "function calls require results");
+    require(decoded->usage.input_tokens == 10 && decoded->usage.output_tokens == 5 && decoded->usage.total_tokens == 15, "Google usage");
+    require(items.size() == 3 && std::get<provider::AssistantMessageItem>(items[0]).parts[0].text == "hello back",
+            "text and signed call decoded");
+    for (const auto &item : items) provider::append_output_item(history, item);
+    history.push_back({.parts = {ToolOutcome{.call_id = std::get<provider::ToolCallItem>(items.back()).call.id, .receipt = "found"},
+                                 provider::ImagePart{.media_type = "image/png", .data = "base64"}}});
+    const auto encoded = encode_complete_request(
+        history, {{.name = "lookup", .description = "search"}},
+        {.model = "m", .service_tier = "flex", .max_tokens = 512, .thinking = glz::generic::object_t{{"thinkingBudget", 0}}});
+    require(encoded.has_value(), "Google history encodes");
+    glz::generic wire;
+    require(!glz::read_json(wire, *encoded), "Google request JSON");
+    require(field(*field(wire, "systemInstruction"), "parts")->get_array().size() == 2, "instructions encoded");
+    const auto &config = *field(wire, "generationConfig");
+    require(field(wire, "serviceTier")->get_string() == "flex" && !field(config, "service_tier") && !field(config, "serviceTier") &&
+                field(config, "maxOutputTokens")->get_number() == 512 && field(config, "thinkingConfig"),
+            "generation configuration");
+    const auto &contents = field(wire, "contents")->get_array();
+    require(contents.size() == 3 && field(contents[1], "role")->get_string() == "model", "adjacent model items merged");
+    const auto &parts = field(contents[1], "parts")->get_array();
+    require(parts.size() == 2 && field(parts.back(), "thoughtSignature")->get_string() == "signed", "signed call round trips once");
+    const auto &result = field(contents.back(), "parts")->get_array();
+    require(field(*field(result[0], "functionResponse"), "name")->get_string() == "lookup" && field(result[1], "inlineData"),
+            "result name and image");
+    require(field(field(wire, "tools")->get_array()[0], "functionDeclarations"), "function declarations");
+    const auto plain = encode_complete_request(history, {}, {.model = "m"});
+    wire = glz::generic{};
+    require(plain && !glz::read_json(wire, *plain) && !field(wire, "serviceTier") &&
+                !field(*field(wire, "generationConfig"), "service_tier"),
+            "tier omitted by default");
+    const auto error = decode_status_error(429, R"({"error":{"code":429,"message":"quota","status":"RESOURCE_EXHAUSTED"}})");
+    require(error.status == 429 && error.retryable() && error.detail == "quota" && error.api_type == "RESOURCE_EXHAUSTED",
+            "Google 429 classified");
+    require(decode_status_error(503, "bad gateway").retryable(), "non-JSON HTTP failure retained");
+    const auto embedded = decode_response(R"({"error":{"code":429,"message":"quota"}})", {}, "m");
+    require(embedded.has_error() && embedded.error().status == 429, "embedded error retains code");
+    require(decode_response("{}", {}, "m").has_error(), "missing candidates rejected");
+    usize published = 0;
+    const auto invalid = decode_response(R"({"candidates":[{"content":{"parts":[{"text":"partial"},{"functionCall":{}}]}}]})",
+                                         {.on_item_completed = [&](const auto &) { ++published; }}, "m");
+    require(invalid.has_error() && published == 0, "validate all parts before publishing");
+    const auto config_result = parse_config(R"({"model":{"provider":"google-vertex","bearer":true,"service_tier":"flex",
+        "fallbacks":[{"provider":"google","service_tier":"flex"}]}})");
+    require(config_result && config_result->model.bearer && config_result->model.fallbacks[0].service_tier == "flex",
+            "Google config accepted");
+
+    for (const auto kind : {"google", "google-vertex"}) {
+        for (const auto model : {"gemini-2.5-flash", "gemini-3-pro", "projects/p/publishers/google/models/gemini-4-argon"}) {
+            const bool budget_model = std::string_view(model).starts_with("gemini-2.5");
+            for (const auto level : {"low", "MeDiUm", "HIGH"}) {
+                const auto body = encode_complete_request(
+                    history, {},
+                    {.model = model, .service_tier = "flex", .thinking = glz::generic::object_t{{"thinkingLevel", level}}, .kind = kind});
+                wire = glz::generic{};
+                require(body && !glz::read_json(wire, *body), "thinking request encodes");
+                require((field(wire, "serviceTier") != nullptr) == (std::string_view(kind) == "google"), "tier is AI Studio only");
+                const auto &generation = *field(wire, "generationConfig");
+                require(!field(generation, "serviceTier") && !field(generation, "service_tier"), "tier never in generationConfig");
+                const auto &thinking = *field(generation, "thinkingConfig");
+                if (budget_model) {
+                    const int budget = std::string_view(level) == "low" ? 1024 : std::string_view(level) == "MeDiUm" ? 8192 : 24576;
+                    require(!field(thinking, "thinkingLevel") && field(thinking, "thinkingBudget")->get_number() == budget,
+                            "older Gemini uses budgets only");
+                } else {
+                    const auto expected = std::string_view(level) == "low"    ? "LOW" :
+                                          std::string_view(level) == "MeDiUm" ? "MEDIUM" :
+                                                                                "HIGH";
+                    require(!field(thinking, "thinkingBudget") && field(thinking, "thinkingLevel")->get_string() == expected,
+                            "new Gemini uses uppercase levels only");
+                }
+            }
+            for (const bool disabled : {false, true}) {
+                google::ClientOptions options{.model = model, .kind = kind};
+                if (disabled) options.thinking = glz::generic::object_t{{"thinkingBudget", 0}};
+                const auto body = encode_complete_request(history, {}, options);
+                wire = glz::generic{};
+                require(body && !glz::read_json(wire, *body), "default thinking request encodes");
+                const auto thinking = field(*field(wire, "generationConfig"), "thinkingConfig");
+                require((thinking != nullptr) == (budget_model && disabled), "new Gemini omits default and disabled thinking config");
+            }
+        }
+    }
+    provider::History empty;
+    provider::append_system(empty, "persona");
+    provider::append_user(empty, "");
+    const auto no_contents = encode_complete_request(empty, {}, {});
+    require(no_contents.has_error() && no_contents.error().kind == ErrorKind::PROTOCOL, "empty contents rejected");
+    provider::append_user(empty, "hello");
+    const auto filtered = encode_complete_request(empty, {}, {});
+    require(filtered && !glz::read_json(wire, *filtered), "empty text filtered");
+    require(field(field(wire, "contents")->get_array().front(), "parts")->get_array().size() == 1, "no empty text part");
+    for (const auto thought : {"false", "true", "\"false\""}) {
+        provider::History signed_history;
+        provider::append_user(signed_history, "hello");
+        signed_history.push_back(
+            {.role = provider::Role::ASSISTANT,
+             .parts = {provider::OpaquePart{.provider_tag = "google",
+                                            .payload = std::string("{\"text\":\"signed\",\"thoughtSignature\":\"sig\",\"thought\":") +
+                                                       thought + "}"}}});
+        signed_history.push_back({.role = provider::Role::ASSISTANT, .parts = {provider::TextPart{.text = "signed"}}});
+        const auto body = encode_complete_request(signed_history, {}, {});
+        wire = glz::generic{};
+        require(body && !glz::read_json(wire, *body), "signed text encodes");
+        const auto count = field(field(wire, "contents")->get_array().back(), "parts")->get_array().size();
+        require(count == (std::string_view(thought) == "true" ? 2 : 1), "only boolean true marks thought text");
+    }
+    const auto exhausted = decode_status_error(
+        400,
+        R"({"error":{"status":"INVALID_ARGUMENT","message":"The input token count (100) exceeds the maximum number of tokens allowed (50)."}})",
+        "request-id");
+    require(exhausted.code == ErrorCode::CONTEXT_EXHAUSTED && exhausted.request_id == "request-id" && !exhausted.retryable(),
+            "Google input token overflow classified with metadata");
+    require(decode_status_error(400, R"({"error":{"status":"INVALID_ARGUMENT","message":"Unknown field"}})").code == ErrorCode::NONE,
+            "other invalid arguments are not context exhaustion");
+}
+
 void test_opencode() {
     const auto options = opencode::client_options({.base_url = std::string(opencode::k_base_url) + "/", .model = "deepseek-v4.1-flash"});
     require(options.base_url == "https://opencode.ai/inference/go/anthropic", "the Anthropic route under the root");
@@ -202,6 +343,7 @@ int main() {
         test_system_cache();
         test_part_cache();
         test_opencode();
+        test_google();
         lighter::EventLoop loop;
         auto task = test_retry_after();
         loop.schedule(task);

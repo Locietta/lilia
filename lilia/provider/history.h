@@ -125,6 +125,7 @@ enum struct StopKind {
 };
 
 struct Usage {
+    u64 total_tokens = 0; ///< Provider-reported total, including reasoning when available.
     u64 input_tokens = 0;
     u64 output_tokens = 0;
     u64 cache_read_tokens = 0;

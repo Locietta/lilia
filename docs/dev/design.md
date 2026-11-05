@@ -696,3 +696,45 @@ select the sandbox executable. The execution tests cover calculations,
 persistent workspace writes, both streams and nonzero exits, absolute and
 symlink/traversal write denial, hidden host files/environment, output flooding,
 and the wall deadline with a sleeping descendant.
+
+## Google generateContent providers
+
+`model.provider` accepts `google` (AI Studio) and `google-vertex` (Vertex AI).
+Both use buffered `generateContent` responses, delivering validated completed
+items through the provider callbacks. Text, inline images, function declarations,
+function calls/results, and Gemini thought signatures survive the tool loop.
+HTTP 429 and 5xx use the shared retry policy and existing fallback chains.
+
+For AI Studio, set `base_url` to `https://generativelanguage.googleapis.com`;
+the client appends `/v1beta/models/{model}:generateContent`. For Vertex Express,
+use `https://aiplatform.googleapis.com`; it appends
+`/v1/publishers/google/models/{model}:generateContent`. For standard Vertex, use
+`https://aiplatform.googleapis.com/v1/projects/PROJECT/locations/global`.
+A full `projects/.../publishers/google/models/...` model resource also works
+with a `/v1` base URL. A base URL containing a path is treated as the API prefix.
+
+`api_key` supplies `x-goog-api-key`; `model.bearer: true` instead sends it as
+an OAuth Bearer token. Fallback endpoints have their own `bearer` setting when
+they provide their own key. The client resolves auth on each attempt; embedding
+callers may provide an `AuthResolver` that refreshes OAuth tokens. Configuration
+uses the existing environment-secret mechanism and does not refresh static tokens.
+
+Optional `model.service_tier` and each fallback's `service_tier` are passed as
+`serviceTier` at the request root for AI Studio; omit them for the default tier.
+Vertex generateContent ignores this setting and sends no service-tier field. For a Vertex
+primary with an AI Studio flex backup, set the backup's provider, base URL,
+API key, model, and `service_tier: "flex"`. A fallback with no tier inherits
+`model.service_tier`. Service availability and billing eligibility are determined
+by Google, not by this setting. For Gemini 3/4, `reasoning_effort` maps to uppercase `thinkingLevel` values
+`LOW`, `MEDIUM`, or `HIGH`; `thinkingBudget` is never sent. Without an effort,
+these models omit `thinkingConfig` and use their model default, including when
+`thinking` is false. Gemini 2.5 and earlier use only `thinkingBudget`: efforts
+low/medium/high map to 1024/8192/24576 tokens, and `thinking: false` without an
+effort maps to zero. Direct clients can provide `ClientOptions::thinking`;
+the encoder normalizes levels and removes fields incompatible with the model
+generation. Unknown model names follow the older budget convention.
+
+Empty text parts are skipped; a request without conversation contents fails
+with a protocol error before HTTP. Google 400 `INVALID_ARGUMENT` errors reporting
+that the input token count exceeds the limit are classified as
+`CONTEXT_EXHAUSTED`, allowing the existing context recovery path to handle them.

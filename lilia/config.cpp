@@ -117,14 +117,16 @@ Result<Config> parse_config(std::string_view text) {
     if (config.mcp.max_result_bytes < 128 || config.mcp.max_turn_bytes < 128 || !config.mcp.timeout_seconds ||
         !config.mcp.list_timeout_seconds)
         return lighter::outcome_error(Error::config("mcp: byte limits must be at least 128 and timeouts positive"));
-    const auto known_provider = [](const std::string &kind) { return kind == "anthropic" || kind == "opencode"; };
+    const auto known_provider = [](const std::string &kind) {
+        return kind == "anthropic" || kind == "opencode" || kind == "google" || kind == "google-vertex";
+    };
     const auto &model = config.model;
     const auto known_fallbacks = [&](const std::vector<ModelFallback> &fallbacks) {
         return std::ranges::all_of(fallbacks, [&](const ModelFallback &f) { return known_provider(f.provider); });
     };
     if (!known_provider(model.provider) || (!model.chat_provider.empty() && !known_provider(model.chat_provider)) ||
         !known_fallbacks(model.fallbacks) || !known_fallbacks(model.helper_fallbacks) || !known_provider(config.search.hosted.provider)) {
-        return lighter::outcome_error(Error::config("model providers must be \"anthropic\" or \"opencode\""));
+        return lighter::outcome_error(Error::config("unknown model provider"));
     }
     for (const auto &engine : config.search.engines) {
         if (engine.kind != "deepseek" && engine.kind != "tavily" && engine.kind != "exa")
