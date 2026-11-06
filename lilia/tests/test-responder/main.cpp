@@ -577,6 +577,42 @@ Task<> test_pokes_and_repeats() {
     co_await tasks.join();
 }
 
+Task<> test_voice_examples() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("lilia-test-voice-examples-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir);
+    std::ofstream(dir / "voice_examples.md", std::ios::binary)
+        << "\r\n<dialogue_examples>\r\n群友：样例触发\r\n莉莉娅：样例回复\r\n</dialogue_examples>\r\n";
+    h.model->answer = [](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        return analysed("不说", test::tool_call("stay_silent", R"({"reason":"不说"})"));
+    };
+    const auto prompt = [&] {
+        std::string seen;
+        for (const auto &item : h.model->requests.back()) seen += text_of(item);
+        return seen;
+    };
+
+    // Without the file, the built-in voice rules stand alone.
+    std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("在吗")});
+    co_await h.responder->run_turn(k_chat);
+    require(!prompt().contains("样例回复"), "no examples without voice_examples.md");
+
+    // Beside the persona, the examples follow the voice rules, trimmed.
+    h.responder->persona_path = dir / "persona.md";
+    require(h.responder->reload_persona().has_value(), "a missing persona with examples present still loads");
+    require(h.responder->voice_examples.starts_with("<dialogue_examples>"), "the examples are trimmed");
+    std::ignore = h.say(2, 20002, "小红", {onebot::text_segment("hello")});
+    co_await h.responder->run_turn(k_chat);
+    require(prompt().contains("莉莉娅：样例回复\n</dialogue_examples>"), "voice_examples.md reaches the prompt, CRLF normalised");
+
+    // Reloading without the file drops them.
+    std::filesystem::remove_all(dir);
+    require(h.responder->reload_persona().has_value() && h.responder->voice_examples.empty(), "removed examples are dropped on reload");
+    co_await tasks.join();
+}
+
 Task<> test_view_sticker() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
@@ -2769,6 +2805,7 @@ int main() {
                            &test_pokes_and_repeats,
                            &test_stickers,
                            &test_view_sticker,
+                           &test_voice_examples,
                            &test_text_repeat,
                            &test_several_calls_a_round,
                            &test_planner_mistakes,

@@ -181,6 +181,10 @@ struct Responder {
     u32 model_failures = 0;
     std::filesystem::path persona_path;
     std::string persona;
+    /// Dialogue examples appended to her voice rules, from voice_examples.md
+    /// beside the persona; empty without one. Real excerpts of the chats are
+    /// private, so they live in the data directory, never in the tree.
+    std::string voice_examples;
     /// Replaces prompts/chat.md when set (replays comparing prompts).
     std::string chat_prompt;
     Spawn spawn;

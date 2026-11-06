@@ -210,7 +210,8 @@ Task<> Responder::run_turn(store::ChatKey chat) {
     // One pass fills the prompt, so the parts that carry placeholders of their
     // own are filled first.
     const auto role = fill_template(k_speaker_role, {{"name", settings.name}});
-    auto reply_rules = fill_template(embedded(xmake::reply_text_md), {{"voice", voice_rules()}});
+    const auto voice = voice_examples.empty() ? std::string(voice_rules()) : std::format("{}\n\n{}", voice_rules(), voice_examples);
+    auto reply_rules = fill_template(embedded(xmake::reply_text_md), {{"voice", voice}});
     while (reply_rules.ends_with('\n')) reply_rules.pop_back();
     const auto prompt = situated(chat_prompt.empty() ? embedded(xmake::chat_md) : std::string_view(chat_prompt), chat,
                                  {{"name", settings.name},

@@ -204,6 +204,9 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       the end of the turn.
   - One chat model runs the agent loop and writes `reply.messages` itself.
     Its prompt includes `persona.md`, `voice.md` and `reply_text.md`.
+    Dialogue examples come from `voice_examples.md` in the data directory,
+    beside the persona, appended to `voice.md` and reloaded with it: they are
+    real excerpts of the chats, which are private, so the tree carries none.
     The tail carries matched slang terms and hints to memory. Per-turn expression
     prefetch was removed; `find_expressions` retrieves learned expressions on demand,
     and `look_up_term` explains slang terms on demand; expression learning continues (2026-10-31).

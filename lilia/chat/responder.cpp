@@ -16,6 +16,7 @@
 #include <lilia/chat/detail/responder.h>
 #include <lilia/chat/trigger.h>
 #include <lilia/log.h>
+#include <lilia/text.h>
 
 namespace lilia::chat {
 
@@ -352,6 +353,17 @@ std::string Responder::self_name(const store::ChatKey &chat) const {
 void Responder::detach() noexcept { session.reset(); }
 
 Result<void> Responder::reload_persona() {
+    const auto examples_path = persona_path.parent_path() / "voice_examples.md";
+    if (std::ifstream examples(examples_path, std::ios::binary); examples) {
+        std::ostringstream buffer;
+        buffer << examples.rdbuf();
+        auto text = buffer.str();
+        std::erase(text, '\r'); // edited on Windows: the prompt's own lines end in \n
+        voice_examples = std::string(trim(text));
+        log::info("loaded voice examples from {} ({} bytes)", examples_path.string(), voice_examples.size());
+    } else {
+        voice_examples.clear();
+    }
     std::ifstream file(persona_path, std::ios::binary);
     if (!file) {
         persona = std::string(default_persona());
