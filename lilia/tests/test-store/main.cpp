@@ -143,7 +143,7 @@ void test_file_store() {
     std::filesystem::remove_all(dir, ec);
 }
 
-/// Schema 19 to 21 databases become 22; anything older is refused.
+/// Schemas 22 and 23 migrate to 24; older databases are refused.
 void test_migration() {
     const auto dir = std::filesystem::temp_directory_path() /
                      ("lilia-test-migrate-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -157,15 +157,26 @@ void test_migration() {
     {
         auto db = store::Store::open(path);
         require(db.has_value(), "create");
-        require(count(db->database, "PRAGMA user_version") == 23 &&
+        require(count(db->database, "PRAGMA user_version") == 24 &&
                     count(db->database, "SELECT COUNT(*) FROM pragma_table_info('stickers') WHERE name = 'heat'") == 0,
-                "a new database is schema 23 without heat columns");
+                "a new database is schema 24 without heat columns");
         require(db->add_sticker({.sha1 = "s", .path = "stickers/s.gif", .media_type = "image/gif", .status = "registered"}).has_value(),
                 "add a sticker");
     }
     {
         auto db = store::Store::open(path);
-        require(db.has_value(), "prepare schema 22");
+        require(db.has_value(), "prepare schema 23");
+        require(db->database.execute("ALTER TABLE stickers DROP COLUMN style; PRAGMA user_version = 23;").has_value(), "schema 23");
+    }
+    {
+        auto db = store::Store::open(path);
+        require(db.has_value() && (**db->sticker_by_hash("s")).style.empty(), "schema 23 backfills empty style");
+        require(db->describe_sticker((**db->sticker_by_hash("s")).id, "cat", "wave", "registered", "可爱").has_value(), "write style");
+    }
+    {
+        auto db = store::Store::open(path);
+        require(db.has_value() && (**db->sticker_by_hash("s")).style == "可爱", "style survives reopening");
+        require(db->database.execute("ALTER TABLE stickers DROP COLUMN style;").has_value(), "remove style for schema 22");
         require(db->database
                     .execute("ALTER TABLE stickers ADD COLUMN heat REAL NOT NULL DEFAULT 0; "
                              "ALTER TABLE stickers ADD COLUMN heat_time INTEGER NOT NULL DEFAULT 0; "
@@ -176,10 +187,10 @@ void test_migration() {
     {
         auto db = store::Store::open(path);
         require(db.has_value(), db ? std::string() : db.error().message());
-        require(count(db->database, "PRAGMA user_version") == 23 &&
+        require(count(db->database, "PRAGMA user_version") == 24 &&
                     count(db->database, "SELECT COUNT(*) FROM pragma_table_info('stickers') WHERE name IN ('heat', 'heat_time')") == 0 &&
                     *db->sticker_by_hash("s"),
-                "schema 23 drops the legacy heat columns and keeps the rows");
+                "schema 22 migrates through 24 and keeps the rows");
         require(db->database.execute("PRAGMA user_version = 21").has_value(), "pretend schema 21");
     }
     auto old = store::Store::open(path);
@@ -196,6 +207,14 @@ void set_env(const char *name, const char *value) {
 }
 
 void test_config() {
+    auto defaults = parse_config("{}");
+    require(defaults.has_value() && defaults->stickers.preferred_styles == std::vector<std::string>{"动漫", "可爱"} &&
+                defaults->stickers.other_style_min_seen == 3,
+            "style defaults");
+    auto styles = parse_config(R"({"stickers":{"preferred_styles":["真人"],"other_style_min_seen":5}})");
+    require(styles.has_value() && styles->stickers.preferred_styles == std::vector<std::string>{"真人"} &&
+                styles->stickers.other_style_min_seen == 5,
+            "style configuration loads");
     require(
         parse_config(
             R"({"mcp":{"enabled":true,"servers":[{"name":"echo","command":"echo","env":{"TOKEN":"$TOKEN"},"allow":["echo"],"deny":[],"chats":[555]}]}})")

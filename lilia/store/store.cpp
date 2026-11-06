@@ -26,7 +26,8 @@ namespace {
 // 21: llm_calls.purpose. 22: hindsight feedback dropped (addressee_labels,
 // reply_effects, addressee_models, feedback_progress, planner_turns.hint).
 // 23: the unused stickers.heat and heat_time columns are dropped.
-constexpr int k_schema_version = 23;
+// 24: machine sticker style, with preferred styles learned immediately.
+constexpr int k_schema_version = 24;
 /// Only the last released schema is migrated; older databases are rejected.
 constexpr int k_oldest_schema_version = 22;
 
@@ -202,6 +203,7 @@ CREATE TABLE IF NOT EXISTS chat_summaries (
 CREATE INDEX IF NOT EXISTS chat_summaries_by_chat ON chat_summaries (chat_type, chat_id, last_row);
 
 CREATE TABLE IF NOT EXISTS stickers (
+    style TEXT NOT NULL DEFAULT '',
     id INTEGER PRIMARY KEY,
     sha1 TEXT NOT NULL UNIQUE,
     path TEXT NOT NULL,
@@ -299,14 +301,18 @@ Result<Store> initialize(Result<Database> opened, bool file_backed) {
     }
     if (current > 0 && current < k_oldest_schema_version) {
         return lighter::outcome_error(Error::storage("database schema version " + std::to_string(current) +
-                                                     " is too old: this build reads schema 22 and migrates it to 23"));
+                                                     " is too old: this build reads schema 22 and migrates it to 24"));
     }
 
     auto created = store.database.execute(k_schema);
     if (created.has_error()) return lighter::outcome_error(std::move(created).error());
     if (current == 22) {
-        // The only migration kept: 22 -> 23 removes the unused heat columns.
+        // 22 -> 23 removes the unused heat columns.
         auto altered = store.database.execute("ALTER TABLE stickers DROP COLUMN heat; ALTER TABLE stickers DROP COLUMN heat_time;");
+        if (altered.has_error()) return lighter::outcome_error(std::move(altered).error());
+    }
+    if (current >= 22 && current < 24) {
+        auto altered = store.database.execute("ALTER TABLE stickers ADD COLUMN style TEXT NOT NULL DEFAULT '';");
         if (altered.has_error()) return lighter::outcome_error(std::move(altered).error());
     }
     // Backfill evidence boundaries for pre-existing corrected stickers (e.g. from an upgrade).

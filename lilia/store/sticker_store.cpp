@@ -61,7 +61,7 @@ std::string merge_usage(std::string_view existing, std::string_view incoming) {
 
 constexpr std::string_view k_sticker_columns = "id, sha1, path, media_type, bytes, description, tags, status, seen, used, first_seen, "
                                                "last_seen, last_used, modified_by, usage, usage_count, "
-                                               "usage_inferred_count, tags_by";
+                                               "usage_inferred_count, tags_by, style";
 
 Sticker read_sticker(const Statement &statement) {
     return {
@@ -83,6 +83,7 @@ Sticker read_sticker(const Statement &statement) {
         .usage_count = statement.column_int(15),
         .usage_inferred_count = statement.column_int(16),
         .tags_by = statement.column_text(17),
+        .style = statement.column_text(18),
     };
 }
 
@@ -111,8 +112,8 @@ Result<std::optional<Sticker>> Store::sticker_by_id(i64 id) {
 Result<i64> Store::add_sticker(const Sticker &sticker) {
     auto statement =
         database.prepare("INSERT INTO stickers (sha1, path, media_type, bytes, description, tags, status, seen, used, first_seen, "
-                         "last_seen, last_used, modified_by) "
-                         "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)");
+                         "last_seen, last_used, modified_by, style) "
+                         "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)");
     if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
     statement->bind(1, sticker.sha1);
     statement->bind(2, sticker.path);
@@ -127,6 +128,7 @@ Result<i64> Store::add_sticker(const Sticker &sticker) {
     statement->bind(11, sticker.last_seen);
     statement->bind(12, sticker.last_used);
     statement->bind(13, sticker.modified_by);
+    statement->bind(14, sticker.style);
     if (auto ran = statement->run(); ran.has_error()) return lighter::outcome_error(std::move(ran).error());
     return sqlite3_last_insert_rowid(database.value);
 }
@@ -143,16 +145,18 @@ Result<Sticker> Store::sticker_seen(i64 id, i64 time) {
     return **sticker;
 }
 
-Result<void> Store::describe_sticker(i64 id, std::string_view description, std::string_view tags, std::string_view status) {
+Result<void> Store::describe_sticker(i64 id, std::string_view description, std::string_view tags, std::string_view status,
+                                     std::string_view style) {
     // A person's or the chat model's edit outlasts machine tagging; the status
     // still moves.
     auto statement = database.prepare("UPDATE stickers SET description = iif(modified_by IN ('USER', 'MODEL'), description, ?2), "
-                                      "tags = iif(modified_by IN ('USER', 'MODEL'), tags, ?3), status = ?4 WHERE id = ?1");
+                                      "tags = iif(modified_by IN ('USER', 'MODEL'), tags, ?3), status = ?4, style = ?5 WHERE id = ?1");
     if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
     statement->bind(1, id);
     statement->bind(2, description);
     statement->bind(3, tags);
     statement->bind(4, status);
+    statement->bind(5, style);
     if (auto ran = statement->run(); ran.has_error()) return ran;
     // A rejected sticker is never sent: its usage snippets go too.
     if (status != "rejected") return {};

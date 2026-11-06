@@ -228,7 +228,7 @@ Task<int> evaluate_stickers(const Config &config, retrieval::Retriever &retrieve
 
 /// `lilia stickers`: tags on a copy of the database, to score a tagging
 /// change with `retrieval --labels` before it goes live, and copying the
-/// winning tags over. Stickers a person edited are never touched.
+/// winning tags over. Human/model edits survive machine tagging.
 struct StickerTool {
     bool retag = false;
     bool gifs = false;
@@ -321,7 +321,7 @@ Task<int> run_stickers(const Config &config, std::optional<std::filesystem::path
                 sticker.modified_by == "MODEL") {
                 ++kept;
             } else if (current.tags != sticker.tags || current.description != sticker.description) {
-                std::ignore = store->describe_sticker(current.id, sticker.description, sticker.tags, current.status);
+                std::ignore = store->describe_sticker(current.id, sticker.description, sticker.tags, current.status, current.style);
                 ++copied;
             }
         }
@@ -351,7 +351,7 @@ Task<int> run_stickers(const Config &config, std::optional<std::filesystem::path
     std::vector<store::Sticker> todo;
     auto stickers = store->stickers("registered");
     for (auto &sticker : stickers.has_value() ? *stickers : std::vector<store::Sticker>{}) {
-        if (sticker.modified_by == "USER" || sticker.modified_by == "MODEL" || (tool.gifs && sticker.media_type != "image/gif")) continue;
+        if (tool.gifs && sticker.media_type != "image/gif") continue;
         if (tool.limit > 0 && todo.size() >= tool.limit) break;
         todo.push_back(std::move(sticker));
     }
@@ -359,6 +359,8 @@ Task<int> run_stickers(const Config &config, std::optional<std::filesystem::path
     usize tagged = 0;
     usize failed = 0;
     usize unfit = 0;
+    usize waiting = 0;
+    std::map<std::string, usize> styles;
     // A few calls at a time; each takes seconds.
     auto worker = [&]() -> Task<> {
         while (next < todo.size()) {
@@ -372,16 +374,20 @@ Task<int> run_stickers(const Config &config, std::optional<std::filesystem::path
                 continue;
             }
             // The status stays: this measures tags, not the fitness verdict.
-            if (!answer->usable) ++unfit;
-            std::ignore = store->describe_sticker(sticker.id, answer->description, answer->tags, sticker.status);
+            const auto verdict = sticker::learning_status(*answer, sticker.seen, config.stickers);
+            if (verdict == "rejected") ++unfit;
+            if (verdict == "pending") ++waiting;
+            ++styles[answer->style.empty() ? "unknown" : answer->style];
+            std::ignore = store->describe_sticker(sticker.id, answer->description, answer->tags, sticker.status, answer->style);
             if (++tagged % 20 == 0) log::info("tagged {} of {}", tagged, todo.size());
         }
     };
     lighter::TaskGroup tasks(lighter::EventLoop::current());
     for (int i = 0; i < 4; ++i) tasks.spawn(worker());
     co_await tasks.join();
-    std::printf("tagged %zu of %zu (%zu failed; %zu would be rejected)\ntags after: %s\n", tagged, todo.size(), failed, unfit,
-                top_tags(registered()).c_str());
+    std::printf("tagged %zu of %zu (%zu failed; %zu would be rejected; %zu would wait for popularity)\ntags after: %s\n", tagged,
+                todo.size(), failed, unfit, waiting, top_tags(registered()).c_str());
+    for (const auto &[style, count] : styles) std::printf("style %s: %zu\n", style.c_str(), count);
     co_return failed == todo.size() && !todo.empty() ? 1 : 0;
 }
 
