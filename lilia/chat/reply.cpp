@@ -224,10 +224,14 @@ Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vecto
             };
             if (unseen_sender(guard->seen_row) || called(flow.addressed) || called(flow.named)) {
                 guard->refused = true;
+                log::info("{}: new lines arrived before her reply went out; holding it for another look", describe(chat));
                 co_return Delivered{.refused = "对方又发了新消息，还没看，先别发；看完新消息再决定。", .refresh = true};
             }
         }
-        if (i > 0 && unseen_sender(first_sent_row)) break;
+        if (i > 0 && unseen_sender(first_sent_row)) {
+            log::info("{}: the person she answers spoke again; dropping {} unsent bubble(s)", describe(chat), segments.size() - i);
+            break;
+        }
         if (i == 0) {
             for (const auto &line : flow.unseen) first_sent_row = std::max(first_sent_row, line.row_id);
         }
