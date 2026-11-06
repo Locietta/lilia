@@ -577,8 +577,7 @@ void test_planner() {
                 restored[0].outcomes.empty(),
             "each its analysis with what it did, no calls: " + restored_text(0));
 
-    // At a trim, rounds about lines no longer shown go; older turns keep their
-    // calls and results but not their analyses.
+    // At a trim, rounds about lines no longer shown and older complete turns go.
     auto trimmed = records;
     chat::trim_records(trimmed, 103, 6);
     require(trimmed.empty(), "a round before the anchor goes");
@@ -589,8 +588,23 @@ void test_planner() {
         records.push_back(later);
     }
     chat::trim_records(records, 104, 2);
-    require(records.size() == 3 && records[0].cycle == 2 && records[0].output.size() == 1 && records[2].output.size() == 2,
-            "old analyses are folded, the newest turns keep theirs");
+    require(records.size() == 2 && records[0].cycle == 3 && records[0].output.size() == 2 && records[1].output.size() == 2,
+            "old turns lose both calls and results; newest complete turns stay");
+
+    chat::trim_records(records, 0, chat::k_kept_turns);
+    require(records.size() == 1 && records.front().cycle == 4 && records.front().outcomes.size() == 1,
+            "only the last completed turn is replayed, with its matching result");
+    rows.insert(rows.begin() + 2, row(106, t - 170, "闭锁", "还有", true));
+    const auto grouped = chat::render_session("PLANNER", info, rows, {}, {.now = t});
+    require(text_of(grouped.back()).contains("我在 #106 还有\n#103"), "own bubbles share a line with both row ids");
+
+    std::vector<chat::LineEdges> grouped_edges(rows.size());
+    grouped_edges[2].to = {"c"};
+    grouped_edges[2].quoted_row = 103;
+    grouped_edges[2].quote = "[回复 c: 有人看新番吗] ";
+    const auto with_edges = chat::render_session("PLANNER", info, rows, {}, {.now = t}, grouped_edges);
+    require(text_of(with_edges.back()).contains("#106→c [回复 #103 c: 有人看新番吗] 还有"),
+            "grouped bubbles keep their own addressee and quote");
 
     // Targets are row numbers.
     const auto repeated = plan_of(tool_call("repeat", R"({"target":"#103"})"), rows);

@@ -31,10 +31,6 @@ constexpr i64 k_max_debounce_seconds = 15;
 constexpr usize k_catch_up_messages = 100;
 constexpr i64 k_late_answer_seconds = 1800;
 
-/// At a trim of the log window, the model's analyses of this many latest
-/// turns stay; older turns keep only their tool calls and results.
-constexpr usize k_kept_analyses = 6;
-
 store::ChatKey chat_key(const onebot::MessageEvent &event) {
     if (event.is_group()) return {.type = "group", .id = *event.group_id};
     return {.type = "private", .id = event.user_id};
@@ -261,10 +257,13 @@ void Responder::attach(std::shared_ptr<onebot::Session> live, onebot::LoginInfo 
 std::vector<store::StoredMessage> Responder::log_window(const store::ChatKey &chat) {
     auto &state = chats[chat];
     const auto &settings = config.chat;
-    const auto size = [](const store::StoredMessage &message) { return message.text.size() + message.sender_name.size() + 24; };
-    // The newest `context_messages` lines within `context_bytes`.
+    constexpr usize k_row_overhead_bytes = 24;
+    const auto size = [](const store::StoredMessage &message) {
+        return message.text.size() + message.sender_name.size() + k_row_overhead_bytes;
+    };
+    // Count only other speakers toward context_messages; all rows cost bytes.
     const auto newest = [&]() -> std::vector<store::StoredMessage> {
-        auto recent = store.recent_messages(chat, settings.context_messages);
+        auto recent = store.recent_messages(chat, settings.context_messages, true);
         if (!recent.has_value()) {
             log::error("cannot read chat log: {}", recent.error().message());
             return {};
@@ -281,8 +280,8 @@ std::vector<store::StoredMessage> Responder::log_window(const store::ChatKey &ch
     const bool summarizing = memory && memory->summarizer;
     const auto move_anchor = [&](i64 anchor) {
         // The model's rounds about lines no longer shown go with them; older
-        // turns keep their calls and results but lose their analyses.
-        trim_records(state.records, anchor, k_kept_analyses);
+        // turns are removed with their complete call/result pairs.
+        trim_records(state.records, anchor, k_kept_turns);
         state.log_anchor = anchor;
         state.pending_anchor.reset();
     };
@@ -291,10 +290,13 @@ std::vector<store::StoredMessage> Responder::log_window(const store::ChatKey &ch
         // showing them, up to this far: they are never neither shown nor summarised.
         const usize most = summarizing ? 5 * settings.context_messages / 2 : 2 * settings.context_messages;
         const usize most_bytes = summarizing ? 5 * settings.context_bytes / 2 : 2 * settings.context_bytes;
-        if (auto window = store.messages_after(chat, *state.log_anchor, most + 1); window.has_value()) {
+        // Each row costs at least the overhead; one extra detects byte overflow
+        // without putting a raw-row cap on the number of human messages.
+        if (auto window = store.messages_after(chat, *state.log_anchor, most_bytes / k_row_overhead_bytes + 1); window.has_value()) {
             usize bytes = 0;
             for (const auto &message : *window) bytes += size(message);
-            if (window->size() <= 2 * settings.context_messages && bytes <= 2 * settings.context_bytes) return *std::move(window);
+            const auto others = static_cast<usize>(std::ranges::count(*window, false, &store::StoredMessage::from_self));
+            if (others <= 2 * settings.context_messages && bytes <= 2 * settings.context_bytes) return *std::move(window);
             if (summarizing) {
                 if (!state.pending_anchor) {
                     const auto kept = newest();
@@ -305,10 +307,11 @@ std::vector<store::StoredMessage> Responder::log_window(const store::ChatKey &ch
                 }
                 const auto through = store.last_summary_row(chat, store::k_window_summary);
                 const bool written = through.has_value() && *through >= *state.pending_anchor;
-                if (!written && window->size() <= most && bytes <= most_bytes) return *std::move(window);
+                if (!written && others <= most && bytes <= most_bytes) return *std::move(window);
                 // Written (or too slow: the window cannot wait longer).
                 move_anchor(*state.pending_anchor);
-                if (auto shown = store.messages_after(chat, *state.log_anchor, most); shown.has_value() && !shown->empty()) {
+                if (auto shown = store.messages_after(chat, *state.log_anchor, most_bytes / k_row_overhead_bytes + 1);
+                    shown.has_value() && !shown->empty()) {
                     return *std::move(shown);
                 }
             }
@@ -328,6 +331,7 @@ std::vector<store::StoredMessage> Responder::log_window(const store::ChatKey &ch
         if (state.records.empty()) {
             if (auto turns = store.planner_turns(chat, recent.front().time); turns.has_value()) {
                 state.records = restore_records(*turns, recent, *state.log_anchor);
+                trim_records(state.records, *state.log_anchor, k_kept_turns);
                 if (!state.records.empty()) state.cycles = std::max(state.cycles, state.records.back().cycle);
             }
         }

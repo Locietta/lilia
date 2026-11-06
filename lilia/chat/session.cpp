@@ -92,8 +92,10 @@ provider::History render_session(std::string_view prompt, const ChatInfo &info, 
     usize next = 0;
     // A row's pictures come right before its line, so the part that ends the
     // cached prefix is always text.
+    bool previous_self = false;
     const auto add_row = [&] {
         if (const auto found = pictures.find(rows[next].row_id); found != pictures.end()) {
+            previous_self = false;
             flush_lines();
             for (usize i = 0; i < found->second.parts.size(); ++i) {
                 if (i < found->second.notes.size() && !found->second.notes[i].empty())
@@ -101,11 +103,21 @@ provider::History render_session(std::string_view prompt, const ChatInfo &info, 
                 user.parts.push_back(found->second.parts[i]);
             }
         }
-        lines += line(next++);
+        if (previous_self && rows[next].from_self && !lines.empty() && lines.back() == '\n') {
+            lines.pop_back();
+            // Keep each bubble's id and quote/addressee metadata addressable.
+            const auto *edge = next < edges.size() ? &edges[next] : nullptr;
+            lines += std::format(" #{}{} {}\n", rows[next].row_id, edge ? edge_label(*edge) : std::string(),
+                                 edge ? text_with_quote(rows[next], *edge) : rows[next].text);
+        } else {
+            lines += line(next);
+        }
+        previous_self = rows[next++].from_self;
     };
     for (const auto &record : records) {
         while (next < rows.size() && rows[next].row_id <= record.after_row) add_row();
         flush_user();
+        previous_self = false;
         for (const auto &item : record.output) provider::append_output_item(history, item);
         // The results first: Anthropic wants them right after the calls.
         for (const auto &outcome : record.outcomes) user.parts.push_back(outcome);
@@ -127,13 +139,7 @@ void trim_records(std::deque<TurnRecord> &records, i64 anchor_row, usize keep_cy
     std::set<u64> cycles;
     for (const auto &record : records) cycles.insert(record.cycle);
     while (cycles.size() > keep_cycles) cycles.erase(cycles.begin());
-    for (auto &record : records) {
-        if (cycles.contains(record.cycle)) continue;
-        std::erase_if(record.output,
-                      [](const provider::OutputItem &item) { return std::holds_alternative<provider::AssistantMessageItem>(item); });
-    }
-    // A round that was only analysis (she stayed silent) has nothing left.
-    std::erase_if(records, [](const TurnRecord &record) { return record.output.empty(); });
+    std::erase_if(records, [&](const TurnRecord &record) { return !cycles.contains(record.cycle); });
 }
 
 std::string render_rounds(const std::deque<TurnRecord> &records, i64 through_row) {

@@ -32,8 +32,9 @@ struct Store {
     /// Duplicates (same chat and message id) are ignored.
     Result<void> add_message(const StoredMessage &message);
 
-    /// The newest `limit` messages of a chat, oldest first.
-    Result<std::vector<StoredMessage>> recent_messages(const ChatKey &chat, usize limit);
+    /// The newest `limit` messages of a chat, oldest first. With `count_others`,
+    /// only other speakers count; include her rows since the oldest such message.
+    Result<std::vector<StoredMessage>> recent_messages(const ChatKey &chat, usize limit, bool count_others = false);
 
     /// One stored message by its QQ id (row_id set); nullopt when not stored.
     Result<std::optional<StoredMessage>> message(const ChatKey &chat, i64 message_id);
@@ -135,8 +136,9 @@ struct Store {
     /// row_id set), at most `limit`.
     Result<std::vector<StoredMessage>> messages_after(const ChatKey &chat, i64 after_row, usize limit);
     /// The newest `limit` messages of `chat` stored before row `before_row`,
-    /// oldest first (with row_id set).
-    Result<std::vector<StoredMessage>> messages_before(const ChatKey &chat, i64 before_row, usize limit);
+    /// oldest first (with row_id set). `count_others` includes her intervening
+    /// rows without counting them toward the limit, as in recent_messages.
+    Result<std::vector<StoredMessage>> messages_before(const ChatKey &chat, i64 before_row, usize limit, bool count_others = false);
     /// The messages of `chat` whose rows are in [first_row, last_row], oldest
     /// first (with row_id set). A memory chunk's exact range.
     Result<std::vector<StoredMessage>> messages_between(const ChatKey &chat, i64 first_row, i64 last_row);

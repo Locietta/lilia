@@ -20,16 +20,17 @@ namespace lilia::chat {
 // The model's history of one chat, the way MaiBot's model keeps one: the
 // chat's lines (stored rows after the window's anchor) interleaved with the
 // model's own rounds (its analysis, its tool calls and their results). Each
-// round renders it again; between trims it only grows, so consecutive calls
-// share a cacheable prefix and the model always sees what it thought and did
-// before.
+// round renders it again; within a turn it grows until a window trim, so
+// consecutive calls share a cacheable prefix. Only the latest completed
+// turn is replayed alongside the active turn.
+
+inline constexpr usize k_kept_turns = 1; ///< completed turns replayed alongside the active turn
 
 /// One model round as it stays in the chat's history.
 struct TurnRecord {
     i64 after_row = 0; ///< the newest row the round's request showed
     u64 cycle = 0;     ///< the turn it belongs to
-    /// Its analysis text and tool call(s); the text goes when the record is
-    /// folded at a trim.
+    /// Its analysis text and tool call(s), retained together with the results.
     std::vector<provider::OutputItem> output;
     /// One result per tool call, in call order.
     std::vector<ToolOutcome> outcomes;
@@ -82,8 +83,7 @@ provider::History render_session(std::string_view prompt, const ChatInfo &info, 
                                  std::string_view earlier = {}, const Pictures &pictures = {});
 
 /// After the window's anchor moved to `anchor_row`: records about lines no
-/// longer shown go, and all but the newest `keep_cycles` turns lose their
-/// analysis text (their tool calls and results stay).
+/// longer shown go, and only the newest `keep_cycles` complete turns stay.
 void trim_records(std::deque<TurnRecord> &records, i64 anchor_row, usize keep_cycles);
 
 /// The rounds about lines up to `through_row`, for the window summary of

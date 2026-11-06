@@ -57,8 +57,14 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     - It is rendered each round from the stored lines after the window's
       anchor (`#<row id> [HH:MM] name(qq)→addressee: text`) with the model's
       own rounds among them: its analysis, its tool calls and their results.
-      New lines simply follow. Between trims it only grows, so it is a cached
-      prefix. The newest window summaries (below) lead it.
+      Only the latest completed turn is replayed alongside the active turn
+      (`k_kept_turns = 1`), including every round and matching tool result.
+      Older turns lose calls as well as analysis, avoiding repeated reply-text
+      examples. The latest calls keep their exact arguments: failed sends and
+      ongoing tool use need faithful records. Reply text also appears in the log.
+      Within a turn new lines follow a cached prefix; removing the previous
+      turn on the next turn can rebuild that prefix, a deliberate style/cache
+      trade-off. The newest window summaries (below) lead it.
     - Its rules depend on the chat (2026-10-12): `chat_group.md` (whom a
       line is said to, when to chip in) or `chat_private.md` (MaiBot's
       private prompt: everything is said to her; mind the other's pace).
@@ -153,8 +159,13 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       prints row ids and decisions only, never what anyone said (2026-10-13;
       labels from a file since 2026-10-31).
     - Past twice `context_messages` / `context_bytes` the anchor moves to
-      keep 1×; rounds about lines no longer shown go, older turns keep their
-      calls but lose their analyses. The lines it will drop are summarised
+      keep 1×. Message counts include only other speakers; her intervening
+      bubbles remain and still count toward the byte limit. Consecutive own
+      bubbles share one rendered line, preserving each row id and its
+      quote/addressee metadata. Record and picture boundaries start a new line.
+      Older own text stays intact for conversational continuity and stable
+      caching; no moving last-two-replies elision rewrites the log.
+      Rounds about lines no longer shown go. The lines it will drop are summarised
       first (2026-10-19): the window keeps growing, still one cached prefix,
       until their window summary is stored, and only then moves, to the row
       the summary ends at (at 2.5× it moves anyway). Before, the summary was
@@ -166,7 +177,8 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       Before, a deploy wiped why she had said what she said.
     - Window summaries (2026-10-12, after MaiBot's mid-term memory): whenever
       the anchor is set, the lines up to it that no window summary covers (at
-      most twice `context_messages`) are summarised whole
+      most twice `context_messages` from others, plus her intervening bubbles)
+      are summarised whole
       (`prompts/window_summary.md`: threads, who thinks what, what was
       settled, with recall cues). Since 2026-10-19 the summariser also gets
       her own rounds about those lines (`render_rounds`: analysis and

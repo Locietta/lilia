@@ -45,6 +45,24 @@ void test_messages() {
     require((*recent)[0].text == "m4" && (*recent)[1].text == "m5" && (*recent)[2].text == "mine", "newest messages, oldest first");
     require((*recent)[2].from_self && (*recent)[2].message_id == -77, "own message fields round-trip");
 
+    auto humans = db.recent_messages({.type = "group", .id = 42}, 3, true);
+    require(humans.has_value() && humans->size() == 4 && humans->front().text == "m3" && humans->back().from_self,
+            "human-counted window keeps three others plus her bubble");
+    auto before = db.messages_before({.type = "group", .id = 42}, 1000, 3, true);
+    require(before.has_value() && before->size() == 4 && before->front().text == "m3", "summary span counts the same human messages");
+
+    auto leading_self = message(10, 400, "leading image", true);
+    leading_self.chat.id = 44;
+    require(db.add_message(leading_self).has_value(), "leading own message");
+    auto human = message(11, 401, "human");
+    human.chat.id = 44;
+    require(db.add_message(human).has_value(), "human after own message");
+    auto short_window = db.recent_messages(human.chat, 4, true);
+    auto short_summary = db.messages_before(human.chat, 1000, 4, true);
+    require(short_window && short_window->size() == 2 && short_window->front().from_self && short_summary && short_summary->size() == 2 &&
+                short_summary->front().from_self,
+            "a short human-counted window keeps leading own messages, including quoted media");
+
     auto all = db.recent_messages({.type = "group", .id = 42}, 100);
     require(all.has_value() && all->size() == 6, "duplicate was not inserted");
     require((*all)[2].text == "m3", "the original row is kept on conflict");

@@ -32,9 +32,15 @@ Result<void> Store::add_message(const StoredMessage &message) {
     return statement->run();
 }
 
-Result<std::vector<StoredMessage>> Store::recent_messages(const ChatKey &chat, usize limit) {
-    auto statement = database.prepare("SELECT message_id, sender_id, sender_name, time, segments, text, from_self, id FROM messages "
-                                      "WHERE chat_type = ?1 AND chat_id = ?2 ORDER BY time DESC, id DESC LIMIT ?3");
+Result<std::vector<StoredMessage>> Store::recent_messages(const ChatKey &chat, usize limit, bool count_others) {
+    auto statement =
+        database.prepare(count_others ? "SELECT message_id, sender_id, sender_name, time, segments, text, from_self, id FROM messages "
+                                        "WHERE chat_type = ?1 AND chat_id = ?2 AND id >= COALESCE("
+                                        "(SELECT id FROM messages WHERE chat_type = ?1 AND chat_id = ?2 AND from_self = 0 "
+                                        "ORDER BY id DESC LIMIT 1 OFFSET (?3 - 1)), 0) "
+                                        "ORDER BY id DESC" :
+                                        "SELECT message_id, sender_id, sender_name, time, segments, text, from_self, id FROM messages "
+                                        "WHERE chat_type = ?1 AND chat_id = ?2 ORDER BY time DESC, id DESC LIMIT ?3");
     if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
     statement->bind(1, chat.type);
     statement->bind(2, chat.id);
@@ -69,9 +75,14 @@ Result<std::vector<StoredMessage>> Store::messages_after(const ChatKey &chat, i6
     return messages;
 }
 
-Result<std::vector<StoredMessage>> Store::messages_before(const ChatKey &chat, i64 before_row, usize limit) {
-    auto statement = database.prepare("SELECT message_id, sender_id, sender_name, time, segments, text, from_self, id FROM (SELECT * FROM "
-                                      "messages WHERE chat_type = ?1 AND chat_id = ?2 AND id < ?3 ORDER BY id DESC LIMIT ?4) ORDER BY id");
+Result<std::vector<StoredMessage>> Store::messages_before(const ChatKey &chat, i64 before_row, usize limit, bool count_others) {
+    auto statement = database.prepare(
+        count_others ? "SELECT message_id, sender_id, sender_name, time, segments, text, from_self, id FROM messages "
+                       "WHERE chat_type = ?1 AND chat_id = ?2 AND id < ?3 AND id >= COALESCE("
+                       "(SELECT id FROM messages WHERE chat_type = ?1 AND chat_id = ?2 AND id < ?3 AND from_self = 0 "
+                       "ORDER BY id DESC LIMIT 1 OFFSET (?4 - 1)), 0) ORDER BY id" :
+                       "SELECT message_id, sender_id, sender_name, time, segments, text, from_self, id FROM (SELECT * FROM "
+                       "messages WHERE chat_type = ?1 AND chat_id = ?2 AND id < ?3 ORDER BY id DESC LIMIT ?4) ORDER BY id");
     if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
     statement->bind(1, chat.type);
     statement->bind(2, chat.id);

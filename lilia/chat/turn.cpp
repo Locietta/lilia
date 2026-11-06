@@ -200,6 +200,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
     };
     co_await settle_images(fresh);
 
+    trim_records(state.records, state.log_anchor.value_or(0), k_kept_turns);
     auto rows = log_window(chat);
     if (rows.empty()) co_return;
     const ChatInfo info{.chat = chat, .chat_name = state.name, .name = settings.name, .self_name = self_name(chat)};

@@ -200,8 +200,8 @@ Task<> Memory::summarize_window(store::ChatKey chat, i64 through_row, usize span
         {reinterpret_cast<const char *>(xmake::window_summary_md.data()), xmake::window_summary_md.size()}, {{"name", self_name}});
     for (;;) {
         auto last = store.last_summary_row(chat, store::k_window_summary);
-        // The newest `span` lines up to the anchor; older ones are not picked up.
-        auto messages = store.messages_before(chat, through_row + 1, span);
+        // Match the context window: span counts others, including her intervening rows.
+        auto messages = store.messages_before(chat, through_row + 1, span, true);
         if (last.has_value() && messages.has_value()) {
             std::erase_if(*messages, [&](const store::StoredMessage &message) { return message.row_id <= *last; });
             if (!messages->empty())
