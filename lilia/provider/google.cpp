@@ -121,7 +121,11 @@ Result<std::string> encode_complete_request(const provider::History &history, co
                     signed_part = false;
                     continue;
                 }
-                parts.push_back(Object{{"functionCall", Object{{"name", call->name}, {"args", call->input}}}});
+                // A call Gemini did not sign (another provider's turn, or one stored
+                // without its wire part) is rejected by Gemini 3 and later unless it
+                // carries the documented placeholder signature.
+                parts.push_back(Object{{"functionCall", Object{{"name", call->name}, {"args", call->input}}},
+                                       {"thoughtSignature", "skip_thought_signature_validator"}});
             } else if (const auto *result = std::get_if<ToolOutcome>(&part)) {
                 has_outcome = true;
                 const auto it = names.find(result->call_id);

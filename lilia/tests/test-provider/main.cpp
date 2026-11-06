@@ -161,6 +161,18 @@ void test_google() {
     require(field(*field(result[0], "functionResponse"), "name")->get_string() == "lookup" && field(result[1], "inlineData"),
             "result name and image");
     require(field(field(wire, "tools")->get_array()[0], "functionDeclarations"), "function declarations");
+    // A call another provider made carries no signature; Gemini 3+ needs a placeholder.
+    provider::History foreign;
+    provider::append_user(foreign, "hi");
+    provider::append_output_item(foreign, provider::ToolCallItem{.id = {"ds-1"}, .call = {.id = "ds-1", .name = "lookup"}});
+    foreign.push_back({.parts = {ToolOutcome{.call_id = "ds-1", .receipt = "found"}}});
+    const auto unsigned_call = encode_complete_request(foreign, {{.name = "lookup", .description = "search"}}, {.model = "m"});
+    wire = glz::generic{};
+    require(unsigned_call && !glz::read_json(wire, *unsigned_call), "unsigned call encodes");
+    const auto &foreign_parts = field(field(wire, "contents")->get_array()[1], "parts")->get_array();
+    require(foreign_parts.size() == 1 && field(foreign_parts[0], "functionCall") &&
+                field(foreign_parts[0], "thoughtSignature")->get_string() == "skip_thought_signature_validator",
+            "unsigned call gets the placeholder signature");
     const auto plain = encode_complete_request(history, {}, {.model = "m"});
     wire = glz::generic{};
     require(plain && !glz::read_json(wire, *plain) && !field(wire, "serviceTier") &&
