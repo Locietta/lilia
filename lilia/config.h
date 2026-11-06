@@ -228,8 +228,6 @@ struct StickerConfig {
     /// Groups never collected from.
     std::vector<i64> exclude_groups;
     /// Budgets: new stickers described (vision calls) and downloads per hour.
-    std::vector<std::string> preferred_styles{"动漫", "可爱"};
-    i64 other_style_min_seen = 3;
     usize descriptions_per_hour = 10;
     usize downloads_per_hour = 200;
     u64 max_bytes = 2ull * 1024 * 1024;

@@ -559,18 +559,10 @@ asks every configured engine and prints what each found.
      partial first frame, including transparent canvases.
    - Learn stickers from every group the account is in (`sticker/`): the
      image (deduplicated by hash), a vision model's description and tags;
-     the optional machine `style` is stored independently of USER/MODEL edits
-     (schema 24). Unusable stickers are rejected and their files deleted.
-     Usable `stickers.preferred_styles` (default 动漫、可爱) register immediately;
-     other or unknown styles stay pending, with metadata and file retained,
-     until `stickers.other_style_min_seen` sightings (default 3). Described
-     pending stickers promote on the updated count without another vision call;
-     undescribed pending stickers retry tagging within the existing budgets.
-     The prompt rejects yellow emoji faces and pictures without a usable action
-     or expression, alongside the existing content exclusions.
+     every sticker tagged as usable is registered.
    - Pool and heat removed (2026-11-01, schema 23). There is no `max_registered`
-     cap and no heat-based turnover: usable stickers that pass the style/popularity
-     gate are `registered`, and the unused `heat` / `heat_time` columns are dropped.
+     cap and no heat-based turnover: every sticker tagged as usable is
+     `registered`, and the unused `heat` / `heat_time` columns are dropped.
      Candidate lookup still uses the embedding retriever whenever memory is
      enabled; only the no-memory fallback word-matches and fills with a uniform
      sample (matched-word count still ranks hits; ties are random). The old
@@ -599,10 +591,7 @@ asks every configured engine and prints what each found.
      frames are ordered left-to-right/top-to-bottom. A person's edits
      (`modified_by = 'USER'`, from `scripts/apply_sticker_edits.py`) or the
      model's edits (`modified_by = 'MODEL'`) are never overwritten by machine
-     tagging; machine style still updates. `lilia stickers --retag --db <copy>`
-     includes edited rows to backfill styles while preserving their edits and
-     all statuses. Its summary counts styles, would-be rejections and stickers
-     that would wait for popularity. It re-tags a copy
+     tagging. `lilia stickers --retag --db <copy>` re-tags a copy
      so a change can be scored with `lilia retrieval --labels` first, and
      `--apply-from` copies the winning tags. `--gifs` restricts retagging to GIFs.
      For a manual retry of large animations, use

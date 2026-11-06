@@ -80,9 +80,5 @@
     "container_qq_dir": "/app/.config/QQ",
     "host_qq_dir": "~/services/snowluma/qq-config/QQ"
   },
-  "stickers": {
-    "preferred_styles": ["动漫", "可爱"],
-    "other_style_min_seen": 3
-  },
   "log_level": "info"
 }

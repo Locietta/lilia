@@ -1228,7 +1228,7 @@ def test_retag_pixel_budget(tmp_path):
             data = sse(
                 [
                     message_start(5),
-                    *text_block(0, "描述：猫摇头\n标签：摇头\n画风：真人\n适合：是"),
+                    *text_block(0, "描述：猫摇头\n标签：摇头\n适合：是"),
                     *message_end("end_turn", 10),
                 ]
             )
@@ -1280,9 +1280,6 @@ def test_retag_pixel_budget(tmp_path):
                 "VALUES ('synthetic', 'tiny.gif', 'image/gif', ?, 'registered', 0, 0)",
                 (len(gif) * 2 - 20,),
             )
-            db.execute(
-                "UPDATE stickers SET description = 'human', tags = 'human', modified_by = 'USER'"
-            )
         for budget, calls in [("1", 0), ("2", 1), (None, 2)]:
             options = [] if budget is None else ["--max-pixels", budget]
             result = subprocess.run(
@@ -1296,13 +1293,6 @@ def test_retag_pixel_budget(tmp_path):
             assert (
                 b"tagged 0 of 1" if budget == "1" else b"tagged 1 of 1"
             ) in result.stdout
-            if budget != "1":
-                assert b"1 would wait for popularity" in result.stdout
-                assert "style 真人: 1".encode() in result.stdout
-                with sqlite3.connect(database) as db:
-                    assert db.execute(
-                        "SELECT description, tags, style, status FROM stickers"
-                    ).fetchone() == ("human", "human", "真人", "registered")
         for request in requests:
             assert (
                 request["messages"][0]["content"][0]["source"]["media_type"]

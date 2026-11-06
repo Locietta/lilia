@@ -28,8 +28,7 @@ namespace lilia::sticker {
 // Sticker learning, after MaiBot's emoji system: stickers posted in any group
 // the account is in are downloaded, deduplicated by content hash and counted;
 // a vision model describes and tags each (within an hourly budget) and
-// judges whether it is fit to send. Preferred styles register immediately; other
-// styles need repeated sightings. There is
+// judges whether it is fit to send. Every fit sticker is a candidate; there is
 // no capped pool and no heat-based turnover. What a sticker is used for is learned
 // from the chats it turns up in (sticker/usage.h): the lines around each
 // sighting are kept as an anonymised snippet, like jargon evidence, and the
@@ -39,16 +38,12 @@ namespace lilia::sticker {
 struct Tagged {
     std::string description;
     std::string tags; ///< "无语、震惊"
-    std::string style;
     bool usable = false;
 };
 
-/// Reads 描述/标签/适合 and optional 画风; nullopt when it does not
+/// Reads the three-line "描述/标签/适合" answer; nullopt when it does not
 /// follow the format.
 std::optional<Tagged> parse_tagging(std::string_view answer);
-
-/// Learning verdict shared by automatic tagging and retag diagnostics.
-std::string_view learning_status(const Tagged &tagged, i64 seen, const StickerConfig &config);
 
 /// Download URLs of the sticker segments (emoji-panel images and market faces).
 std::vector<std::string> sticker_urls(const onebot::Message &message);
@@ -120,7 +115,7 @@ struct Collector {
                                                   u64 max_pixels = image::default_max_pixels);
 
     /// Describes and tags `sticker` within the hourly and background budgets,
-    /// then applies the fitness, style and popularity gate.
+    /// then registers it when it is fit to send.
     lighter::Task<> tag(store::Sticker sticker, std::string bytes, std::string context);
 
     /// Reads a sticker's bytes from the data directory.

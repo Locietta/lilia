@@ -173,8 +173,7 @@ struct Store {
     Result<Sticker> sticker_seen(i64 id, i64 time);
     /// Machine tags and the status; the tags and description of a sticker a
     /// person or the chat model edited stay as they are.
-    Result<void> describe_sticker(i64 id, std::string_view description, std::string_view tags, std::string_view status,
-                                  std::string_view style = "");
+    Result<void> describe_sticker(i64 id, std::string_view description, std::string_view tags, std::string_view status);
     /// The chat model's correction of the description, tags and usage; resets
     /// the evidence window for additive learning.
     Result<void> edit_sticker_model(i64 id, std::string_view tags, std::string_view usage, std::string_view description);

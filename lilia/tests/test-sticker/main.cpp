@@ -1,6 +1,4 @@
 #include <cstdio>
-#include <chrono>
-#include <format>
 #include <cstdlib>
 #include <map>
 #include <memory>
@@ -11,9 +9,6 @@
 #include <vector>
 
 #include <lighter/async/io/loop.h>
-#include <lighter/async/runtime/task_group.h>
-#include <lighter/async/io/stream.h>
-#include <fstream>
 
 #include <lilia/archive/archiver.h>
 #include <lilia/net/codec.h>
@@ -281,68 +276,6 @@ lighter::Task<> test_sightings() {
             "end-to-end inference strictly excludes pre-correction evidence");
 }
 
-lighter::Task<> test_learning() {
-    auto db = store::Store::open_memory();
-    require(db.has_value(), "open");
-    StickerConfig config{.enabled = true};
-    const auto dir = std::filesystem::temp_directory_path() /
-                     ("lilia-sticker-" + net::sha1_hex(std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())));
-    std::filesystem::create_directories(dir);
-    sticker::Collector collector(config, dir, *db, [](lighter::Task<>) {});
-    auto state = std::make_shared<test::FakeProvider::State>();
-    std::string answer = "描述：猫摇头\n标签：摇头\n画风：真人\n适合：是";
-    state->answer = [&answer](const provider::History &, const std::vector<provider::ToolDefinition> &) {
-        return std::optional<std::vector<provider::OutputItem>>{{test::text_answer(answer)}};
-    };
-    collector.vision = test::fake_provider(state);
-    const auto bytes = *net::base64_decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==");
-    auto id = db->add_sticker({.sha1 = net::sha1_hex(bytes), .path = "test.gif", .media_type = "image/gif"});
-    require(id.has_value(), "insert");
-    {
-        std::ofstream file(dir / "test.gif", std::ios::binary);
-        file << bytes;
-    }
-    co_await collector.tag(**db->sticker_by_id(*id), bytes, "");
-    auto pending = **db->sticker_by_id(*id);
-    require(pending.status == "pending" && pending.style == "真人" && !pending.description.empty() && pending.tags == "摇头" &&
-                std::filesystem::exists(dir / "test.gif"),
-            "unpopular usable sticker keeps metadata and file");
-    const auto calls = state->requests.size();
-    auto listener = lighter::Tcp::listen("127.0.0.1", 0, {}, lighter::EventLoop::current());
-    require(listener.has_value(), "listen");
-    auto port = lighter::Tcp::local_port(*listener);
-    require(port.has_value(), "port");
-    auto serve = [&]() -> lighter::Task<> {
-        for (int i = 0; i < 2; ++i) {
-            auto accepted = co_await listener->accept();
-            require(accepted.has_value(), "accept");
-            auto connection = *std::move(accepted);
-            std::string request;
-            while (!request.contains("\r\n\r\n")) {
-                auto chunk = co_await connection.read();
-                require(chunk.has_value() && !chunk->empty(), "read headers");
-                request += *chunk;
-            }
-            const auto response = std::format("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", bytes.size(), bytes);
-            require((co_await connection.write(std::span<const char>(response.data(), response.size()))).has_value(), "respond");
-        }
-    };
-    lighter::TaskGroup tasks(lighter::EventLoop::current());
-    tasks.spawn(serve());
-    const auto url = std::format("http://127.0.0.1:{}/sticker", *port);
-    co_await collector.collect(url, "");
-    require((**db->sticker_by_id(*id)).status == "pending", "second sighting still waits");
-    co_await collector.collect(url, "");
-    co_await tasks.join();
-    auto promoted = **db->sticker_by_id(*id);
-    require(promoted.status == "registered" && promoted.seen == 3 && state->requests.size() == calls && promoted.style == "真人",
-            "updated third sighting promotes without vision");
-    answer = "描述：黄脸\n标签：笑\n画风：黄豆\n适合：否";
-    co_await collector.tag(promoted, bytes, "");
-    require((**db->sticker_by_id(*id)).status == "rejected" && !std::filesystem::exists(dir / "test.gif"), "unfit deletes file");
-    std::filesystem::remove(dir);
-}
-
 lighter::Task<> test_describe() {
     auto db = store::Store::open_memory();
     require(db.has_value(), "open");
@@ -351,8 +284,7 @@ lighter::Task<> test_describe() {
     collector.now = [] { return i64{1'000}; };
     auto state = std::make_shared<test::FakeProvider::State>();
     state->answer = [](const provider::History &, const std::vector<provider::ToolDefinition> &) {
-        return std::optional<std::vector<provider::OutputItem>>{
-            {test::text_answer("描述：一只猫在摇头\n标签：摇头、拒绝\n画风：可爱\n适合：是")}};
+        return std::optional<std::vector<provider::OutputItem>>{{test::text_answer("描述：一只猫在摇头\n标签：摇头、拒绝\n适合：是")}};
     };
     collector.vision = test::fake_provider(state);
     const auto gif = *net::base64_decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==");
@@ -382,8 +314,7 @@ lighter::Task<> test_describe() {
     require(person_edit(*db, *id, "人工标签", "人工描述"), "edit");
     co_await collector.tag(**db->sticker_by_id(*id), gif, "");
     auto edited = **db->sticker_by_id(*id);
-    require(edited.tags == "人工标签" && edited.description == "人工描述" && edited.status == "registered" && edited.style == "可爱" &&
-                edited.modified_by == "USER",
+    require(edited.tags == "人工标签" && edited.description == "人工描述" && edited.status == "registered" && edited.modified_by == "USER",
             "machine tagging keeps a person's edit but moves the status");
     const auto calls = state->requests.size();
     collector.background_budget = 1;
@@ -398,25 +329,6 @@ void test_parse_tagging() {
             "three lines, full-width colons");
     tagged = sticker::parse_tagging("  描述: 聊天记录截图\n标签: 截图\n适合: 否  ");
     require(tagged && !tagged->usable && tagged->description == "聊天记录截图", "ASCII colons and a refusal");
-    require(tagged->style.empty(), "legacy prompt has no style");
-    for (const auto style : {"动漫", "可爱", "黄豆", "熊猫头", "真人", "其他", "unknown"}) {
-        tagged = sticker::parse_tagging(std::string("描述：猫\n标签：摇头\n画风：") + style + "\n适合：是");
-        require(tagged && tagged->style == (std::string_view(style) == "unknown" ? "" : style), "known styles only");
-    }
-    StickerConfig config;
-    for (const auto style : {"动漫", "可爱", "黄豆", "熊猫头", "真人", "其他", ""}) {
-        sticker::Tagged answer{.style = style, .usable = true};
-        const bool preferred = std::string_view(style) == "动漫" || std::string_view(style) == "可爱";
-        require(sticker::learning_status(answer, 1, config) == (preferred ? "registered" : "pending"), "style gate");
-        require(sticker::learning_status(answer, 3, config) == "registered", "popular styles register");
-        answer.usable = false;
-        require(sticker::learning_status(answer, 100, config) == "rejected", "unfit always rejected");
-    }
-    config.preferred_styles = {"真人"};
-    config.other_style_min_seen = 5;
-    require(sticker::learning_status({.style = "真人", .usable = true}, 1, config) == "registered" &&
-                sticker::learning_status({.style = "动漫", .usable = true}, 4, config) == "pending",
-            "custom gate");
     require(!sticker::parse_tagging("这是一张猫的表情包"), "free text is no answer");
     require(!sticker::parse_tagging("描述：\n标签：无\n适合：是"), "an empty description is no answer");
 }
@@ -535,11 +447,10 @@ void test_store_and_pool() {
     require(edited.tags_by == "MODEL" && edited.modified_by == "MODEL" && edited.usage.find("犯蠢") != std::string::npos &&
                 edited.description == "一只猫摇头",
             "model-edited fields are kept");
-    require(db->describe_sticker(ids["h1"], "机器描述", "机器标签", "registered", "动漫").has_value(), "machine tag");
+    require(db->describe_sticker(ids["h1"], "机器描述", "机器标签", "registered").has_value(), "machine tag");
     require(db->set_sticker_usage(ids["h1"], "自动用法", "自动标签", 10).has_value(), "machine usage");
     edited = **db->sticker_by_hash("h1");
-    require(edited.tags == "人工标签、无语" && edited.usage.find("犯蠢") != std::string::npos && edited.description == "一只猫摇头" &&
-                edited.style == "动漫",
+    require(edited.tags == "人工标签、无语" && edited.usage.find("犯蠢") != std::string::npos && edited.description == "一只猫摇头",
             "machine tagging and usage do not overwrite the model's correction");
 
     require(db->set_sticker_usage(ids["h1"], "新场景", "新标签", 24).has_value(), "evolve corrected prior");
@@ -728,10 +639,6 @@ int main() {
         lighter::EventLoop loop;
         test_usage_helpers();
         test_usage_store();
-        auto learning = test_learning();
-        loop.schedule(learning);
-        loop.run();
-        std::ignore = learning.value();
         auto task = test_describe();
         loop.schedule(task);
         loop.run();

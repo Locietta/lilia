@@ -88,18 +88,7 @@ std::optional<Tagged> parse_tagging(std::string_view answer) {
     const auto tags = line_value(answer, "标签");
     const auto usable = line_value(answer, "适合");
     if (!description || !tags || !usable || description->empty()) return std::nullopt;
-    const auto style = line_value(answer, "画风").value_or("");
-    constexpr std::array<std::string_view, 6> k_styles{"动漫", "可爱", "黄豆", "熊猫头", "真人", "其他"};
-    return Tagged{.description = *description,
-                  .tags = *tags,
-                  .style = std::ranges::contains(k_styles, style) ? style : "",
-                  .usable = usable->starts_with("是")};
-}
-
-std::string_view learning_status(const Tagged &tagged, i64 seen, const StickerConfig &config) {
-    if (!tagged.usable) return "rejected";
-    if (std::ranges::contains(config.preferred_styles, tagged.style) || seen >= config.other_style_min_seen) return "registered";
-    return "pending";
+    return Tagged{.description = *description, .tags = *tags, .usable = usable->starts_with("是")};
 }
 
 std::vector<std::string> sticker_urls(const onebot::Message &message) {
@@ -417,17 +406,8 @@ Task<> Collector::collect(std::string url, std::string context, std::shared_ptr<
     if (*known) {
         auto sticker = **known;
         if (found) *found = sticker.id;
-        auto seen = store.sticker_seen(sticker.id, now());
-        if (seen.has_error()) co_return;
-        sticker = *std::move(seen);
-        if (sticker.status == "pending") {
-            if (sticker.description.empty()) {
-                co_await tag(std::move(sticker), std::move(bytes), std::move(context));
-            } else if (sticker.seen >= config.other_style_min_seen) {
-                if (store.describe_sticker(sticker.id, sticker.description, sticker.tags, "registered", sticker.style).has_value())
-                    log::info("sticker: promoted s{}", sticker.id);
-            }
-        }
+        if (auto seen = store.sticker_seen(sticker.id, now()); seen.has_value()) sticker = *std::move(seen);
+        if (sticker.status == "pending") co_await tag(std::move(sticker), std::move(bytes), std::move(context));
         co_return;
     }
 
@@ -496,10 +476,9 @@ Task<> Collector::tag(store::Sticker sticker, std::string bytes, std::string con
     if (!tagged) co_return;
     sticker.description = tagged->description;
     sticker.tags = tagged->tags;
-    sticker.style = tagged->style;
-    sticker.status = learning_status(*tagged, sticker.seen, config);
-    if (store.describe_sticker(sticker.id, sticker.description, sticker.tags, sticker.status, sticker.style).has_error()) co_return;
-    log::info("sticker: {} s{}", sticker.status, sticker.id);
+    sticker.status = tagged->usable ? "registered" : "rejected";
+    std::ignore = store.describe_sticker(sticker.id, sticker.description, sticker.tags, sticker.status);
+    log::info("sticker: {} [{}] {}", sticker.status == "rejected" ? "rejected" : "tagged", sticker.tags, sticker.description);
     if (!tagged->usable) {
         // Kept as a row (so it is not tagged again), but the image goes.
         std::error_code ec;
