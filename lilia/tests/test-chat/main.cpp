@@ -602,7 +602,8 @@ void test_planner() {
         require(self.has_value() && self->self_target && self->target == 0, "self lookup needs no message row");
     }
     const auto reply = plan_of(tool_call("reply", R"({"target":"#105 c: 哪部","quote":true,"style":"normal","text":"说是哪部"})"), rows);
-    require(reply.reply && reply.target == 1050 && reply.quote && reply.style == chat::ReplyStyle::NORMAL && reply.text == "说是哪部",
+    require(reply.reply && reply.target == 1050 && reply.quote && reply.style == chat::ReplyStyle::NORMAL &&
+                reply.messages == std::vector<std::string>{"说是哪部"},
             "reply arguments are read; a target with trailing text still parses");
     const auto silent = plan_of(tool_call("stay_silent", R"({"reason":"和她无关"})"), rows);
     require(!silent.reply && silent.reason == "和她无关", "stay_silent carries its reason");
@@ -693,8 +694,14 @@ void test_planner() {
                       {.name = "mcp__s__lookup", .description = "same", .raw_schema = large_schema}});
     exact_definition({{.name = "mcp__s__lookup", .description = "same", .raw_schema = large_schema},
                       {.name = "mcp__s__lookup_extra", .description = "same", .raw_schema = large_schema}});
+    const auto reply_tool = chat::turn_tools({}).front();
+    const auto &message_schema = reply_tool.raw_schema->get_object().at("properties").get_object().at("messages").get_object();
+    require(message_schema.at("minItems").get_number() == 1 && message_schema.at("maxItems").get_number() == 3 &&
+                message_schema.at("items").get_object().at("type").get_string() == "string",
+            "reply schema requires one to three string bubbles");
     const auto reply_schema = [](const chat::TurnToolSet &set) { return chat::turn_tools(set).front().input_schema.required; };
-    require(std::ranges::contains(reply_schema({}), std::string("text")) && !std::ranges::contains(reply_schema({}), std::string("intent")),
+    require(std::ranges::contains(reply_schema({}), std::string("messages")) &&
+                !std::ranges::contains(reply_schema({}), std::string("intent")),
             "a planner that writes gives the text, else an intent");
     auto notice_line = stored(-5, t, std::string(chat::k_notice_sender), "小明戳了戳闭锁");
     notice_line.sender_id = 0;
@@ -704,9 +711,13 @@ void test_planner() {
     require(chat::is_notice(reminder_line) && chat::render_line(reminder_line, 480) == "[21:05] （提醒）她 20:55 定的提醒到了：喊大家",
             "reminder lines are notices of their own kind");
 
+    const auto multi = plan_of(tool_call("reply", R"({"target":"#105","messages":[" 一 "," ","二","丢掉"]})"), rows);
+    require(multi.messages == std::vector<std::string>{"一", "二"}, "trim blanks and keep only first three entries");
+    require(plan_of(tool_call("reply", R"({"target":"#105","messages":[],"text":"legacy"})"), rows).messages.empty(),
+            "legacy text cannot override messages");
     // Her text, and reminders.
     const auto written = plan_of(tool_call("reply", R"({"target":"#105","style":"short","to_her":"called","text":" 在的 "})"), rows);
-    require(written.reply && written.text == "在的", "the text she says is read, trimmed");
+    require(written.reply && written.messages == std::vector<std::string>{"在的"}, "the text she says is read, trimmed");
     const auto reminder = chat::parse_call(tool_call("set_reminder", R"({"minutes":10,"note":"喊大家上线"})").call, rows);
     require(reminder && reminder->minutes == 10 && reminder->note == "喊大家上线", "a reminder in minutes, with what for");
     require(chat::parse_call(tool_call("set_reminder", R"({"minutes":"30分钟","note":"x"})").call, rows)->minutes == 30,
@@ -780,24 +791,6 @@ void test_bot_reference() {
             "the planner history opens with the shared place: " + text_part(planner[1].parts[0]).text);
 }
 
-std::vector<std::string> texts(const std::vector<chat::Segment> &segments) {
-    std::vector<std::string> out;
-    for (const auto &segment : segments) out.push_back(segment.text);
-    return out;
-}
-
-/// The splitter's own pieces: merging only joins neighbours, so across seeds
-/// the longest result is the split before merging.
-std::vector<std::string> pieces_of(std::string_view text) {
-    std::vector<std::string> finest;
-    for (unsigned seed = 0; seed < 64; ++seed) {
-        std::mt19937 rng(seed);
-        const auto segments = chat::split_segments(text, rng);
-        if (segments.size() > finest.size()) finest = texts(segments);
-    }
-    return finest;
-}
-
 void test_typing_clock() {
     using namespace std::chrono;
     auto clock = steady_clock::time_point{};
@@ -808,54 +801,17 @@ void test_typing_clock() {
 }
 
 void test_bubbles() {
-    using chat::Segment;
-    require(pieces_of("好耶。\n我也在追") == std::vector<std::string>({"好耶", "我也在追"}), "marks split and are dropped");
-    require(pieces_of("骂的又不是你，圈内撕版权和抢饭碗呗，个人小项目拿它当草稿参考又没啥") ==
-                std::vector<std::string>({"骂的又不是你", "圈内撕版权和抢饭碗呗", "个人小项目拿它当草稿参考又没啥"}),
-            "commas split");
-    require(pieces_of("独立游戏小成本用 AI 出图挺好的，真不用太在意那些骂声") ==
-                std::vector<std::string>({"独立游戏小成本用 AI 出图挺好的", "真不用太在意那些骂声"}),
-            "a space next to a Latin word does not split (MaiBot splits here)");
-    require(pieces_of("工具就是工具 拿来提高效率没问题") == std::vector<std::string>({"工具就是工具", "拿来提高效率没问题"}),
-            "a space between Chinese clauses splits");
-    require(pieces_of("他说：\"别急，等会儿\"然后就走了").size() == 1, "not inside quotes");
-    require(pieces_of("时间是10:30, 别迟到") == std::vector<std::string>({"时间是10:30", "别迟到"}), "colons");
-    require(pieces_of("记得带：充电器，伞") == std::vector<std::string>({"记得带：充电器", "伞"}), "not right after a colon");
-    require(pieces_of("use godot for a small demo").size() == 1, "English stays whole");
-    require(pieces_of("这个 - 那个 好吧") == std::vector<std::string>({"这个 - 那个", "好吧"}), "not beside a dash");
-    require(pieces_of("“一，二”三，四").size() == 1, "a curly quote never closes (as in MaiBot)");
-    require(pieces_of("  \n ").empty() && pieces_of("好").size() == 1, "blank text; short text stays whole");
-
-    // Merging only joins neighbours back together, with a space for the mark.
-    bool merged_some = false;
-    for (unsigned seed = 0; seed < 50; ++seed) {
-        std::mt19937 rng(seed);
-        const auto merged = chat::split_segments("骂的又不是你，圈内撕版权和抢饭碗呗，个人小项目拿它当草稿参考又没啥", rng);
-        std::string joined;
-        for (const auto &segment : merged) joined += segment.text + (segment.separator.empty() ? "" : " ");
-        require(joined == "骂的又不是你 圈内撕版权和抢饭碗呗 个人小项目拿它当草稿参考又没啥" && !merged.empty() && merged.size() <= 3,
-                "merging keeps the text: " + joined);
-        merged_some = merged_some || merged.size() < 3;
-    }
-    require(merged_some, "pieces do merge sometimes");
-
-    const std::vector<Segment> six{{"一", "，"}, {"二", "，"}, {"三", "，"}, {"四", "，"}, {"五", "，"}, {"六", ""}};
-    require(texts(chat::pack_segments(six, 3)) == std::vector<std::string>({"一 二", "三 四", "五 六"}), "packed evenly, spaces between");
-    auto corrected = six;
-    corrected[5].quote_previous = true;
-    const auto packed = chat::pack_segments(corrected, 3);
-    require(texts(packed) == std::vector<std::string>({"一 二", "三 四 五", "六"}) && packed[2].quote_previous,
-            "a correction keeps its own message");
     require(chat::tighten_spacing("啥情况 PK 输了？用 C++ 写") == "啥情况PK输了？用C++写" &&
                 chat::tighten_spacing("use godot 吧") == "use godot吧" && chat::tighten_spacing("还没玩 最近在追番") == "还没玩 最近在追番",
             "no spaces around English words; spaces between Chinese clauses stay");
-    require(chat::pack_segments(six, 8).size() == 6, "few enough: unchanged");
-    require(chat::whole_message(" 第一段很长，很长很长很长很长很长很长很长。\n\n第二段 \n") ==
-                std::vector<std::string>({"第一段很长，很长很长很长很长很长很长很长。\n第二段"}),
-            "a long reply stays one message with its lines");
-    require(chat::whole_message(" \n ").empty(), "nothing to send");
     require(chat::first_lines("一\n\n 二 \n三", 2) == "一\n二", "first lines, blanks skipped");
 
+    require(chat::fit_budget("这集作画不错，打戏很顶，剧情也推进了，下周还看", 12) == "这集作画不错，打戏很顶",
+            "comma paragraph obeys budget");
+    require(chat::fit_budget("abcdef", 3) == "abc" && chat::fit_budget("没有分隔符也不能超长", 3) == "没有分",
+            "hard UTF-8 boundary fallback");
+    require(chat::fit_budget("hello world again", 12) == "hello world", "last space within budget");
+    require(chat::fit_budget("abc", 0).empty(), "zero budget sends nothing");
     require(chat::fit_length("短的就不动", 30) == "短的就不动", "short text is untouched");
     require(chat::fit_length("这集作画不错，打戏很顶。剧情也推进了！下周还看", 20) == "这集作画不错，打戏很顶。剧情也推进了！",
             "whole sentences that fit are kept");
@@ -924,7 +880,9 @@ void test_typos() {
     require(changed > 0, "typos happen at error rate 1");
     lilia::TypoConfig never{.error_rate = 0.0, .word_replace_rate = 0.0};
     std::mt19937 rng(1);
-    require(chat::add_typos({{"我来做饭", "，"}}, never, rng) == std::vector<chat::Segment>({{"我来做饭", "，"}}), "no typos at rate 0");
+    require(chat::add_typos({{"我来做饭", "，"}}, never, rng) ==
+                std::vector<chat::Segment>({{.text = "我来做饭", .separator = "，", .clean_text = "我来做饭"}}),
+            "no typos at rate 0");
     lilia::TypoConfig off{.enabled = false, .error_rate = 1.0};
     require(chat::add_typos({{"我来做饭", ""}}, off, rng).front().text == "我来做饭", "disabled");
     bool quoted = false;

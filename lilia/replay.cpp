@@ -445,7 +445,7 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
         } else {
             // Notices (a poke, a reminder) have negative ids.
             print(std::format("        · 回复 {}（{}{}）：{}", plan.target < 0 ? std::string("通知") : std::to_string(plan.target),
-                              style_name(plan.style), plan.quote ? "，引用" : "", plan.text));
+                              style_name(plan.style), plan.quote ? "，引用" : "", glz::write_json(plan.messages).value_or("[]")));
         }
     };
 
@@ -538,9 +538,10 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
             co_return ++next_id;
         };
         responder.observer = [&outcome](const store::ChatKey &, const chat::Plan &plan, const std::vector<std::string> &) {
-            outcome.decisions.push_back(plan.wait > 0 ? std::format("wait {}: {}", plan.wait, plan.reason) :
-                                        plan.reply    ? std::format("reply {}: {}", plan.target, plan.text) :
-                                                        std::format("end: {}", plan.reason));
+            outcome.decisions.push_back(
+                plan.wait > 0 ? std::format("wait {}: {}", plan.wait, plan.reason) :
+                plan.reply    ? std::format("reply {}: {}", plan.target, glz::write_json(plan.messages).value_or("[]")) :
+                                std::format("end: {}", plan.reason));
         };
         responder.pause = [&sim](const store::ChatKey &, i64 seconds) -> Task<> {
             sim += seconds;

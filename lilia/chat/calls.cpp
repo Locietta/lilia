@@ -1,5 +1,6 @@
 #include <lilia/chat/detail/responder.h>
 
+#include <algorithm>
 #include <chrono>
 #include <format>
 
@@ -58,10 +59,16 @@ Task<std::optional<i64>> send_message(Responder *r, const store::ChatKey &chat, 
     co_return sent->message_id;
 }
 
-Task<std::optional<i64>> send_and_record(Responder *r, const store::ChatKey &chat, onebot::Message message, std::string text) {
-    auto segments_json = glz::write_json(message).value_or("[]");
+Task<std::optional<i64>> send_and_record(Responder *r, const store::ChatKey &chat, onebot::Message message, std::string text,
+                                         bool clean_segments) {
+    auto recorded = message;
+    if (clean_segments) {
+        std::erase_if(recorded, [](const auto &segment) { return segment.type == "text"; });
+        recorded.push_back(onebot::text_segment(text));
+    }
+    auto segments_json = glz::write_json(recorded).value_or("[]");
     if (text.empty()) text = onebot::render_plain(message);
-    auto plain = onebot::text_only(message);
+    auto plain = onebot::text_only(recorded);
     const auto id = co_await send_message(r, chat, std::move(message));
     if (!id) co_return std::nullopt;
     auto stored = r->store.add_message({

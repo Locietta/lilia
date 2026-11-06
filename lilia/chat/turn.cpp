@@ -378,7 +378,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             co_return Delivered{.refused = "那条消息已经被撤回了，没有回。"};
         }
         log::info("{} replies to {} ({}, to her {}, quote {}): {}", describe(chat), plan.target, style_name(plan.style),
-                  plan.to_her.empty() ? "?" : plan.to_her, plan.quote, plan.text);
+                  plan.to_her.empty() ? "?" : plan.to_her, plan.quote, glz::write_json(plan.messages).value_or("[]"));
         co_return co_await deliver(this, chat, plan, rows, *target, info, model_started);
     };
 
@@ -506,6 +506,9 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             auto what = string_field(active->input, "feeling");
             if (what.empty()) what = string_field(active->input, "query");
             if (what.empty()) what = string_field(active->input, "sticker");
+            if (what.empty() && parsed) {
+                for (const auto &message : parsed->messages) what += (what.empty() ? "" : " ") + message;
+            }
             if (what.empty()) what = string_field(active->input, "text");
             if (what.empty()) what = string_field(active->input, "note");
             if (what.empty()) what = string_field(active->input, "reminder");
@@ -552,13 +555,13 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         auto forced =
             render_session(prompt, info, rows, state.records, notes, edges_of(rows), memory ? memory->earlier(chat) : std::string(),
                            pictures_of(store, config.data_dir, rows, picture_cache));
-        provider::append_user(forced, std::format("这次必须回复 #{}，请调用 reply 并填写 text。", row_of(newest)));
+        provider::append_user(forced, std::format("这次必须回复 #{}，请调用 reply 并填写 messages。", row_of(newest)));
         const auto reply_tools = std::vector<provider::ToolDefinition>{tools.front()};
         if (auto answer = co_await call_chat(this, "planner", chat, forced, reply_tools)) {
             for (const auto &item : *answer) {
                 const auto *call = std::get_if<provider::ToolCallItem>(&item);
                 if (!call || call->call.name != "reply") continue;
-                if (auto plan = parse_call(call->call, rows); plan && !plan->text.empty()) {
+                if (auto plan = parse_call(call->call, rows); plan && !plan->messages.empty()) {
                     if ((co_await reply_to(*plan)).sent) ++replies;
                     break;
                 }

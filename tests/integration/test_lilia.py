@@ -246,7 +246,7 @@ def planner_answer(body):
                 "quote": False,
                 "style": "short",
                 "search": False,
-                "text": "fake reply",
+                "messages": ["fake reply"],
             },
         )
     return sse(

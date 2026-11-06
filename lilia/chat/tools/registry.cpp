@@ -235,15 +235,25 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
     {
         tools.push_back({
             .name = "reply",
-            .description = "让她说话，回应其中一条消息：text 是她要发的话",
-            .input_schema = {.properties = {{"target", property("string", "要回应的消息编号，例如 \"#18345\"")},
-                                            {"to_her", property("string", "那条消息是不是在对她说：called | likely | group | unsure | no")},
-                                            {"quote", property("boolean", "是否引用那条消息")},
-                                            {"at", property("boolean", "是否 @ 对方（群聊中有效）")},
-                                            {"style", property("string", "short | normal | long")},
-                                            {"text", property("string", "她要发的话，原样发出去")}},
-                             .required = {"target", "to_her", "style", "text"}},
+            .description = "让她说话，回应其中一条消息：messages 每项是她按一次发送的 QQ 气泡，通常只发一条",
+            .input_schema =
+                {.properties = {{"target", property("string", "要回应的消息编号，例如 \"#18345\"")},
+                                {"to_her", property("string", "那条消息是不是在对她说：called | likely | group | unsure | no")},
+                                {"quote", property("boolean", "是否引用那条消息")},
+                                {"at", property("boolean", "是否 @ 对方（群聊中有效）")},
+                                {"style", property("string", "short：一个气泡，几个词到一句短话，闲聊默认；normal：最多三个短气泡；long：一"
+                                                             "个长气泡，认真回答、解释或长段子。to_her 为 group/no/unsure 时只发 short")},
+                                {"messages",
+                                 {.type = "array",
+                                  .description = "1-3 条字符串，每项是一个 QQ 气泡；通常只发一条",
+                                  .items = glz::read_json<glz::generic>(R"({"type":"string"})").value()}}},
+                 .required = {"target", "to_her", "style", "messages"}},
         });
+        auto schema = glz::read_json<glz::generic>(glz::write_json(tools.back().input_schema).value()).value();
+        auto &messages = schema.get_object().at("properties").get_object().at("messages").get_object();
+        messages["minItems"] = 1;
+        messages["maxItems"] = 3;
+        tools.back().raw_schema = std::move(schema);
     }
     if (set.scripts) {
         tools.push_back({
@@ -714,6 +724,21 @@ std::expected<Plan, std::string> parse_call(const provider::ToolCall &call, cons
 
     const auto *target = find_target(string_field(input, "target"), rows);
     if (!target) return no_target();
+    std::vector<std::string> messages;
+    if (const auto *value = field(input, "messages"); value) {
+        if (value->is_array()) {
+            const auto &items = value->get_array();
+            if (items.size() > 3) log::warn("reply messages exceeds three entries; keeping the first three");
+            for (usize i = 0; i < std::min<usize>(3, items.size()); ++i) {
+                if (items[i].is_string()) {
+                    auto text = trim(items[i].get_string());
+                    if (!text.empty()) messages.emplace_back(text);
+                }
+            }
+        }
+    } else if (auto text = string_field(input, "text"); !trim(text).empty()) {
+        messages.emplace_back(trim(text));
+    }
     const auto style = string_field(input, "style");
     auto to_her = std::string(trim(string_field(input, "to_her")));
     if (to_her != "called" && to_her != "likely" && to_her != "group" && to_her != "unsure" && to_her != "no") to_her.clear();
@@ -726,7 +751,7 @@ std::expected<Plan, std::string> parse_call(const provider::ToolCall &call, cons
         .style = style == "long"   ? ReplyStyle::LONG :
                  style == "normal" ? ReplyStyle::NORMAL :
                                      ReplyStyle::SHORT,
-        .text = std::string(trim(string_field(input, "text"))),
+        .messages = std::move(messages),
     };
 }
 
@@ -738,7 +763,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
         .name = "reply",
         .run = [&ctx](const provider::ToolCall &, Plan plan, i64 turn_id) -> Task<Step> {
             // A reply must contain the text to send.
-            if (plan.text.empty()) co_return Step{.receipt = "没有发：text 是空的，把她要说的话写进 text。"};
+            if (plan.messages.empty()) co_return Step{.receipt = "没有发：messages 是空的，把她要说的话写进 messages。"};
             const auto delivered = co_await ctx.reply_to(plan);
             if (!delivered.refused.empty()) co_return Step{.receipt = delivered.refused};
             if (!delivered.sent) co_return Step{.receipt = "没发出去。", .next = Next::END, .ended = "the reply failed"};

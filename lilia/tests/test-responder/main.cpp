@@ -1810,6 +1810,68 @@ Task<> test_search_history_images() {
     std::filesystem::remove_all(dir, ec);
 }
 
+Task<> test_reply_bubble_delivery() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    const auto target = store::StoredMessage{.chat = k_chat, .message_id = 1, .sender_id = 20001, .sender_name = "小明", .text = "在吗"};
+    const chat::ChatInfo info{.chat = k_chat, .name = "莉莉娅", .self_name = "lilia"};
+    h.config.chat.short_reply_chars = 6;
+    h.config.chat.normal_reply_chars = 12;
+    auto deliver = [&](chat::Plan plan) -> Task<chat::detail::Delivered> {
+        co_return co_await chat::detail::deliver(h.responder.get(), k_chat, std::move(plan), {target}, target, info,
+                                                 std::chrono::steady_clock::now());
+    };
+    auto result =
+        co_await deliver({.reply = true, .to_her = "called", .style = chat::ReplyStyle::NORMAL, .messages = {"在的", "我来做饭", "好"}});
+    require(h.sent == std::vector<std::string>{"在的", "我来做饭", "好"} && result.said == "在的 我来做饭 好",
+            "model bubble boundaries survive repair");
+    h.sent.clear();
+    result = co_await deliver(
+        {.reply = true, .to_her = "called", .style = chat::ReplyStyle::NORMAL, .messages = {"一二三四五六七八", "甲乙丙丁戊己庚"}});
+    require(h.sent == std::vector<std::string>{"一二三四五六七八", "甲乙丙丁"}, "normal budget is shared across bubbles");
+    for (const auto to_her : {"group", "no", "unsure"}) {
+        for (const auto style : {chat::ReplyStyle::NORMAL, chat::ReplyStyle::LONG}) {
+            h.sent.clear();
+            result = co_await deliver(
+                {.reply = true, .to_her = to_her, .style = style, .messages = {"今天很冷，出门穿厚点，再带把伞", "再说一句"}});
+            require(h.sent == std::vector<std::string>{"今天很冷"}, "unsolicited replies clamp to one short bubble at comma");
+        }
+    }
+    h.sent.clear();
+    result = co_await deliver({.reply = true, .style = chat::ReplyStyle::SHORT, .messages = {"（点头）", "在的", "多余"}});
+    require(h.sent == std::vector<std::string>{"在的"}, "empty repaired bubble dropped before short bubble count");
+    h.sent.clear();
+    result = co_await deliver({.reply = true, .messages = {"（点头）"}});
+    require(h.sent.empty() && !result.refused.empty(), "all empty bubbles ask model to retry");
+    h.sent.clear();
+    result = co_await deliver(
+        {.reply = true, .to_her = "called", .style = chat::ReplyStyle::LONG, .messages = {"认真解释（保留背景）", "多余气泡"}});
+    require(h.sent == std::vector<std::string>{"认真解释（保留背景）"}, "long keeps asides in one bubble");
+    h.config.chat.typos = {.enabled = true, .error_rate = 1.0, .tone_error_rate = 0.0, .word_replace_rate = 1.0};
+    bool saw_typo = false;
+    bool saw_correction = false;
+    for (unsigned seed = 0; seed < 64 && !(saw_typo && saw_correction); ++seed) {
+        h.responder->rng.seed(seed);
+        h.sent.clear();
+        const auto first_id = h.next_sent + 1;
+        result = co_await deliver({.reply = true, .to_her = "called", .messages = {"事实"}});
+        saw_typo |= h.sent.front() != "事实";
+        saw_correction |= h.sent.size() > 1;
+        const auto row = h.store.message(k_chat, first_id);
+        require(row && *row && (*row)->from_self && (*row)->text == "事实" && result.said == "事实",
+                "archive and receipt contain pre-typo text");
+        const auto segments = glz::read_json<onebot::Message>((*row)->segments_json);
+        require(segments && onebot::text_only(*segments) == "事实", "archived segments are clean too");
+        require(result.message_ids == std::vector<i64>{first_id}, "own-fact source IDs exclude corrections");
+        if (h.sent.size() > 1) {
+            const auto correction = h.store.message(k_chat, first_id + 1);
+            require(correction && !*correction, "correction is wire-only");
+        }
+    }
+    require(saw_typo && saw_correction, "deterministic seed sweep exercises typos and correction bubbles");
+    co_await tasks.join();
+}
+
 Task<> test_direct_reply() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
@@ -1819,9 +1881,9 @@ Task<> test_direct_reply() {
         const auto last = text_of(history.back());
         if (last.contains("她回复了")) return std::vector{test::tool_call("stay_silent", R"({"reason":"说完了"})")};
         const auto target = line_number(history, "在吗");
-        if (last.contains("text 是空的"))
+        if (last.contains("messages 是空的"))
             return std::vector{
-                test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","to_her":"called","text":"在的"})")};
+                test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","to_her":"called","messages":["在的"]})")};
         if (last.contains("什么都不剩"))
             return std::vector{test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","to_her":"called"})")};
         return std::vector{
@@ -1833,11 +1895,11 @@ Task<> test_direct_reply() {
     require(h.sent == std::vector<std::string>{"在的"} && h.helper->requests.empty(), "what the planner wrote goes out; no helper call");
     require(requests.size() == 4, "a text with nothing left and a missing one are sent back: " + std::to_string(requests.size()));
     const auto system = text_of(requests.front().front());
-    require(system.contains("就是莉莉娅") && system.contains("- text：") && system.contains("贴吧的回复风格") &&
+    require(system.contains("就是莉莉娅") && system.contains("- messages：") && system.contains("贴吧的回复风格") &&
                 !system.contains("不要替她写台词") && !system.contains("intent"),
             "it speaks as her, with the helper's voice");
     const auto &tools = h.model->tools.front();
-    require(std::ranges::contains(tools.front().input_schema.required, std::string("text")), "reply asks for the text");
+    require(std::ranges::contains(tools.front().input_schema.required, std::string("messages")), "reply asks for the bubbles");
     co_await tasks.join();
 }
 
@@ -2646,6 +2708,7 @@ int main() {
                            &test_search_history_images,
                            &test_recall_hint,
                            &test_rounds_survive_a_restart,
+                           &test_reply_bubble_delivery,
                            &test_direct_reply,
                            &test_reminders,
                            &test_self_state_snapshot,

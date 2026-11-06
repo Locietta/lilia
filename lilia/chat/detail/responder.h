@@ -38,7 +38,9 @@ lighter::Task<std::optional<i64>> send_message(Responder *r, const store::ChatKe
 
 /// Sends one message and records it as lilia's own (as `text` when given,
 /// else as rendered); its id, or nullopt when it could not be sent.
-lighter::Task<std::optional<i64>> send_and_record(Responder *r, const store::ChatKey &chat, onebot::Message message, std::string text = {});
+/// clean_segments archives text segments and learning context using `text` too.
+lighter::Task<std::optional<i64>> send_and_record(Responder *r, const store::ChatKey &chat, onebot::Message message, std::string text = {},
+                                                  bool clean_segments = false);
 
 /// One OneBot action through the live session; false when it is gone or the
 /// call failed.

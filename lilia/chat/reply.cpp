@@ -14,6 +14,7 @@
 #include <lilia/learn/frequency.h>
 #include <lilia/learn/learner.h>
 #include <lilia/log.h>
+#include <lilia/text.h>
 
 // One reply: send the model's text the way MaiBot sends it.
 
@@ -28,11 +29,6 @@ namespace {
 constexpr usize k_fallback_draw = 5;
 constexpr usize k_min_repeated = 10;
 constexpr double k_mmr_lambda = 0.85;
-
-/// MaiBot's response_splitter: more pieces than this go out as one message;
-/// the rest are packed into at most this many messages.
-constexpr usize k_max_pieces = 8;
-constexpr usize k_max_messages = 3;
 
 std::string speaker(const Responder *r, const store::StoredMessage &message) {
     if (message.from_self) return r->config.chat.name + "（她自己）";
@@ -135,6 +131,10 @@ Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vecto
                         store::StoredMessage target, ChatInfo info, std::chrono::steady_clock::time_point model_started) {
     const auto decided = model_started;
     const auto &settings = r->config.chat;
+    if (plan.style != ReplyStyle::SHORT && (plan.to_her == "group" || plan.to_her == "no" || plan.to_her == "unsure")) {
+        log::warn("{} reply style clamped to short for to_her={}", describe(chat), plan.to_her);
+        plan.style = ReplyStyle::SHORT;
+    }
     // Emoji go unless people use them (they show up in learned expressions).
     auto styles = r->store.expression_styles();
     const ReplyLimits limits{
@@ -152,45 +152,44 @@ Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vecto
         for (const auto kind : repaired.repairs) kinds += std::format("{}{}", kinds.empty() ? "" : ", ", kind);
         log::warn("{} {} output repaired ({}): {}", describe(chat), who, model, kinds);
     };
-    Repaired repaired;
-    if (!plan.text.empty()) {
-        // When delivery cleanup leaves nothing, ask her to write again.
-        repaired = repair_reply(plan.text, log_lines, info, settings.aliases, limits);
-        log_repairs(repaired, "model", r->config.model.model);
-        if (repaired.text.empty())
-            co_return Delivered{.refused = "这句话修完什么都不剩了（只剩名字、引号、括号或者表情），没有发；换个说法再写。"};
-    }
-    const auto &reply = repaired.text;
-
-    // Casual replies go out the way MaiBot sends them: split at punctuation,
-    // neighbours merged at random, a homophone typo now and then (sometimes
-    // corrected right after), at most three messages. A long reply is on
-    // purpose (an explanation, a copypasta): one message, untouched.
     std::vector<Segment> segments;
-    if (plan.style == ReplyStyle::LONG) {
-        if (auto clean = first_lines(reply, std::numeric_limits<usize>::max()); !clean.empty()) {
-            segments.push_back({.text = std::move(clean)});
+    usize remaining = limits.max_code_points;
+    usize remaining_bytes = limits.max_bytes;
+    const usize max_messages = plan.style == ReplyStyle::NORMAL ? 3 : 1;
+    if (plan.messages.size() > 3) log::warn("{} reply has more than three bubbles; extras dropped", describe(chat));
+    for (usize i = 0; i < std::min<usize>(3, plan.messages.size()); ++i) {
+        if (segments.size() >= max_messages || remaining == 0 || remaining_bytes == 0) break;
+        auto bubble_limits = limits;
+        bubble_limits.max_bytes = remaining_bytes;
+        bubble_limits.max_code_points = plan.style == ReplyStyle::LONG ? remaining : std::numeric_limits<usize>::max();
+        auto repaired = repair_reply(plan.messages[i], log_lines, info, settings.aliases, bubble_limits);
+        log_repairs(repaired, "model", r->config.model.model);
+        auto clean = first_lines(repaired.text, std::numeric_limits<usize>::max());
+        clean = bounded_utf8(clean, remaining_bytes);
+        if (plan.style != ReplyStyle::LONG) {
+            clean = tighten_spacing(clean);
+            auto fitted = fit_budget(clean, remaining);
+            if (fitted != clean) log::warn("{} reply bubble trimmed to remaining casual budget", describe(chat));
+            clean = std::move(fitted);
         }
-    } else {
-        // Every line, trimmed, blank ones dropped; no spaces around English
-        // words, which the split would take for breaks.
-        const auto casual = tighten_spacing(first_lines(reply, std::numeric_limits<usize>::max()));
-
+        if (clean.empty()) continue;
+        remaining -= std::min(remaining, count_code_points(clean));
+        remaining_bytes -= std::min(remaining_bytes, clean.size());
+        segments.push_back({.text = clean, .clean_text = clean});
+    }
+    if (segments.empty()) co_return Delivered{.refused = "这句话修完什么都不剩了（只剩名字、引号、括号或者表情），没有发；换个说法再写。"};
+    if (plan.style != ReplyStyle::LONG) {
         auto names = settings.aliases;
         names.push_back(settings.name);
         names.push_back(info.self_name);
         names.push_back(r->self.nickname);
         if (auto known = r->store.sender_names(chat); known.has_value()) names.insert(names.end(), known->begin(), known->end());
         for (const auto &line : log_lines) names.push_back(line.sender_name);
-        segments = add_typos(split_segments(casual, r->rng), settings.typos, r->rng, names);
-        if (segments.size() > k_max_pieces) {
-            segments.clear();
-            for (auto &whole : whole_message(casual)) segments.push_back({.text = std::move(whole)});
-        }
-        segments = pack_segments(std::move(segments), k_max_messages);
+        segments = add_typos(std::move(segments), settings.typos, r->rng, names);
     }
     std::vector<std::string> bubbles;
-    for (const auto &segment : segments) bubbles.push_back(segment.text);
+    for (const auto &segment : segments)
+        if (!segment.clean_text.empty()) bubbles.push_back(segment.clean_text);
     if (bubbles.empty()) {
         log::warn("model returned an empty reply for {}", describe(chat));
         co_return Delivered{};
@@ -221,19 +220,26 @@ Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vecto
             if (!text.starts_with(' ')) text = " " + text;
         }
         message.push_back(onebot::text_segment(std::move(text)));
-        sent_id = co_await send_and_record(r, chat, std::move(message));
+        // Correction bubbles are wire-only: the original is already archived cleanly.
+        if (segments[i].clean_text.empty()) {
+            sent_id = co_await send_message(r, chat, std::move(message));
+        } else {
+            sent_id = co_await send_and_record(r, chat, std::move(message), segments[i].clean_text, true);
+        }
         if (!sent_id) break;
         if (i == 0) {
             log::info("{} first message out {} ms after the decision", describe(chat),
                       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - decided).count());
         }
-        own.push_back({.chat = chat, .message_id = *sent_id, .time = r->now(), .text = segments[i].text, .from_self = true});
+        if (!segments[i].clean_text.empty())
+            own.push_back({.chat = chat, .message_id = *sent_id, .time = r->now(), .text = segments[i].clean_text, .from_self = true});
         ++sent;
     }
     if (sent == 0) co_return Delivered{};
 
     std::string said;
-    for (usize i = 0; i < sent; ++i) said += (said.empty() ? "" : " ") + bubbles[i];
+    for (usize i = 0; i < sent; ++i)
+        if (!segments[i].clean_text.empty()) said += (said.empty() ? "" : " ") + segments[i].clean_text;
     std::vector<i64> ids;
     for (const auto &message : own) ids.push_back(message.message_id);
     co_return Delivered{.sent = true, .said = std::move(said), .message_ids = std::move(ids)};

@@ -37,7 +37,7 @@ struct Plan {
     /// Whether to @ the sender of target when replying (reply tool).
     bool at = false;
     ReplyStyle style = ReplyStyle::SHORT;
-    std::string text; ///< What she says.
+    std::vector<std::string> messages; ///< One QQ bubble per entry.
     /// The send_sticker tool: the sticker to send ("s12").
     std::string sticker;
     /// The wait tool: seconds to wait before looking again (0: not waiting).

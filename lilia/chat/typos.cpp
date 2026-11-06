@@ -291,6 +291,7 @@ Typoed make_typos(std::string_view sentence, const TypoConfig &config, std::mt19
 
 std::vector<Segment> add_typos(std::vector<Segment> segments, const TypoConfig &config, std::mt19937 &rng,
                                const std::vector<std::string> &names) {
+    for (auto &segment : segments) segment.clean_text = segment.text;
     if (!config.enabled) return segments;
     std::uniform_real_distribution<double> chance(0.0, 1.0);
     std::vector<Segment> out;
@@ -318,9 +319,9 @@ std::vector<Segment> add_typos(std::vector<Segment> segments, const TypoConfig &
         offset += segment.text.size() + segment.separator.size();
         auto typoed = make_typos(segment.text, config, rng, protected_parts);
         if (typoed.correction.empty()) {
-            out.push_back({.text = std::move(typoed.text), .separator = std::move(segment.separator)});
+            out.push_back({.text = std::move(typoed.text), .separator = std::move(segment.separator), .clean_text = segment.clean_text});
         } else if (chance(rng) < 0.5) {
-            out.push_back({.text = std::move(typoed.text), .separator = std::move(segment.separator)});
+            out.push_back({.text = std::move(typoed.text), .separator = std::move(segment.separator), .clean_text = segment.clean_text});
             out.push_back({.text = std::move(typoed.correction), .quote_previous = config.correction_quote});
         } else {
             out.push_back(std::move(segment));

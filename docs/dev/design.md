@@ -190,7 +190,7 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       wait without seconds, a target not shown. Nothing is silently repaired.
       Replay's `must_speak` is one guard on the tools that stop a turn plus
       the end of the turn.
-  - One chat model runs the agent loop and writes `reply.text` itself.
+  - One chat model runs the agent loop and writes `reply.messages` itself.
     Its prompt includes `persona.md`, `voice.md` and `reply_text.md`.
     The tail carries matched slang terms and hints to memory. Per-turn expression
     prefetch was removed; `find_expressions` retrieves learned expressions on demand,
@@ -208,11 +208,20 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     `jargon_inference`, `jargon_word_inference`, `jargon_compare`,
     `sticker_tagging` and `sticker_usage`. Legacy calls may have purpose
     `rolling_summary` or `hindsight`.
-  - `delivery` sends replies the way MaiBot does (2026-10-10).
-    - Casual replies are split at "，,。;", spaces and newlines, then
-      neighbours merge at random. `typos` swaps in a homophone now and then
-      (jieba plus pypinyin), sometimes followed by the correction quoting it.
-      Everything is packed into at most 3 messages.
+  - `delivery` preserves the model's bubble boundaries in `reply.messages`.
+    - Each of the first three entries is one QQ bubble; blank entries and bubbles
+      emptied by repair are dropped. Legacy `text` is accepted as one bubble.
+      Short is one casual bubble, normal up to three, long one deliberate long
+      message. For `to_her` group/no/unsure, delivery logs and clamps to short.
+    - Repair applies to each bubble. Casual character and byte budgets apply
+      across the bubbles; an oversized casual bubble ends at the last comma,
+      space or sentence end within budget, falling back to a UTF-8 boundary.
+      All-empty repairs return the retry receipt.
+    - `typos` may swap in a homophone and send a correction quoting it.
+      Sent originals are archived with clean pre-typo text and segments, and
+      delivery receipts and own facts use that clean text. Corrections are
+      wire-only, with no extra database row; the original is already correct
+      in history. Corrections may add a bubble beyond the model's three.
     - The first message counts typing from the round's model call; later
       messages keep their own typing time. Each wait is capped at six seconds.
     - A deliberate long reply (`ReplyStyle::LONG`) goes out whole and
