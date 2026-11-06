@@ -57,6 +57,14 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     and `called_max_seconds` configure these limits. Consuming the queue
     resets its first-arrival time. The arrival event interrupts the timed
     wait to recompute limits; replay skips batching (`realtime = false`).
+  - In a group turn where nobody @ed, quoted or named her, a reply the
+    model itself marks `to_her` "no" or "unsure" is held back with
+    probability `chat.unaddressed_drop_probability` (default 0.9; 2026-11-07,
+    when she was sending as many lines as the rest of a four-person group).
+    The model reads a receipt saying she kept out of it, and the turn ends,
+    so it cannot try again under another label. Replay's `must_speak`
+    turns are exempt. The group prompt also makes silence the default when
+    she is not called.
   - Immediately before a reply's first bubble, even after typing, new unseen
     rows beyond the model's rendered-log row watermark cause a refusal if
     the target's sender wrote again or somebody called her. This happens at

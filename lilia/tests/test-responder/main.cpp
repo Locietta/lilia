@@ -2100,6 +2100,48 @@ Task<> test_direct_reply() {
     co_await tasks.join();
 }
 
+Task<> test_unaddressed_reply_held_back() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    h.config.chat.unaddressed_drop_probability = 1.0;
+    std::string to_her = "no";
+    h.model->answer = [&to_her](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"说完了"})")};
+        return std::vector{test::tool_call("reply", R"({"target":")" + line_number(history, "吃什么") + R"(","style":"short","to_her":")" +
+                                                        to_her + R"(","messages":["火锅"]})"),
+                           test::tool_call("stay_silent", R"({"reason":"说完了"})", "toolu_2")};
+    };
+    // Nobody called her and the model says it was not to her: not sent, turn over.
+    std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("小红晚上吃什么")});
+    co_await h.responder->run_turn(k_chat);
+    const auto &outcomes = h.responder->chats[k_chat].records.back().outcomes;
+    require(h.sent.empty() && h.model->requests.size() == 1, "an unaddressed reply not to her is held back");
+    require(outcomes.size() == 2 && outcomes[0].receipt.contains("没插话") && outcomes[1].receipt.contains("结束"),
+            "she is told, and the round's other calls do not run");
+    // Unsure is held back too; likely is not.
+    to_her = "unsure";
+    std::ignore = h.say(2, 20001, "小明", {onebot::text_segment("那明天吃什么")});
+    co_await h.responder->run_turn(k_chat);
+    require(h.sent.empty(), "unsure is held back");
+    to_her = "likely";
+    std::ignore = h.say(3, 20001, "小明", {onebot::text_segment("后天吃什么")});
+    co_await h.responder->run_turn(k_chat);
+    require(h.sent == std::vector<std::string>{"火锅"}, "likely is sent");
+    // Called by name: even "no" goes out.
+    to_her = "no";
+    h.sent.clear();
+    std::ignore = h.say(4, 20001, "小明", {onebot::text_segment("莉莉娅你说大后天吃什么")});
+    co_await h.responder->run_turn(k_chat);
+    require(h.sent == std::vector<std::string>{"火锅"}, "a reply when she is called is never held back");
+    // Probability 0 sends everything.
+    h.config.chat.unaddressed_drop_probability = 0.0;
+    h.sent.clear();
+    std::ignore = h.say(5, 20001, "小明", {onebot::text_segment("周末吃什么")});
+    co_await h.responder->run_turn(k_chat);
+    require(h.sent == std::vector<std::string>{"火锅"}, "nothing held back at probability 0");
+    co_await tasks.join();
+}
+
 Task<> test_reminders() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
@@ -2913,6 +2955,7 @@ int main() {
                            &test_rounds_survive_a_restart,
                            &test_reply_bubble_delivery,
                            &test_direct_reply,
+                           &test_unaddressed_reply_held_back,
                            &test_reminders,
                            &test_self_state_snapshot,
                            &test_self_state_unknowns_and_limits,

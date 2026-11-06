@@ -88,6 +88,9 @@ struct Delivered {
     /// the model.
     std::string refused;
     bool refresh = false; ///< skip remaining calls and read new lines before deciding again
+    /// Not sent: nobody called her and the reply was not to her
+    /// (`chat.unaddressed_drop_probability`); the turn ends in silence.
+    bool held_back = false;
 };
 
 /// Jargon terms visible to `chat`, filtered by sharing groups and frequent terms.

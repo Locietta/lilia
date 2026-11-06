@@ -172,6 +172,8 @@ Task<> Responder::run_turn(store::ChatKey chat) {
     auto addressed = std::exchange(state.flow.addressed, std::nullopt);
     auto named = std::exchange(state.flow.named, std::nullopt);
     if (fresh.empty() || state.muted_until > now()) co_return;
+    // Somebody @ed, quoted or named her during this turn.
+    bool called = addressed || named;
 
     const auto &settings = config.chat;
     const i64 started = now();
@@ -355,6 +357,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         auto arrived = state.flow.consume();
         addressed = std::exchange(state.flow.addressed, std::nullopt);
         named = std::exchange(state.flow.named, std::nullopt);
+        called = called || addressed || named;
         co_await settle_images(arrived);
         if (auto latest = log_window(chat); !latest.empty()) {
             rows = std::move(latest);
@@ -379,6 +382,14 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             target->text == onebot::k_recalled_text || (current.has_value() && *current && (*current)->text == onebot::k_recalled_text)) {
             log::info("{}: {} was recalled; not answering it", describe(chat), plan.target);
             co_return Delivered{.refused = "那条消息已经被撤回了，没有回。"};
+        }
+        // Nobody called her and she herself doubts it was said to her: most
+        // such replies stay unsaid, as a person mostly keeps out of others' talk.
+        if (chat.type == "group" && !called && !must_speak && (plan.to_her == "no" || plan.to_her == "unsure") &&
+            std::uniform_real_distribution<double>(0.0, 1.0)(rng) < settings.unaddressed_drop_probability) {
+            log::info("{} holds back a reply to {} (to her {}): {}", describe(chat), plan.target, plan.to_her,
+                      glz::write_json(plan.messages).value_or("[]"));
+            co_return Delivered{.held_back = true};
         }
         log::info("{} replies to {} ({}, to her {}, quote {}): {}", describe(chat), plan.target, style_name(plan.style),
                   plan.to_her.empty() ? "?" : plan.to_her, plan.quote, glz::write_json(plan.messages).value_or("[]"));
