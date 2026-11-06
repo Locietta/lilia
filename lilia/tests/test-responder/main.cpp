@@ -1919,6 +1919,94 @@ Task<> test_search_history_images() {
     std::filesystem::remove_all(dir, ec);
 }
 
+Task<> test_batching() {
+    ChatConfig settings;
+    chat::Flow flow;
+    flow.arrive({.sender_id = 1}, 100);
+    require(chat::debounce_wait(flow, settings, 100) == 10, "quiet starts at newest arrival");
+    flow.arrive({.sender_id = 2}, 108);
+    require(flow.first_arrival == 100 && chat::debounce_wait(flow, settings, 110) == 8, "arrivals extend quiet only");
+    require(chat::debounce_wait(flow, settings, 118) == 0, "quiet boundary starts turn");
+    flow.last_arrival = 143;
+    require(chat::debounce_wait(flow, settings, 144) == 1, "oldest arrival bounds continuous chatter");
+    flow.addressed = 1;
+    flow.last_arrival = 110;
+    require(chat::debounce_wait(flow, settings, 111) == 3, "called quiet timing");
+    flow.last_arrival = 114;
+    require(chat::debounce_wait(flow, settings, 114) == 1, "called age timing");
+    flow.addressed.reset();
+    flow.named = 1;
+    require(chat::debounce_wait(flow, settings, 115) == 0, "name also selects called age cap");
+    flow.named.reset();
+    flow.arrive({.from_self = true}, 114);
+    require(chat::debounce_wait(flow, settings, 114) > 0, "own messages do not count toward size");
+    for (int i = 0; i < 6; ++i) flow.arrive({.sender_id = 1}, 114);
+    require(chat::debounce_wait(flow, settings, 114) == 0, "size cap starts immediately");
+    flow.addressed = 1;
+    require(chat::debounce_wait(flow, settings, 114) == 0, "size cap applies when called too");
+    flow.addressed.reset();
+    std::ignore = flow.consume();
+    require(!flow.first_arrival && chat::debounce_wait(flow, settings, 114) == 0, "consumption resets first arrival");
+    flow.arrive({.sender_id = 1}, 200);
+    require(flow.first_arrival == 200 && chat::debounce_wait(flow, settings, 200) == 10, "new batch has new age");
+    co_return;
+}
+
+Task<> test_stale_reply() {
+    for (int scenario = 0; scenario < 5; ++scenario) {
+        lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+        Harness h(tasks);
+        std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("在吗")});
+        int calls = 0;
+        h.model->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+            ++calls;
+            if (calls > 2) return std::vector{test::tool_call("stay_silent", R"({"reason":"done"})")};
+            if (calls == 2 && scenario < 4) {
+                require(h.sent.empty(), "stale first reply never reaches wire");
+                std::string text;
+                for (const auto &item : history) text += text_of(item);
+                require(text.contains("先别发") && text.contains("后续消息"), "refusal and refreshed log reach next request");
+            }
+            if (calls == 1 || (calls == 2 && scenario == 0)) {
+                onebot::Message message{onebot::text_segment(scenario == 2 ? "lilia 后续消息" : "后续消息")};
+                if (scenario == 1) message.push_back(onebot::at_segment(k_self));
+                if (scenario == 3) message.push_back(onebot::reply_segment(800));
+                std::ignore = h.say(10 + calls, scenario == 0 ? 20001 : 20002, "小红", std::move(message));
+            }
+            auto output = std::vector{test::tool_call("reply", R"({"target":"#1","to_her":"called","messages":["在的"]})")};
+            if (calls == 1 && scenario == 0)
+                output.push_back(test::tool_call("reply", R"({"target":"#1","to_her":"called","messages":["稍等"]})", "toolu_2"));
+            return output;
+        };
+        if (scenario == 3) {
+            std::ignore = h.store.add_message({.chat = k_chat, .message_id = 800, .sender_id = k_self, .text = "嗯", .from_self = true});
+        }
+        co_await h.responder->run_turn(k_chat);
+        require(!h.sent.empty() && h.sent.front() == "在的", "reply proceeds after one refusal, even if sender writes again");
+        co_await tasks.join();
+    }
+}
+
+Task<> test_stop_between_bubbles() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("在吗")});
+    const auto target = **h.store.message(k_chat, 1);
+    h.responder->outbox = [&](const store::ChatKey &, onebot::Message message) -> Task<std::optional<i64>> {
+        h.sent.push_back(onebot::render_plain(message));
+        std::ignore = h.say(2, 20001, "小明", {onebot::text_segment("还有一句")});
+        co_return ++h.next_sent;
+    };
+    chat::detail::ReplyGuard guard{.seen_row = target.row_id};
+    const auto result = co_await chat::detail::deliver(
+        h.responder.get(), k_chat, {.reply = true, .to_her = "called", .style = chat::ReplyStyle::NORMAL, .messages = {"在的", "你说"}},
+        {target}, target, {.chat = k_chat, .name = "莉莉娅", .self_name = "lilia"}, std::chrono::steady_clock::now(), &guard);
+    require(h.sent == std::vector<std::string>{"在的"} && result.said == "在的" && result.message_ids.size() == 1,
+            "sender arrival after first send stops remaining bubbles and receipt reflects only sent text");
+    require(h.stored_text(h.next_sent) == "在的", "only sent text is stored");
+    co_await tasks.join();
+}
+
 Task<> test_reply_bubble_delivery() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
@@ -2115,7 +2203,7 @@ Task<> test_self_state_snapshot() {
             "latest received and latest sent carry their times: " + snapshot);
     require(shows_time(snapshot, due), "the next reminder due time is shown: " + snapshot);
 
-    state.flow.unseen.clear();
+    std::ignore = state.flow.consume();
     const auto without_unseen = chat::detail::self_state(h.responder.get(), k_chat, "刚睡醒");
     require(without_unseen != snapshot, "unseen messages change the snapshot");
 
@@ -2786,7 +2874,10 @@ Task<> test_media_behaviour_retrieval() {
 
 int main() {
     try {
-        for (auto *test : {&test_expression_deadline,
+        for (auto *test : {&test_batching,
+                           &test_stale_reply,
+                           &test_stop_between_bubbles,
+                           &test_expression_deadline,
                            &test_media_behaviour_retrieval,
                            &test_expression_visibility,
                            &test_automatic_expressions_and_scripts,

@@ -35,7 +35,7 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
   - Every batch of new messages gets a turn; whether she speaks is the
     model's call, and how often she chimes in is a matter for its prompt.
     An @, a reply to her, a private message or her name (ASCII aliases as
-    whole words, never inside a link) makes it look at once. Until
+    whole words, never inside a link) selects the shorter called batching timings. Until
     2026-10-23 a gate stood in front, after MaiBot's: a `talk_value`
     threshold of messages with silence as credit, and a backoff after two
     silent turns (15 s doubling to 5 min). The threshold was 1 live, so it
@@ -49,9 +49,21 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     and stores what she missed (not for a chat she has never seen). Whoever
     called her in the last half hour is answered late; the next turn is told
     she just came back online.
-  - The worker waits for the burst to settle (`debounce_seconds`, 15 s at
-    most). Called, she looks at once (2026-10-14; before, 2 s of quiet): the
-    lines that follow reach the model's next round.
+  - The worker batches unseen arrivals until the first of 10 s of quiet,
+    8 messages from others, or 45 s since the oldest unseen arrival.
+    An @, quote of her, her name or a private message uses 4 s quiet and
+    a 15 s age cap instead. `chat.debounce_quiet_seconds`,
+    `debounce_max_messages`, `debounce_max_seconds`, `called_quiet_seconds`
+    and `called_max_seconds` configure these limits. Consuming the queue
+    resets its first-arrival time. The arrival event interrupts the timed
+    wait to recompute limits; replay skips batching (`realtime = false`).
+  - Immediately before a reply's first bubble, even after typing, new unseen
+    rows beyond the model's rendered-log row watermark cause a refusal if
+    the target's sender wrote again or somebody called her. This happens at
+    most once per turn. The Chinese tool receipt ends the round's remaining
+    calls, then the log refreshes before the next model request. Between
+    bubbles, another line from the target's sender stops the remainder;
+    only successfully sent bubbles enter the receipt and stored log.
   - The model (`prompts/chat.md`, `model.model`, thinking off) keeps
     one history per chat, as MaiBot's does (`chat/session.*`, 2026-10-11).
     - It is rendered each round from the stored lines after the window's

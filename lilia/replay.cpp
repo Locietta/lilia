@@ -554,7 +554,7 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
         for (usize i = 0; i < stop; ++i) {
             if (i + 3 == stop || (stop < 3 && i == 0)) {
                 auto &state = responder.chats[chat];
-                state.flow.unseen.clear();
+                std::ignore = state.flow.consume();
                 state.flow.addressed.reset();
                 state.flow.named.reset();
             }
@@ -683,7 +683,7 @@ Task<int> run_probes(Config config, std::filesystem::path log, std::optional<std
                 // Only the last three lines are new to the turn.
                 if (k + 3 == scenario.size() || (scenario.size() < 3 && k == 0)) {
                     auto &state = responder.chats[chat];
-                    state.flow.unseen.clear();
+                    std::ignore = state.flow.consume();
                     state.flow.addressed.reset();
                     state.flow.named.reset();
                 }
@@ -826,7 +826,7 @@ chat::Flow probe_flow(const std::vector<store::StoredMessage> &rows, i64 self_id
         };
         const auto reason = chat::classify(event, self_id, replies_to_self, config);
         if (reason != chat::TriggerReason::NONE) (reason == chat::TriggerReason::ALIAS ? flow.named : flow.addressed) = row.message_id;
-        flow.unseen.push_back(row);
+        flow.arrive(row, row.time);
     }
     return flow;
 }

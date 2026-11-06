@@ -98,9 +98,16 @@ struct ChatConfig {
     usize context_messages = 40;
     /// Byte budget for the rendered chat log; older lines are dropped first.
     usize context_bytes = 12'000;
-    /// Wait for a burst of messages to end before deciding; not when she is
-    /// called (an @, a quote of hers, her name, a private message).
-    u32 debounce_seconds = 3;
+    /// Quiet time since the newest unseen message before starting a turn.
+    u32 debounce_quiet_seconds = 10;
+    /// Start once this many unseen messages from others have accumulated.
+    usize debounce_max_messages = 8;
+    /// Maximum age of the oldest unseen arrival before starting a turn.
+    u32 debounce_max_seconds = 45;
+    /// Quiet time when an unseen message @s, quotes or names her (also private).
+    u32 called_quiet_seconds = 4;
+    /// Maximum age of the oldest unseen arrival when she has been called.
+    u32 called_max_seconds = 15;
     /// Typing speed: a casual reply's first message waits until it could have
     /// been typed since the model decided, each later one for its own
     /// typing; 0 sends immediately.

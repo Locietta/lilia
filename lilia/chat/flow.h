@@ -6,6 +6,7 @@
 #include <vector>
 
 #include <lilia/store/store.h>
+#include <lilia/config.h>
 
 namespace lilia::chat {
 
@@ -17,12 +18,18 @@ struct Flow {
     /// Others' messages since the model last ran, oldest first.
     std::vector<store::StoredMessage> unseen;
     /// The newest unseen message that @s her, replies to her or is private:
-    /// the model looks at once (it still decides).
+    /// called batching timings apply (the model still decides).
     std::optional<i64> addressed;
-    /// The newest unseen message that names her: the model looks at once.
+    /// The newest unseen message that names her: called batching timings apply.
     std::optional<i64> named;
+    std::optional<i64> first_arrival; ///< oldest unseen arrival, reset on consumption
+    void arrive(store::StoredMessage message, i64 now);
+    std::vector<store::StoredMessage> consume();
     i64 last_arrival = 0; ///< unix seconds the newest message arrived
 };
+
+/// Seconds until quiet, size or age starts the batch; zero means start now.
+i64 debounce_wait(const Flow &flow, const ChatConfig &settings, i64 now);
 
 /// Text QQ users would repeat (复读): short, plain text (no media, mention or
 /// command).

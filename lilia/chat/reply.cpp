@@ -128,7 +128,8 @@ std::string_view voice_rules() {
 }
 
 Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vector<store::StoredMessage> log_lines,
-                        store::StoredMessage target, ChatInfo info, std::chrono::steady_clock::time_point model_started) {
+                        store::StoredMessage target, ChatInfo info, std::chrono::steady_clock::time_point model_started,
+                        ReplyGuard *guard) {
     const auto decided = model_started;
     const auto &settings = r->config.chat;
     if (plan.style != ReplyStyle::SHORT && (plan.to_her == "group" || plan.to_her == "no" || plan.to_her == "unsure")) {
@@ -194,11 +195,13 @@ Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vecto
         log::warn("model returned an empty reply for {}", describe(chat));
         co_return Delivered{};
     }
-    if (r->observer) r->observer(chat, plan, bubbles);
 
     std::optional<i64> sent_id;
     usize sent = 0;
+    i64 first_sent_row = 0;
     std::vector<store::StoredMessage> own; ///< what went out, for her own facts
+    for (const auto &line : log_lines) first_sent_row = std::max(first_sent_row, line.row_id);
+    for (const auto &line : r->chats[chat].flow.unseen) first_sent_row = std::max(first_sent_row, line.row_id);
     for (usize i = 0; i < segments.size(); ++i) {
         // Each message waits for its "typing". The first was being typed since
         // the model decided, so a short one goes out as soon as it is
@@ -207,6 +210,26 @@ Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vecto
             const auto typing = typing_wait(segments[i].text, settings.typing_speed, i == 0 ? decided : std::chrono::steady_clock::now(),
                                             std::chrono::steady_clock::now());
             if (typing.count() > 0) co_await lighter::sleep(typing);
+        }
+        const auto &flow = r->chats[chat].flow;
+        const auto unseen_sender = [&](i64 after) {
+            return std::ranges::any_of(flow.unseen, [&](const auto &line) {
+                return line.row_id > after && !line.from_self && line.sender_id == target.sender_id;
+            });
+        };
+        if (i == 0 && guard && !guard->refused) {
+            const auto called = [&](const std::optional<i64> &id) {
+                return id && std::ranges::any_of(flow.unseen,
+                                                 [&](const auto &line) { return line.message_id == *id && line.row_id > guard->seen_row; });
+            };
+            if (unseen_sender(guard->seen_row) || called(flow.addressed) || called(flow.named)) {
+                guard->refused = true;
+                co_return Delivered{.refused = "对方又发了新消息，还没看，先别发；看完新消息再决定。", .refresh = true};
+            }
+        }
+        if (i > 0 && unseen_sender(first_sent_row)) break;
+        if (i == 0) {
+            for (const auto &line : flow.unseen) first_sent_row = std::max(first_sent_row, line.row_id);
         }
         onebot::Message message;
         if (i == 0 && plan.quote && chat.type == "group" && plan.target > 0) {
@@ -236,6 +259,11 @@ Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vecto
         ++sent;
     }
     if (sent == 0) co_return Delivered{};
+
+    bubbles.clear();
+    for (usize i = 0; i < sent; ++i)
+        if (!segments[i].clean_text.empty()) bubbles.push_back(segments[i].clean_text);
+    if (r->observer) r->observer(chat, plan, bubbles);
 
     std::string said;
     for (usize i = 0; i < sent; ++i)

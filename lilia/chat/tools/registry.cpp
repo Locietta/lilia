@@ -765,7 +765,8 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
             // A reply must contain the text to send.
             if (plan.messages.empty()) co_return Step{.receipt = "没有发：messages 是空的，把她要说的话写进 messages。"};
             const auto delivered = co_await ctx.reply_to(plan);
-            if (!delivered.refused.empty()) co_return Step{.receipt = delivered.refused};
+            if (!delivered.refused.empty())
+                co_return Step{.receipt = delivered.refused, .next = delivered.refresh ? Next::PAUSE : Next::GO_ON};
             if (!delivered.sent) co_return Step{.receipt = "没发出去。", .next = Next::END, .ended = "the reply failed"};
             if (turn_id > 0) {
                 std::string ids;

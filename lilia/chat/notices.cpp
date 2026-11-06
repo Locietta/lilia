@@ -45,6 +45,7 @@ store::StoredMessage record_notice(Responder *r, const store::ChatKey &chat, i64
         .text = std::move(text),
     };
     if (auto added = r->store.add_message(line); added.has_error()) log::error("cannot store a notice: {}", added.error().message());
+    if (auto row = r->store.message(chat, line.message_id); row.has_value() && *row) line.row_id = (*row)->row_id;
     return line;
 }
 
@@ -120,9 +121,9 @@ std::vector<store::ChatKey> Responder::fire_reminders() {
         log::info("{}: reminder r{} is due: {}", describe(chat), reminder.id, reminder.note);
         auto &state = chats[chat];
         if (state.muted_until > now()) continue;
-        // Like being called: the model looks at once.
+        // Like being called: use the shorter batching timings.
         state.flow.addressed = line.message_id;
-        state.flow.unseen.push_back(std::move(line));
+        state.flow.arrive(std::move(line), now());
         state.arrival->set();
         if (!std::ranges::contains(woken, chat)) woken.push_back(chat);
     }
@@ -135,6 +136,7 @@ void Responder::recall(const store::ChatKey &chat, i64 message_id) {
     }
     auto &flow = chats[chat].flow;
     std::erase_if(flow.unseen, [&](const store::StoredMessage &message) { return message.message_id == message_id; });
+    if (flow.unseen.empty()) flow.first_arrival.reset();
     if (flow.addressed == message_id) flow.addressed.reset();
     if (flow.named == message_id) flow.named.reset();
     log::info("{}: message {} was recalled", describe(chat), message_id);
@@ -151,10 +153,11 @@ void Responder::notice(const onebot::NoticeEvent &notice) {
         auto line = record_notice(this, chat, notice.time,
                                   std::format("{}戳了戳{}", person(this, chat, notice.user_id), person(this, chat, *notice.target_id)),
                                   notice.user_id);
-        // Poked: like an @, the model looks at once (and may poke back).
+        // Poked: like an @, use called batching timings (and she may poke back).
         if (notice.target_id == self.user_id && notice.user_id != self.user_id && state.muted_until <= now()) {
             state.flow.addressed = line.message_id;
-            state.flow.unseen.push_back(std::move(line));
+            state.flow.arrive(std::move(line), now());
+            state.arrival->set();
             wake(chat);
         }
     } else if (type == "group_recall" && notice.message_id) {

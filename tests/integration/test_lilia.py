@@ -616,7 +616,8 @@ def test_reply_and_reconnect(tmp_path):
                 "chat": {
                     "groups": [GROUP],
                     "ignore_groups": [IGNORED_GROUP],
-                    "debounce_seconds": 0,
+                    "debounce_quiet_seconds": 0,
+                    "called_quiet_seconds": 0,
                     "typing_speed": 0,
                 },
                 # The answered group's own lines would make a second batch.

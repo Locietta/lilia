@@ -9,6 +9,7 @@
 #include <glaze/json.hpp>
 
 #include <lighter/async/io/watcher.h>
+#include <lighter/async/runtime/timeout.h>
 
 #include <xmake/bin2obj/persona_md.hpp>
 #include <xmake/version/lilia.hpp>
@@ -24,8 +25,6 @@ using lighter::Task;
 using namespace detail;
 
 namespace {
-
-constexpr i64 k_max_debounce_seconds = 15;
 
 /// After a reconnect: this many of each group's newest messages are read, and
 /// whoever called her this recently is still answered.
@@ -53,14 +52,12 @@ store::StoredMessage to_stored(const onebot::MessageEvent &event) {
 std::string clock_of(i64 unix_seconds, i32 utc_offset_minutes) { return format_local_time(unix_seconds, utc_offset_minutes).substr(11); }
 
 Task<> debounce(Responder *r, const store::ChatKey &chat) {
-    const i64 started = r->now();
+    auto arrival = r->chats[chat].arrival;
     for (;;) {
-        const auto &flow = r->chats[chat].flow;
-        // Called, she looks at once; what follows reaches the model's next round.
-        if (flow.addressed || flow.named) co_return;
-        const i64 wait = flow.last_arrival + r->config.chat.debounce_seconds - r->now();
-        if (wait <= 0 || r->now() - started >= k_max_debounce_seconds) co_return;
-        co_await lighter::sleep(std::chrono::seconds(wait));
+        arrival->reset();
+        const auto wait = debounce_wait(r->chats[chat].flow, r->config.chat, r->now());
+        if (wait == 0) co_return;
+        std::ignore = co_await lighter::with_timeout(arrival->wait(), std::chrono::seconds(wait));
     }
 }
 
@@ -98,7 +95,7 @@ Task<> turn_worker(Responder *r, store::ChatKey chat) {
         auto &state = r->chats[chat];
         if (muted(r, chat)) {
             // What came in while she could not speak is stale once she can.
-            state.flow.unseen.clear();
+            std::ignore = state.flow.consume();
             state.flow.addressed.reset();
             state.flow.named.reset();
         }
@@ -151,6 +148,8 @@ store::StoredMessage record_event(Responder *r, const onebot::MessageEvent &mess
         r->archiver->track(stored.chat, stored.message_id);
         r->spawn(r->archiver->archive(r->session, stored, message.message, quote));
     }
+    // The queue carries the same row identity as the model's rendered log.
+    if (auto row = r->store.message(stored.chat, stored.message_id); row.has_value() && *row) stored.row_id = (*row)->row_id;
     return stored;
 }
 
@@ -178,7 +177,8 @@ Task<> catch_up(Responder *r, i64 group, i64 since) {
         if ((reason == TriggerReason::MENTION || reason == TriggerReason::REPLY) && r->now() - message.time <= k_late_answer_seconds &&
             !muted(r, chat)) {
             state.flow.addressed = message.message_id;
-            state.flow.unseen.push_back(std::move(stored));
+            state.flow.arrive(std::move(stored), r->now());
+            state.arrival->set();
         }
     }
     if (added == 0) co_return;
@@ -408,7 +408,7 @@ std::optional<store::ChatKey> Responder::ingest(const onebot::MessageEvent &mess
 
     if (state.muted_until > now()) {
         // Stored, but she cannot speak; what came in is stale once she can.
-        state.flow.unseen.clear();
+        std::ignore = state.flow.consume();
         state.flow.addressed.reset();
         state.flow.named.reset();
         return std::nullopt;
@@ -420,8 +420,7 @@ std::optional<store::ChatKey> Responder::ingest(const onebot::MessageEvent &mess
         (reason == TriggerReason::ALIAS ? state.flow.named : state.flow.addressed) = stored.message_id;
     }
     const auto chat = stored.chat;
-    state.flow.last_arrival = now();
-    state.flow.unseen.push_back(std::move(stored));
+    state.flow.arrive(std::move(stored), now());
     state.arrival->set();
     return chat;
 }

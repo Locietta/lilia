@@ -168,7 +168,7 @@ std::optional<provider::ToolCall> textual_call(std::string_view text, const std:
 
 Task<> Responder::run_turn(store::ChatKey chat) {
     auto &state = chats[chat];
-    auto fresh = std::exchange(state.flow.unseen, {});
+    auto fresh = state.flow.consume();
     auto addressed = std::exchange(state.flow.addressed, std::nullopt);
     auto named = std::exchange(state.flow.named, std::nullopt);
     if (fresh.empty() || state.muted_until > now()) co_return;
@@ -352,7 +352,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
 
     // New lines during the turn simply join the history the next round shows.
     const auto refresh = [&]() -> Task<> {
-        auto arrived = std::exchange(state.flow.unseen, {});
+        auto arrived = state.flow.consume();
         addressed = std::exchange(state.flow.addressed, std::nullopt);
         named = std::exchange(state.flow.named, std::nullopt);
         co_await settle_images(arrived);
@@ -363,6 +363,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         }
         if (!arrived.empty()) newest = arrived.back().message_id;
     };
+    ReplyGuard reply_guard;
     std::chrono::steady_clock::time_point model_started;
     const auto reply_to = [&](Plan plan) -> Task<Delivered> {
         const auto target = std::ranges::find(rows, plan.target, &store::StoredMessage::message_id);
@@ -381,7 +382,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         }
         log::info("{} replies to {} ({}, to her {}, quote {}): {}", describe(chat), plan.target, style_name(plan.style),
                   plan.to_her.empty() ? "?" : plan.to_her, plan.quote, glz::write_json(plan.messages).value_or("[]"));
-        co_return co_await deliver(this, chat, plan, rows, *target, info, model_started);
+        co_return co_await deliver(this, chat, plan, rows, *target, info, model_started, &reply_guard);
     };
 
     usize waits = 0;
@@ -429,6 +430,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             tail.reminders = render_reminders(*pending, settings.utc_offset_minutes);
         tail.now = now();
         const i64 shown = rows.back().row_id;
+        reply_guard.seen_row = shown;
         const auto earlier = memory ? memory->earlier(chat) : std::string();
         const auto pictures = pictures_of(store, config.data_dir, rows, picture_cache);
         const auto rendered = render_session(prompt, info, rows, state.records, tail, edges, earlier, pictures);

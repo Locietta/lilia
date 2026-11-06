@@ -87,6 +87,7 @@ struct Delivered {
     /// Why nothing was attempted (the target was recalled, or is hers), for
     /// the model.
     std::string refused;
+    bool refresh = false; ///< skip remaining calls and read new lines before deciding again
 };
 
 /// Jargon terms visible to `chat`, filtered by sharing groups and frequent terms.
@@ -98,9 +99,16 @@ lighter::Task<std::vector<std::string>> find_expressions_for(Responder *r, store
 
 std::string_view voice_rules();
 
+/// Shared across every reply attempt in one turn, including typing waits.
+struct ReplyGuard {
+    i64 seen_row = 0; ///< newest row rendered for the current model call
+    bool refused = false;
+};
+
 /// Sends the model's reply and records what she said.
 lighter::Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vector<store::StoredMessage> log_lines,
-                                 store::StoredMessage target, ChatInfo info, std::chrono::steady_clock::time_point model_started);
+                                 store::StoredMessage target, ChatInfo info, std::chrono::steady_clock::time_point model_started,
+                                 ReplyGuard *guard = nullptr);
 
 /// The model prompt for this kind of chat: `{situation}` in
 /// `prompt` becomes the group or private variant, then `values` are filled.
