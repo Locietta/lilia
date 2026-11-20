@@ -110,6 +110,10 @@ struct Memory {
     /// "还没看" becomes "看完了").
     lighter::Task<bool> remember(store::PersonFact fact, bool replace = false);
 
+    /// Whether an exact copy of `fact_text` already exists in the same
+    /// public/private scope as `chat`.
+    bool has_scoped_fact(i64 person_id, const store::ChatKey &chat, std::string_view fact_text);
+
     /// Number of this person's facts visible in `chat`, without retrieval.
     usize visible_fact_count(i64 person_id, const store::ChatKey &chat);
 

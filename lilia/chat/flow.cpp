@@ -39,8 +39,9 @@ i64 debounce_wait(const Flow &flow, const ChatConfig &settings, i64 now) {
         flow.last_self_reply > 0 && now >= flow.last_self_reply && now - flow.last_self_reply <= settings.active_window_seconds;
     auto quiet = called ? settings.called_quiet_seconds : active ? settings.active_quiet_seconds : settings.debounce_quiet_seconds;
     auto age = called ? settings.called_max_seconds : active ? settings.active_max_seconds : settings.debounce_max_seconds;
+    if (quiet == 0 || age == 0) return 0;
     const i64 first = flow.first_arrival.value_or(flow.last_arrival);
-    if (!called && count >= k_burst_messages && flow.last_arrival - first <= k_burst_span_seconds) {
+    if (!called && count >= k_burst_messages && flow.last_arrival >= first && flow.last_arrival - first <= k_burst_span_seconds) {
         quiet = std::min<u32>(quiet, 4);
         age = std::min<u32>(age, k_burst_span_seconds);
     }
@@ -59,6 +60,8 @@ std::string rhythm_summary(const std::vector<store::StoredMessage> &rows, i64 fi
     if (recent == 0) return {};
 
     usize count = 0;
+    bool has_valid_times = false;
+    bool has_valid_gap = false;
     i64 earliest = 0;
     i64 latest = 0;
     i64 gap = 0;
@@ -66,22 +69,28 @@ std::string rhythm_summary(const std::vector<store::StoredMessage> &rows, i64 fi
     for (const auto &row : rows) {
         if (is_notice(row)) continue;
         if (row.row_id >= first_new_row && !row.from_self) {
-            if (count == 0) {
-                earliest = latest = row.time;
-                if (previous) gap = std::max<i64>(0, row.time - *previous);
-            } else {
-                earliest = std::min(earliest, row.time);
-                latest = std::max(latest, row.time);
+            if (count == 0 && row.time > 0 && previous && *previous > 0 && row.time >= *previous) {
+                gap = row.time - *previous;
+                has_valid_gap = true;
+            }
+            if (row.time > 0) {
+                if (!has_valid_times) {
+                    earliest = latest = row.time;
+                    has_valid_times = true;
+                } else {
+                    earliest = std::min(earliest, row.time);
+                    latest = std::max(latest, row.time);
+                }
             }
             ++count;
         }
-        previous = row.time;
+        if (row.time > 0) previous = row.time;
     }
-    const i64 span = latest - earliest;
+    const i64 span = has_valid_times ? (latest - earliest) : 0;
     std::string out;
-    if (count >= k_burst_messages && span <= k_burst_span_seconds) {
+    if (count >= k_burst_messages && has_valid_times && span <= k_burst_span_seconds) {
         out = std::format("本轮新消息 {} 条（跨度 {} 秒，消息较密，对方话没说完可先 wait）", count, span);
-    } else if (gap >= k_seconds_per_minute) {
+    } else if (count > 0 && has_valid_gap && gap >= k_seconds_per_minute) {
         out = std::format("安静了 {} 分钟后新发了 {} 条", gap / k_seconds_per_minute, count);
     } else {
         out = std::format("本轮新消息 {} 条", count);

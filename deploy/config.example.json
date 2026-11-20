@@ -31,7 +31,7 @@
     "base_url": "https://api.deepseek.com/anthropic",
     "model": "deepseek-flash",
     "api_key": "$DEEPSEEK_API_KEY",
-    "max_tokens": 2048,
+    "max_tokens": 4096,
     // Optional backup chat endpoints use the same ModelFallback entries.
     // Thinking makes replies slower; off sends thinking: {"type": "disabled"}.
     "thinking": false,
@@ -56,19 +56,24 @@
     "admins": [],
     "name": "莉莉娅",
     "aliases": ["lilia", "莉莉娅"],
-    // Every batch of new messages gets a planner turn, once the burst has been
-    // quiet this long (at once when she is called); the planner decides whether she speaks.
-    "debounce_quiet_seconds": 10,
+    // Every batch of new messages gets a turn, once the burst has been quiet
+    // this long (faster when called, in an active conversation, or during a
+    // short burst); the model decides whether she speaks.
+    "debounce_quiet_seconds": 6,
     "debounce_max_messages": 8,
-    "debounce_max_seconds": 45,
-    "called_quiet_seconds": 4,
-    "called_max_seconds": 15,
+    "debounce_max_seconds": 15,
+    "called_quiet_seconds": 3,
+    "called_max_seconds": 10,
+    "active_window_seconds": 180,
+    "active_quiet_seconds": 4,
+    "active_max_seconds": 12,
     // When nobody @s, quotes or names her, a group reply the model marks
-    // to_her "no"/"unsure" is held back with this probability.
+    // to_her "no" (or "unsure" outside an active window) is held back with
+    // this probability.
     "unaddressed_drop_probability": 0.9,
     "typing_speed": 1.0,
-    // A turn waits this long for new images to be described.
-    "image_wait_seconds": 8,
+    // A turn waits this long for new images to be archived.
+    "image_wait_seconds": 5,
     "context_messages": 40,
     "context_bytes": 12000,
     "daily_token_budget": 2000000,

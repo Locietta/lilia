@@ -384,7 +384,7 @@ void test_finding() {
             "sticker numbers");
     pool[1].last_used = 1000;
     require(sticker::render_candidates({pool[1], pool[0]}, 2000) ==
-                "s2 标签：无语、震惊｜画面：猫瞪眼，配字\"啊？\"（她一天内发过）\ns1 标签：开心、好耶｜画面：猫在转圈\n",
+                "s2 标签：无语、震惊｜画面：猫瞪眼，配字\"啊？\"（你一天内发过）\ns1 标签：开心、好耶｜画面：猫在转圈\n",
             "candidates by number, recent ones marked");
 }
 

@@ -67,6 +67,13 @@ Task<bool> Memory::remember(store::PersonFact fact, bool replace) {
     co_return true;
 }
 
+bool Memory::has_scoped_fact(i64 person_id, const store::ChatKey &chat, std::string_view fact_text) {
+    auto existing = store.facts(person_id, 0);
+    if (existing.has_error()) return false;
+    return std::ranges::any_of(*existing,
+                               [&](const store::PersonFact &known) { return shares_scope(chat, known.chat) && known.fact == fact_text; });
+}
+
 usize Memory::visible_fact_count(i64 person_id, const store::ChatKey &chat) {
     auto facts = store.facts(person_id, 0);
     if (facts.has_error()) return 0;
@@ -85,27 +92,25 @@ std::string Memory::active_speaker_briefs(const store::ChatKey &chat, const std:
         auto known = store.facts(it->sender_id, 0);
         if (!known) continue;
 
-        auto line = bounded_utf8(std::format("- {}: ", lilia::chat::display_name(*it)), std::string::npos);
-        std::ranges::replace(line, '\n', ' ');
-        std::ranges::replace(line, '\r', ' ');
-        if (line.size() + 1 >= max_bytes - out.size()) continue;
+        auto clean_name = std::string(trim(lilia::chat::sanitize_untrusted_text(lilia::chat::display_name(*it), 64)));
+        if (clean_name.empty()) clean_name = std::to_string(it->sender_id);
+        auto line = std::format("- {}: ", clean_name);
+        if (out.size() >= max_bytes || line.size() + 1 >= max_bytes - out.size()) continue;
         usize count = 0;
         for (const auto &fact : *known) {
             if (!visible_in(fact, chat)) continue;
             std::string_view body = fact.fact;
             if (body.starts_with("TA")) body.remove_prefix(2);
-            body = trim(body);
-            if (body.empty()) continue;
+            auto clean_body = std::string(trim(lilia::chat::sanitize_untrusted_text(body, max_bytes)));
+            if (clean_body.empty()) continue;
             const std::string_view separator = count == 0 ? "" : "；";
             const usize remaining = max_bytes - out.size() - line.size() - 1;
             if (remaining <= separator.size()) break;
-            auto part = bounded_utf8(body, remaining - separator.size());
+            auto part = bounded_utf8(clean_body, remaining - separator.size());
             if (part.empty()) break;
-            std::ranges::replace(part, '\n', ' ');
-            std::ranges::replace(part, '\r', ' ');
             line += separator;
             line += part;
-            if (++count >= facts_per_speaker || part.size() < body.size()) break;
+            if (++count >= facts_per_speaker || part.size() < clean_body.size()) break;
         }
         if (count > 0) out += line + '\n';
     }

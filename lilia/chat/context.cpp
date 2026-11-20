@@ -308,12 +308,29 @@ bool is_preserved_aside(std::string_view inner) {
     if (trimmed.empty()) return false;
     if (std::ranges::contains(k_preserved_banter_asides, trimmed)) return true;
     // Short "指..." clarifications like "（指C++）" or "（指昨天那事）",
-    // excluding theatrical stage directions like "（指着屏幕）".
-    if (trimmed.starts_with("指") && !trimmed.starts_with("指着") && !trimmed.starts_with("指了指")) {
+    // excluding theatrical stage directions like "（指着屏幕）" or "（指向门口）".
+    if (trimmed.starts_with("指") && !trimmed.starts_with("指着") && !trimmed.starts_with("指了指") && !trimmed.starts_with("指向") &&
+        !trimmed.starts_with("指一指") && !trimmed.starts_with("指指")) {
         const auto count = learn::utf8_chars(trimmed).size();
         return count >= 2 && count <= 10;
     }
     return false;
+}
+
+usize find_matching_bracket(std::string_view text, usize open_pos, std::string_view open_tok, std::string_view close_tok) {
+    usize depth = 1;
+    for (usize j = open_pos + open_tok.size(); j < text.size();) {
+        if (text.substr(j).starts_with(open_tok)) {
+            ++depth;
+            j += open_tok.size();
+        } else if (text.substr(j).starts_with(close_tok)) {
+            if (--depth == 0) return j;
+            j += close_tok.size();
+        } else {
+            ++j;
+        }
+    }
+    return std::string_view::npos;
 }
 
 } // namespace
@@ -324,15 +341,17 @@ std::string strip_asides(std::string_view text) {
     for (usize i = 0; i < text.size();) {
         const bool full = text.substr(i).starts_with("（");
         if (full || text[i] == '(') {
-            const auto open = full ? std::string_view("（").size() : 1;
-            const auto close = text.find(full ? "）" : ")", i + open);
-            const auto inner = close == std::string_view::npos ? std::string_view{} : text.substr(i + open, close - i - open);
+            const std::string_view open_tok = full ? "（" : "(";
+            const std::string_view close_tok = full ? "）" : ")";
+            const auto close = find_matching_bracket(text, i, open_tok, close_tok);
+            const auto inner =
+                close == std::string_view::npos ? std::string_view{} : text.substr(i + open_tok.size(), close - i - open_tok.size());
             // Strip theatrical RP/stage-direction asides containing CJK text,
             // while preserving non-CJK parentheses (e.g. "(C++)") and common
             // QQ-group banter/tone markers.
             const bool cjk = std::ranges::any_of(inner, [](char c) { return static_cast<unsigned char>(c) >= 0xE3; });
             if (close != std::string_view::npos && cjk && !is_preserved_aside(inner)) {
-                i = close + (full ? std::string_view("）").size() : 1);
+                i = close + close_tok.size();
                 continue;
             }
         }

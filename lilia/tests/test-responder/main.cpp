@@ -1368,6 +1368,57 @@ Task<> test_loop_guard() {
         if (scenario == 3) require(rounds == 7 && ended == "finished", "even identical waits make progress and reset the failure streak");
         co_await tasks.join();
     }
+    // Two failures followed by a successful remember must not trip the loop guard.
+    {
+        lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+        Harness h(tasks);
+        h.config.memory.enabled = true;
+        h.config.memory.facts = true;
+        retrieval::Retriever retriever(h.config.memory, h.store);
+        retriever.backend = [](std::vector<std::string> texts, std::string) -> Task<Result<std::vector<retrieval::Vector>>> {
+            co_return std::vector<retrieval::Vector>(texts.size(), retrieval::Vector{1, 0, 0, 0});
+        };
+        memory::Memory memory(h.config.memory, h.config.chat.name, h.config.chat.utc_offset_minutes, h.store, retriever);
+        h.responder->memory = &memory;
+        usize rounds = 0;
+        std::string ended;
+        h.responder->observer = [&](const store::ChatKey &, const chat::Plan &plan, const auto &) { ended = plan.reason; };
+        h.model->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+            const auto round = ++rounds;
+            if (round == 1) return std::vector{test::tool_call("dance", "{}", "r1")};
+            if (round == 2) return std::vector{test::tool_call("wait", "{}", "r2")};
+            if (round == 3) {
+                const auto row = line_number(history, "我喜欢下棋");
+                return std::vector{test::tool_call("remember", std::format(R"({{"target":"{}","fact":"小明喜欢下棋"}})", row), "r3")};
+            }
+            return std::vector{test::tool_call("stay_silent", R"({"reason":"记完了"})", "r4")};
+        };
+        std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("我喜欢下棋")});
+        co_await h.responder->run_turn(k_chat);
+        require(rounds == 4 && ended == "记完了", "a successful remember after two failures does not trip the loop guard");
+        co_await tasks.join();
+    }
+    // New human arrivals between rounds reset stalled signatures and failure streaks.
+    {
+        lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+        Harness h(tasks);
+        usize rounds = 0;
+        std::string ended;
+        h.responder->observer = [&](const store::ChatKey &, const chat::Plan &plan, const auto &) { ended = plan.reason; };
+        h.model->answer = [&](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+            const auto round = ++rounds;
+            if (round == 1) {
+                std::ignore = h.say(2, 20001, "小明", {onebot::text_segment("补充一句")});
+                return std::vector{test::tool_call("dance", "{}", "m1")};
+            }
+            if (round == 2) return std::vector{test::tool_call("dance", "{}", "m2")};
+            return std::vector{test::tool_call("stay_silent", R"({"reason":"看完了"})", "m3")};
+        };
+        std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("先说一句")});
+        co_await h.responder->run_turn(k_chat);
+        require(rounds == 3 && ended == "看完了", "new human arrivals reset loop-guard state");
+        co_await tasks.join();
+    }
 }
 
 Task<> test_private_chats() {
@@ -1823,6 +1874,29 @@ Task<> test_memory_tools() {
     require(cold_it != self_again.end() && cold_it->message_id == 0 && cold_it->quote.empty(),
             "a self fact with no named row has no provenance");
 
+    // Bare decimal targets resolve as QQ IDs rather than row IDs, digit-prefixed
+    // nicknames do not collide with rows, and ambiguous duplicate nicknames fail cleanly.
+    const auto first_row_id = h.store.recent_messages(k_chat, 20)->front().row_id;
+    std::ignore = h.say(23, 20003, "阿强", {onebot::text_segment("我是阿强一号")}, 30003);
+    std::ignore = h.say(24, 20004, "阿强", {onebot::text_segment("我是阿强二号")}, 30003);
+    h.model->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"测完了"})", "call_silent_edge")};
+        return std::vector{
+            test::tool_call("remember", std::format(R"({{"target":"{}","fact":"按QQ记的"}})", first_row_id), "call_bare_qq"),
+            test::tool_call("remember", std::format(R"({{"target":"{}abc","fact":"不应命中行号"}})", first_row_id), "call_prefix_nick"),
+            test::tool_call("remember", R"({"target":"阿强","fact":"重名不应乱记"})", "call_ambiguous_nick"),
+        };
+    };
+    co_await h.responder->run_turn(k_chat);
+    const auto bare_qq_facts = facts_of(first_row_id);
+    require(std::ranges::any_of(bare_qq_facts, [](const auto &f) { return f.fact == "按QQ记的" && f.message_id == 0; }),
+            "bare decimal target is parsed as a QQ ID instead of colliding with a row ID");
+    const auto &edge_records = h.responder->chats[k_chat].records;
+    require(edge_records.size() >= 2, "edge remember turn recorded both rounds");
+    const auto &edge_outcomes = edge_records[edge_records.size() - 2].outcomes;
+    require(edge_outcomes.size() == 3 && edge_outcomes[1].receipt.contains("找不到目标") && edge_outcomes[2].receipt.contains("多个同名"),
+            "digit-prefixed nicknames do not match rows and duplicate nicknames report ambiguity");
+
     h.config.memory.facts = false;
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"不能查"})")};
@@ -2113,6 +2187,21 @@ Task<> test_rhythm_summary() {
     const auto steady = chat::rhythm_summary(rows, 16, 250, 0, 180);
     require(steady.contains("本轮新消息 1 条。最近 10 条里你发了 0 条") && !steady.contains("距你上次发言"),
             "participation samples only the newest ten chat lines");
+    // Unknown (zero) timestamps must not fabricate a decades-long quiet gap.
+    const std::vector<store::StoredMessage> zero_time{
+        {.sender_id = 1, .time = 0, .row_id = 1},
+        {.sender_id = 2, .time = 1'700'000'000, .row_id = 2},
+    };
+    const auto unknown_gap = chat::rhythm_summary(zero_time, 2, 1'700'000'010, 0, 180);
+    require(unknown_gap.contains("本轮新消息 1 条") && !unknown_gap.contains("安静了"),
+            "unknown timestamps do not synthesize a huge quiet gap: " + unknown_gap);
+    // Selected quiet=0 returns immediately even under clock rollback.
+    chat::Flow zero_flow;
+    zero_flow.addressed = 1;
+    zero_flow.arrive({.sender_id = 2, .time = 200, .row_id = 1}, 200);
+    ChatConfig zero_called;
+    zero_called.called_quiet_seconds = 0;
+    require(chat::debounce_wait(zero_flow, zero_called, 150) == 0, "zero selected quiet returns immediately even on clock rollback");
     co_return;
 }
 

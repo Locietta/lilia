@@ -30,11 +30,6 @@ constexpr usize k_fallback_draw = 5;
 constexpr usize k_min_repeated = 10;
 constexpr double k_mmr_lambda = 0.85;
 
-std::string speaker(const Responder *r, const store::StoredMessage &message) {
-    if (message.from_self) return r->config.chat.name + "（你自己）";
-    return message.sender_name.empty() ? std::to_string(message.sender_id) : message.sender_name;
-}
-
 /// The learned expressions `chat` may use, retrieved against `query` by
 /// embedding (MMR for variety, at most `top_k`), or a relevance-filtered weighted sample without
 /// embeddings; empty when no visible patterns match.

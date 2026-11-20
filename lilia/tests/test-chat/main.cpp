@@ -958,6 +958,9 @@ void test_clean_reply() {
     const auto kept_aside = chat::repair_reply("认真解释（这是背景）很清楚", recent, info, aliases,
                                                {.max_bytes = 1000, .max_code_points = 100, .keep_asides = true});
     require(kept_aside.text == "认真解释（这是背景）很清楚" && kept_aside.repairs.empty(), "CJK asides are kept when keep_asides = true");
+    require(chat::strip_asides("行吧（笑着（点头））好") == "行吧好", "nested CJK asides strip cleanly without trailing brackets");
+    require(chat::strip_asides("你先看（指向门口）那里") == "你先看那里", "directional stage directions are stripped");
+    require(chat::strip_asides("好家伙（指C++）") == "好家伙（指C++）", "short clarification asides stay");
     require(repairs(std::string(30, 'a'), {.max_bytes = 20, .max_code_points = 100}) == Kinds{"bytes"}, "repair: bytes");
     require(repairs("这集作画不错。剧情也推进了！", {.max_bytes = 1000, .max_code_points = 8}) == Kinds{"length"}, "repair: length");
     require(repairs("好耶😂") == Kinds{"emoji"}, "repair: emoji");

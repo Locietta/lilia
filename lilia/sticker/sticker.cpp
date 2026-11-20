@@ -179,7 +179,7 @@ std::string render_candidates(const std::vector<store::Sticker> &candidates, i64
     for (const auto &sticker : candidates) {
         out += std::format("{} 标签：{}｜画面：{}{}{}\n", handle(sticker), sticker.tags, sticker.description,
                            sticker.usage.empty() ? std::string() : "｜常用于：" + sticker.usage,
-                           sticker.last_used > 0 && now - sticker.last_used < k_recent_seconds ? "（她一天内发过）" : "");
+                           sticker.last_used > 0 && now - sticker.last_used < k_recent_seconds ? "（你一天内发过）" : "");
     }
     return out;
 }
