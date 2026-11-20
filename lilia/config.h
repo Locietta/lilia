@@ -44,7 +44,7 @@ struct ModelConfig {
     std::string provider = "anthropic";
     std::string api_key; ///< secret
     std::string model = "deepseek-flash";
-    u32 max_tokens = 2048;
+    u32 max_tokens = 4096;
     std::optional<std::string> reasoning_effort;
     /// Optional chat endpoint overrides; empty strings inherit the base endpoint.
     std::string chat_base_url;
@@ -99,18 +99,22 @@ struct ChatConfig {
     /// Byte budget for the rendered chat log; older lines are dropped first.
     usize context_bytes = 12'000;
     /// Quiet time since the newest unseen message before starting a turn.
-    u32 debounce_quiet_seconds = 10;
+    u32 debounce_quiet_seconds = 6;
     /// Start once this many unseen messages from others have accumulated.
     usize debounce_max_messages = 8;
     /// Maximum age of the oldest unseen arrival before starting a turn.
-    u32 debounce_max_seconds = 45;
+    u32 debounce_max_seconds = 15;
     /// Quiet time when an unseen message @s, quotes or names her (also private).
-    u32 called_quiet_seconds = 4;
+    u32 called_quiet_seconds = 3;
     /// Maximum age of the oldest unseen arrival when she has been called.
-    u32 called_max_seconds = 15;
+    u32 called_max_seconds = 10;
+    /// Recent participation keeps the chat on a faster cadence.
+    u32 active_window_seconds = 180;
+    u32 active_quiet_seconds = 4;
+    u32 active_max_seconds = 12;
     /// In a group turn where nobody @s, quotes or names her, a reply the
-    /// model marks `to_her` "no" or "unsure" is held back with this
-    /// probability (0 sends them all, 1 none).
+    /// model marks `to_her` "no" is held back with this probability. "Unsure"
+    /// replies are also eligible outside the active window.
     double unaddressed_drop_probability = 0.9;
     /// Typing speed: a casual reply's first message waits until it could have
     /// been typed since the model decided, each later one for its own
@@ -118,7 +122,7 @@ struct ChatConfig {
     double typing_speed = 1.0;
     TypoConfig typos;
     /// How long a turn waits for the pictures of new messages to be fetched.
-    u32 image_wait_seconds = 8;
+    u32 image_wait_seconds = 5;
     /// Input plus output tokens per local calendar day across all chats
     /// (calls made for them; learning has its own budget).
     u64 daily_token_budget = 2'000'000;

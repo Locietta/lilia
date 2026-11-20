@@ -195,6 +195,38 @@ void set_env(const char *name, const char *value) {
 #endif
 }
 
+void test_fact_mutation_scope() {
+    auto db = store::Store::open_memory();
+    require(db.has_value(), "open fact store");
+    const store::ChatKey origin{.type = "group", .id = 1};
+    const store::ChatKey other_group{.type = "group", .id = 2};
+    const store::ChatKey private_chat{.type = "private", .id = 1};
+    const store::ChatKey other_private{.type = "private", .id = 2};
+    require(db->add_fact({.person_id = 7, .fact = "public", .quote = "source", .chat = origin, .message_id = 123}).has_value(),
+            "add a public fact");
+    require(db->add_fact({.person_id = 7, .fact = "private", .chat = private_chat}).has_value(), "add a private fact");
+    auto records = *db->all_facts();
+    const auto public_id = records.front().id;
+    const auto private_id = records.back().id;
+    const auto isolated = [&](const store::ChatKey &chat, i64 id) {
+        require(!*db->update_fact(chat, id, "out of scope", 10) && !*db->forget_fact(chat, id), "no out-of-scope mutations");
+    };
+    isolated(private_chat, public_id);
+    isolated(origin, private_id);
+    isolated(other_group, private_id);
+    isolated(other_private, private_id);
+    isolated(other_group, 999);
+    require(*db->update_fact(other_group, public_id, "changed publicly", 20), "another group can update a public fact");
+    require(*db->update_fact(private_chat, private_id, "changed privately", 30), "the originating private chat can update its fact");
+    records = *db->all_facts();
+    require(records.front().fact == "changed publicly" && records.front().time == 20 && records.front().chat == origin &&
+                records.front().quote == "source" && records.front().message_id == 123 && records.front().person_id == 7 &&
+                records.back().fact == "changed privately" && records.back().chat == private_chat,
+            "edits preserve each fact's provenance");
+    require(*db->forget_fact(other_group, public_id) && *db->forget_fact(private_chat, private_id) && db->all_facts()->empty(),
+            "groups can forget public facts and the private chat can forget its own facts");
+}
+
 void test_config() {
     require(
         parse_config(
@@ -215,6 +247,15 @@ void test_config() {
     require(parsed->onebot.port == 3002 && parsed->onebot.host == "127.0.0.1", "defaults merge with given fields");
     require(parsed->chat.groups.size() == 1 && parsed->chat.groups[0] == 123456789012, "large group ids are exact");
     require(parsed->model.base_url == "https://api.deepseek.com/anthropic", "default base url");
+    require(parsed->model.max_tokens == 4096 && parsed->chat.debounce_quiet_seconds == 6 && parsed->chat.debounce_max_seconds == 15 &&
+                parsed->chat.called_quiet_seconds == 3 && parsed->chat.called_max_seconds == 10 &&
+                parsed->chat.active_window_seconds == 180 && parsed->chat.active_quiet_seconds == 4 &&
+                parsed->chat.active_max_seconds == 12 && parsed->chat.image_wait_seconds == 5,
+            "small group and model defaults parse");
+    auto pacing = parse_config(R"({"chat":{"active_window_seconds":60,"active_quiet_seconds":1,"active_max_seconds":4}})");
+    require(pacing && pacing->chat.active_window_seconds == 60 && pacing->chat.active_quiet_seconds == 1 &&
+                pacing->chat.active_max_seconds == 4,
+            "active pacing fields accept overrides");
 
     require(parse_config(R"({"model":{"planner_writes":false}})").has_error(), "removed model key is rejected");
     auto typo = parse_config(R"({"chat": {"grups": []}})");
@@ -326,6 +367,7 @@ int main() {
         test_reminders();
         test_file_store();
         test_migration();
+        test_fact_mutation_scope();
         test_config();
         return 0;
     } catch (const std::exception &e) {

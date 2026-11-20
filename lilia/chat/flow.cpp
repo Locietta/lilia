@@ -1,9 +1,11 @@
 #include "flow.h"
 
-#include <set>
 #include <algorithm>
+#include <format>
+#include <set>
 #include <utility>
 
+#include <lilia/chat/context.h>
 #include <lilia/chat/delivery.h>
 
 namespace lilia::chat {
@@ -11,6 +13,9 @@ namespace lilia::chat {
 namespace {
 
 constexpr usize k_repeat_max_code_points = 20;
+constexpr i64 k_burst_span_seconds = 12;
+constexpr i64 k_seconds_per_minute = 60;
+constexpr usize k_burst_messages = 3;
 
 } // namespace
 
@@ -26,13 +31,69 @@ std::vector<store::StoredMessage> Flow::consume() {
 }
 
 i64 debounce_wait(const Flow &flow, const ChatConfig &settings, i64 now) {
-    if (flow.unseen.empty()) return 0;
+    if (flow.unseen.empty() || settings.debounce_quiet_seconds == 0) return 0;
     const auto count = std::ranges::count_if(flow.unseen, [](const auto &line) { return !line.from_self; });
     if (static_cast<usize>(count) >= settings.debounce_max_messages) return 0;
     const bool called = flow.addressed || flow.named;
-    const auto quiet = called ? settings.called_quiet_seconds : settings.debounce_quiet_seconds;
-    const auto age = called ? settings.called_max_seconds : settings.debounce_max_seconds;
-    return std::max<i64>(0, std::min(flow.last_arrival + quiet, flow.first_arrival.value_or(flow.last_arrival) + age) - now);
+    const bool active =
+        flow.last_self_reply > 0 && now >= flow.last_self_reply && now - flow.last_self_reply <= settings.active_window_seconds;
+    auto quiet = called ? settings.called_quiet_seconds : active ? settings.active_quiet_seconds : settings.debounce_quiet_seconds;
+    auto age = called ? settings.called_max_seconds : active ? settings.active_max_seconds : settings.debounce_max_seconds;
+    const i64 first = flow.first_arrival.value_or(flow.last_arrival);
+    if (!called && count >= k_burst_messages && flow.last_arrival - first <= k_burst_span_seconds) {
+        quiet = std::min<u32>(quiet, 4);
+        age = std::min<u32>(age, k_burst_span_seconds);
+    }
+    return std::max<i64>(0, std::min(flow.last_arrival + quiet, first + age) - now);
+}
+
+std::string rhythm_summary(const std::vector<store::StoredMessage> &rows, i64 first_new_row, i64 now, i64 last_self_reply,
+                           i64 active_window_seconds) {
+    usize recent = 0;
+    usize own = 0;
+    for (auto it = rows.rbegin(); it != rows.rend() && recent < 10; ++it) {
+        if (is_notice(*it)) continue;
+        ++recent;
+        if (it->from_self) ++own;
+    }
+    if (recent == 0) return {};
+
+    usize count = 0;
+    i64 earliest = 0;
+    i64 latest = 0;
+    i64 gap = 0;
+    std::optional<i64> previous;
+    for (const auto &row : rows) {
+        if (is_notice(row)) continue;
+        if (row.row_id >= first_new_row && !row.from_self) {
+            if (count == 0) {
+                earliest = latest = row.time;
+                if (previous) gap = std::max<i64>(0, row.time - *previous);
+            } else {
+                earliest = std::min(earliest, row.time);
+                latest = std::max(latest, row.time);
+            }
+            ++count;
+        }
+        previous = row.time;
+    }
+    const i64 span = latest - earliest;
+    std::string out;
+    if (count >= k_burst_messages && span <= k_burst_span_seconds) {
+        out = std::format("本轮新消息 {} 条（跨度 {} 秒，消息较密，对方话没说完可先 wait）", count, span);
+    } else if (gap >= k_seconds_per_minute) {
+        out = std::format("安静了 {} 分钟后新发了 {} 条", gap / k_seconds_per_minute, count);
+    } else {
+        out = std::format("本轮新消息 {} 条", count);
+    }
+    out += std::format("。最近 {} 条里你发了 {} 条", recent, own);
+    if (last_self_reply > 0 && now >= last_self_reply) {
+        const i64 elapsed = now - last_self_reply;
+        out += elapsed < k_seconds_per_minute ? std::format("，距你上次发言 {} 秒", elapsed) :
+                                                std::format("，距你上次发言 {} 分钟", elapsed / k_seconds_per_minute);
+        if (elapsed <= active_window_seconds) out += "（你正在这段对话里）";
+    }
+    return out + "。";
 }
 
 bool repeatable(std::string_view text) {

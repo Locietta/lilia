@@ -90,26 +90,43 @@ void test_facts() {
     require(db->facts(8, 0)->empty() && db->facts(7, 0)->size() == 2 && db->all_facts()->size() == 2, "per person; 0 lists all");
 }
 
-void test_fact_edits_scope() {
+void test_active_speaker_briefs() {
     auto db = store::Store::open_memory();
     require(db.has_value(), "open");
+    MemoryConfig config;
+    retrieval::Retriever retriever(config, *db);
+    memory::Memory memory(config, "莉莉娅", 480, *db, retriever);
     const store::ChatKey group{.type = "group", .id = 1};
-    for (const auto &chat : {group, store::ChatKey{.type = "group", .id = 2}, store::ChatKey{.type = "private", .id = 1}}) {
-        require(db->add_fact({.person_id = 7, .fact = "original", .chat = chat}).has_value(), "add scoped fact");
-    }
-    auto original = db->all_facts();
-    for (const auto &fact : *original) {
-        if (fact.chat == group) continue;
-        require(!*db->update_fact(group, fact.id, "changed", 10), "foreign update refused");
-        require(!*db->forget_fact(group, fact.id), "foreign delete refused");
-    }
-    require(!*db->update_fact({.type = "private", .id = 1}, 1, "changed", 10), "private cannot edit group fact");
-    require(!*db->forget_fact({.type = "private", .id = 1}, 1), "private cannot forget group fact");
-    require(*db->update_fact(group, 1, "changed", 10), "own update works");
-    auto facts = db->all_facts();
-    require(facts->front().fact == "changed" && facts->front().chat == group && facts->back().fact == "original", "scope preserved");
-    require(*db->forget_fact(group, 1), "own delete works");
-    require(!*db->forget_fact(group, 999), "missing fact refused");
+    const store::ChatKey public_origin{.type = "group", .id = 2};
+    const store::ChatKey private_chat{.type = "private", .id = 1};
+    const auto add = [&](i64 person, const store::ChatKey &chat, std::string fact, i64 time) {
+        require(db->add_fact({.person_id = person, .fact = std::move(fact), .chat = chat, .time = time}).has_value(), "add speaker fact");
+    };
+    add(7, public_origin, "爬山", 10);
+    add(7, public_origin, "养了橘猫", 20);
+    add(7, public_origin, "TA写Rust", 30);
+    add(7, private_chat, "私聊里说的", 40);
+    add(8, group, "玩桌游", 20);
+    add(9, group, "自己的事实", 20);
+    add(0, group, "通知的事实", 20);
+    add(10, group, "自己的另一条事实", 20);
+    const std::vector<store::StoredMessage> rows{
+        {.sender_id = 7, .sender_name = "旧昵称"}, {.sender_id = 8, .sender_name = "小红"},
+        {.sender_id = 7, .sender_name = "小明"},   {.sender_id = 9, .sender_name = "莉莉娅"},
+        {.sender_id = 0, .sender_name = "通知"},   {.sender_id = 10, .sender_name = "旧身份", .from_self = true},
+    };
+    require(memory.active_speaker_briefs(group, rows, 9) == "- 小明: 写Rust；养了橘猫\n- 小红: 玩桌游\n",
+            "public facts from other groups, newest display names and facts, and only human speakers");
+    require(memory.active_speaker_briefs(private_chat, rows, 9, 1, 1) == "- 小明: 私聊里说的\n", "private facts only in their own chat");
+    require(memory.active_speaker_briefs({.type = "private", .id = 2}, rows, 9, 1, 1) == "- 小明: 写Rust\n",
+            "another private chat still only sees the public fact");
+    const auto budget = std::string_view("- 小明: 写\n").size() + 2;
+    require(memory.active_speaker_briefs(group, rows, 9, 4, 2, budget) == "- 小明: 写Ru\n", "brief fills a byte budget cleanly");
+    require(memory.active_speaker_briefs(group, rows, 9, 4, 2, budget - 3).empty(),
+            "a tight budget does not keep a partial UTF-8 code point");
+    require(memory.active_speaker_briefs(group, rows, 9, 0).empty() && memory.active_speaker_briefs(group, rows, 9, 4, 0).empty() &&
+                memory.active_speaker_briefs(group, {}, 9).empty(),
+            "zero limits and empty logs yield no briefs");
 }
 
 void test_summaries() {
@@ -515,7 +532,7 @@ int main() {
         test_render();
         test_store();
         test_facts();
-        test_fact_edits_scope();
+        test_active_speaker_briefs();
         test_summaries();
         lighter::EventLoop loop;
         auto task = test_memory();

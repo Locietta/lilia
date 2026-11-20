@@ -5,6 +5,7 @@
 
 #include <lilia/chat/context.h>
 #include <lilia/log.h>
+#include <lilia/text.h>
 
 namespace lilia::memory {
 
@@ -70,6 +71,45 @@ usize Memory::visible_fact_count(i64 person_id, const store::ChatKey &chat) {
     auto facts = store.facts(person_id, 0);
     if (facts.has_error()) return 0;
     return static_cast<usize>(std::ranges::count_if(*facts, [&](const store::PersonFact &fact) { return visible_in(fact, chat); }));
+}
+
+std::string Memory::active_speaker_briefs(const store::ChatKey &chat, const std::vector<store::StoredMessage> &rows, i64 self_id,
+                                          usize max_speakers, usize facts_per_speaker, usize max_bytes) {
+    std::string out;
+    std::vector<i64> speakers;
+    if (facts_per_speaker == 0 || max_bytes == 0) return out;
+    for (auto it = rows.rbegin(); it != rows.rend() && speakers.size() < max_speakers; ++it) {
+        if (it->from_self || it->sender_id == self_id || lilia::chat::is_notice(*it) || std::ranges::contains(speakers, it->sender_id))
+            continue;
+        speakers.push_back(it->sender_id);
+        auto known = store.facts(it->sender_id, 0);
+        if (!known) continue;
+
+        auto line = bounded_utf8(std::format("- {}: ", lilia::chat::display_name(*it)), std::string::npos);
+        std::ranges::replace(line, '\n', ' ');
+        std::ranges::replace(line, '\r', ' ');
+        if (line.size() + 1 >= max_bytes - out.size()) continue;
+        usize count = 0;
+        for (const auto &fact : *known) {
+            if (!visible_in(fact, chat)) continue;
+            std::string_view body = fact.fact;
+            if (body.starts_with("TA")) body.remove_prefix(2);
+            body = trim(body);
+            if (body.empty()) continue;
+            const std::string_view separator = count == 0 ? "" : "；";
+            const usize remaining = max_bytes - out.size() - line.size() - 1;
+            if (remaining <= separator.size()) break;
+            auto part = bounded_utf8(body, remaining - separator.size());
+            if (part.empty()) break;
+            std::ranges::replace(part, '\n', ' ');
+            std::ranges::replace(part, '\r', ' ');
+            line += separator;
+            line += part;
+            if (++count >= facts_per_speaker || part.size() < body.size()) break;
+        }
+        if (count > 0) out += line + '\n';
+    }
+    return out;
 }
 
 Task<std::string> Memory::self_notes(i64 self_id, store::ChatKey chat, std::string context, usize limit) {

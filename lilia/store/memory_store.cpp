@@ -171,7 +171,9 @@ Result<void> Store::add_fact(const PersonFact &fact) {
 }
 
 Result<bool> Store::update_fact(const ChatKey &chat, i64 id, std::string_view fact, i64 time) {
-    auto statement = database.prepare("UPDATE person_facts SET fact = ?1, time = ?2 WHERE id = ?3 AND chat_type = ?4 AND chat_id = ?5");
+    auto statement = database.prepare("UPDATE person_facts SET fact = ?1, time = ?2 WHERE id = ?3 AND "
+                                      "((?4 != 'private' AND chat_type != 'private') OR "
+                                      "(?4 = 'private' AND chat_type = 'private' AND chat_id = ?5))");
     if (statement.has_error()) return lighter::outcome_error(statement.error());
     statement->bind(1, fact);
     statement->bind(2, time);
@@ -183,7 +185,9 @@ Result<bool> Store::update_fact(const ChatKey &chat, i64 id, std::string_view fa
 }
 
 Result<bool> Store::forget_fact(const ChatKey &chat, i64 id) {
-    auto statement = database.prepare("DELETE FROM person_facts WHERE id = ?1 AND chat_type = ?2 AND chat_id = ?3");
+    auto statement = database.prepare("DELETE FROM person_facts WHERE id = ?1 AND "
+                                      "((?2 != 'private' AND chat_type != 'private') OR "
+                                      "(?2 = 'private' AND chat_type = 'private' AND chat_id = ?3))");
     if (statement.has_error()) return lighter::outcome_error(statement.error());
     statement->bind(1, id);
     statement->bind(2, chat.type);

@@ -3,7 +3,10 @@
 #include <algorithm>
 #include <chrono>
 #include <format>
+#include <limits>
 #include <optional>
+#include <set>
+#include <tuple>
 #include <utility>
 #include <variant>
 
@@ -41,6 +44,38 @@ constexpr std::string_view k_speaker_role = "你在 QQ 聊天里就是{name}（�
                                             "要说话，就由你写出她要发的话。";
 /// A round's analysis as logged in planner_turns.
 constexpr usize k_logged_analysis_bytes = 400;
+
+using CallSignature = std::pair<std::string, std::string>;
+
+CallSignature signature_of(const provider::ToolCall &call) { return {call.name, glz::write_json(call.input).value_or("null")}; }
+
+/// Built-in handlers expose their results as receipts. Match their success
+/// forms, using the dispatch counter separately to exclude validation errors.
+bool succeeded(const provider::ToolCall &call, const Step &step) {
+    const std::string_view name = call.name;
+    const std::string_view receipt = step.receipt;
+    if (name == "inspect_self" || name == "find_tools" || name == "search_history") return true;
+    if (name == "view_sticker") return !step.extra.empty();
+    if (name == "find_sticker") return receipt.starts_with("找到这些：") || receipt == "没找到能发的表情包。";
+    if (name == "look_up_person") return receipt.starts_with("她记得") || receipt.starts_with("她对");
+    if (name == "look_up_term") return !trim(string_field(call.input, "term")).empty();
+    if (name == "update_sticker" || name == "update_fact") return receipt.starts_with("已更新 ");
+    if (name == "merge_stickers") return receipt.starts_with("已将表情包 ");
+    if (name == "remember") return receipt.starts_with("记住了关于 ");
+    if (name == "forget_fact") return receipt.starts_with("已忘掉 ");
+    if (name == "search_web") return receipt.starts_with("查到的：");
+    if (name == "find_expressions") return receipt.starts_with("可以借鉴这些说话方式与行为");
+    if (name == "set_reminder") return receipt.starts_with("定好了：");
+    if (name == "cancel_reminder") return receipt.starts_with('r');
+    if (name == "recall_own_message") return receipt.starts_with("她撤回了 #");
+    if (name == "run_script") return receipt.starts_with("exit=0 signal=0 timeout=false ");
+    if (name == "query_onebot_action") {
+        constexpr std::string_view errors[]{"不支持动作",   "params 不是合法",     "私聊不能", "只能查询",
+                                            "这条消息没有", "OneBot 客户端未连接", "调用 "};
+        return !std::ranges::any_of(errors, [&](std::string_view prefix) { return receipt.starts_with(prefix); });
+    }
+    return false;
+}
 
 /// At most `limit` bytes of `text`, cut at a code point boundary.
 std::string first_bytes(std::string_view text, usize limit) {
@@ -177,6 +212,9 @@ Task<> Responder::run_turn(store::ChatKey chat) {
 
     const auto &settings = config.chat;
     const i64 started = now();
+    const i64 last_self_reply_at_start = state.flow.last_self_reply;
+    bool in_active_chat = last_self_reply_at_start > 0 && started >= last_self_reply_at_start &&
+                          started - last_self_reply_at_start <= settings.active_window_seconds;
     const auto opened = std::chrono::steady_clock::now();
     const i64 day = local_day_start(started, settings.utc_offset_minutes);
     // Learning and sticker tagging have their own budget; they never silence her.
@@ -267,7 +305,15 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         auto found = co_await lighter::with_timeout(find_expressions_for(this, chat, std::move(query), 4), std::chrono::milliseconds(750));
         co_return found ? expression_reference(*found) : std::string();
     };
-    notes.expressions = co_await expression_notes();
+    const auto recall_note = [&]() -> Task<std::string> {
+        if (memory) {
+            if (auto recalled = co_await lighter::with_timeout(memory->recall(chat, rows), std::chrono::milliseconds(1000));
+                recalled && *recalled)
+                co_return memory::render_recall_hint(**recalled, settings.utc_offset_minutes);
+        }
+        co_return std::string();
+    };
+    std::tie(notes.expressions, notes.recall_hint) = co_await lighter::when_all(expression_notes(), recall_note());
     if (knows_people) {
         if (const auto count = memory->visible_fact_count(self.user_id, chat); count > 0)
             notes.self_hint = std::format("她记得自己的 {} 件事（look_up_person self）。", count);
@@ -278,12 +324,6 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             if (const auto count = memory->visible_fact_count(calling->sender_id, chat); count > 0)
                 notes.caller_hint =
                     std::format("她记得 {} 条关于{}(#{})的事（look_up_person）。", count, display_name(*calling), calling->row_id);
-        }
-    }
-    // Recall may need an embedding.
-    if (memory) {
-        if (auto recalled = co_await lighter::with_timeout(memory->recall(chat, rows), std::chrono::milliseconds(1000))) {
-            if (*recalled) notes.recall_hint = memory::render_recall_hint(**recalled, settings.utc_offset_minutes);
         }
     }
     log::info("{} ready for her turn in {} ms", describe(chat),
@@ -383,9 +423,9 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             log::info("{}: {} was recalled; not answering it", describe(chat), plan.target);
             co_return Delivered{.refused = "那条消息已经被撤回了，没有回。"};
         }
-        // Nobody called her and she herself doubts it was said to her: most
-        // such replies stay unsaid, as a person mostly keeps out of others' talk.
-        if (chat.type == "group" && !called && !must_speak && (plan.to_her == "no" || plan.to_her == "unsure") &&
+        // Once she speaks during this turn she can keep chatting when unsure.
+        in_active_chat |= state.flow.last_self_reply > 0 && state.flow.last_self_reply != last_self_reply_at_start;
+        if (chat.type == "group" && !called && !must_speak && (plan.to_her == "no" || (!in_active_chat && plan.to_her == "unsure")) &&
             std::uniform_real_distribution<double>(0.0, 1.0)(rng) < settings.unaddressed_drop_probability) {
             log::info("{} holds back a reply to {} (to her {}): {}", describe(chat), plan.target, plan.to_her,
                       glz::write_json(plan.messages).value_or("[]"));
@@ -424,6 +464,9 @@ Task<> Responder::run_turn(store::ChatKey chat) {
     i64 seen_row = 0;
     std::string ended = "model call failed";
     bool over = false;
+    std::vector<CallSignature> previous_stalled_calls;
+    std::set<CallSignature> successful_calls;
+    usize failure_streak = 0;
     for (usize round = 0; round < k_max_rounds && !over; ++round) {
         TurnTail tail = notes;
         tail.first_new_row = round == 0 ? first_new_row : 0;
@@ -440,6 +483,17 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         if (auto pending = store.pending_reminders(chat); pending.has_value())
             tail.reminders = render_reminders(*pending, settings.utc_offset_minutes);
         tail.now = now();
+        // Orchestrator merge hook: move to tail.rhythm / tail.people_brief once TurnTail adds them.
+        const i64 rhythm_start = tail.first_new_row > 0 ? tail.first_new_row : std::numeric_limits<i64>::max();
+        if (auto rhythm = rhythm_summary(rows, rhythm_start, tail.now, state.flow.last_self_reply, settings.active_window_seconds);
+            !rhythm.empty())
+            tail.facts.push_back(std::move(rhythm));
+        if (knows_people) {
+            if (auto briefs = memory->active_speaker_briefs(chat, rows, self.user_id); !briefs.empty()) {
+                briefs.pop_back(); // Each tail fact gets a trailing newline when rendered.
+                tail.facts.push_back(std::move(briefs));
+            }
+        }
         const i64 shown = rows.back().row_id;
         reply_guard.seen_row = shown;
         const auto earlier = memory ? memory->earlier(chat) : std::string();
@@ -489,14 +543,25 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             std::ignore = log_turn({}, {}, {.reason = "no tool call"});
             state.records.push_back(std::move(record));
             if (must_still_speak()) {
+                previous_stalled_calls.clear();
+                failure_streak = 0;
                 co_await refresh();
                 continue;
             }
             ended = analysis.empty() ? std::string("no tool call") : analysis;
             break;
         }
+        std::vector<CallSignature> round_calls;
+        bool round_progress = false;
+        bool only_failures = true;
+        const auto made_progress = [&](const provider::ToolCall &call, bool immediate) {
+            only_failures = false;
+            const bool new_call = successful_calls.insert(signature_of(call)).second;
+            round_progress |= immediate || new_call;
+        };
         std::string skipped; // why the rest of the round's calls are not run
         for (const auto *call : calls) {
+            round_calls.push_back(signature_of(*call));
             if (!skipped.empty()) {
                 record.outcomes.push_back({.call_id = call->id, .receipt = skipped});
                 continue;
@@ -544,12 +609,23 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                 } else if (!dispatched) {
                     record.outcomes.push_back({.call_id = call->id, .receipt = std::format("请通过 call_tool 使用 {}。", active->name)});
                 } else {
-                    record.outcomes.push_back(co_await mcp->call(*external, *active, mcp_budget));
+                    auto outcome = co_await mcp->call(*external, *active, mcp_budget);
+                    if (!tool_outcome_is_error(outcome.kind)) made_progress(*active, false);
+                    record.outcomes.push_back(std::move(outcome));
                 }
                 continue;
             }
+            const auto handler = std::ranges::find(handlers, std::string_view(active->name), &ToolHandler::name);
+            const auto used_before = handler == handlers.end() ? 0 : handler->used;
+            const auto replies_before = replies;
             auto step =
                 co_await execute_tool_call(handlers, *active, std::move(parsed), turn_id, analysis, must_still_speak(), replies > 0);
+            if (handler != handlers.end() && handler->used > used_before) {
+                const bool immediate = replies > replies_before || (active->name == "wait" && step.next == Next::PAUSE) ||
+                                       (active->name == "poke" && step.receipt.starts_with("她戳了戳 ")) ||
+                                       (active->name == "react" && step.receipt.starts_with("她对 #"));
+                if (immediate || succeeded(*active, step)) made_progress(*active, immediate);
+            }
             record.outcomes.push_back({.call_id = call->id, .receipt = step.receipt});
             for (auto &part : step.extra) record.extra.push_back(std::move(part));
             if (step.next == Next::PAUSE) skipped = "没有执行：等完先看看情况，再决定要不要做。";
@@ -560,6 +636,14 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             }
         }
         state.records.push_back(std::move(record));
+        failure_streak = only_failures ? failure_streak + 1 : 0;
+        std::ranges::sort(round_calls);
+        if (!over && !round_progress && (round_calls == previous_stalled_calls || failure_streak >= 3)) {
+            over = true;
+            ended = "loop guard";
+            log::warn("{} stopped a stalled turn after {} rounds", describe(chat), round + 1);
+        }
+        previous_stalled_calls = round_progress ? std::vector<CallSignature>{} : std::move(round_calls);
         if (!over) co_await refresh();
     }
 

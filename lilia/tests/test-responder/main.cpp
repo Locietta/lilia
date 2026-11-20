@@ -1310,10 +1310,12 @@ Task<> test_tool_limits() {
     Harness h(tasks);
     h.config.model.web_search = true;
     // The model keeps searching, a round at a time, until it is told to stop.
-    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    usize queries = 0;
+    h.model->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (text_of(history.back()).contains("这次已经用过")) return std::vector{test::tool_call("stay_silent", R"({"reason":"查不到"})")};
-        return std::vector{test::tool_call("search_web", R"({"query":"今天的新闻"})")};
+        return std::vector{test::tool_call("search_web", std::format(R"({{"query":"今天的新闻 {}"}})", ++queries))};
     };
+    h.helper->answer = [](const auto &, const auto &) { return std::vector{test::text_answer("这里是新闻摘要。")}; };
 
     std::ignore = h.say(1, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 今天有什么新闻")});
     co_await h.responder->run_turn(k_chat);
@@ -1326,6 +1328,46 @@ Task<> test_tool_limits() {
     co_await h.responder->run_turn(k_chat);
     require(requests.size() == 8 && h.helper->requests.size() == 4, "a new turn searches again");
     co_await tasks.join();
+}
+
+Task<> test_loop_guard() {
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+        Harness h(tasks);
+        usize rounds = 0;
+        std::string ended;
+        h.responder->observer = [&](const store::ChatKey &, const chat::Plan &plan, const auto &) { ended = plan.reason; };
+        h.model->answer = [&](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+            const auto round = ++rounds;
+            const auto id = std::to_string(round);
+            if (scenario == 0) {
+                auto first = test::tool_call("dance", R"({"a":1,"b":2})", id + "a");
+                auto second = test::tool_call("wait", R"({"reason":"missing seconds"})", id + "b");
+                return round % 2 == 0 ? std::vector{second, first} : std::vector{first, second};
+            }
+            if (scenario == 1) {
+                if (round == 1) return std::vector{test::tool_call("dance", "{}", id)};
+                if (round == 2) return std::vector{test::tool_call("wait", "{}", id)};
+                return std::vector{deferred_call("cancel_reminder", R"({"reminder":"r999"})", id)};
+            }
+            if (scenario == 2) {
+                return std::vector{test::tool_call("find_tools", R"({"query":"set_reminder"})", id),
+                                   test::tool_call("dance", "{}", id + "a")};
+            }
+            if (round == 3 || round == 4) return std::vector{test::tool_call("wait", R"({"seconds":1})", id)};
+            if (round == 7) return std::vector{test::tool_call("stay_silent", R"({"reason":"finished"})", id)};
+            return std::vector{test::tool_call("dance", std::format(R"({{"round":{}}})", round), id)};
+        };
+        std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("聊一会儿")});
+        co_await h.responder->run_turn(k_chat);
+        const auto &records = h.responder->chats[k_chat].records;
+        require(records.size() == rounds && !records.back().outcomes.empty(), "guard preserves the final round and its receipts");
+        if (scenario == 0) require(rounds == 2 && ended == "loop guard", "identical failing call sets stop despite changed IDs and order");
+        if (scenario == 1) require(rounds == 3 && ended == "loop guard", "three distinct refusal or error rounds stop the turn");
+        if (scenario == 2) require(rounds == 3 && ended == "loop guard", "a successful new lookup counts once among repeated failures");
+        if (scenario == 3) require(rounds == 7 && ended == "finished", "even identical waits make progress and reset the failure streak");
+        co_await tasks.join();
+    }
 }
 
 Task<> test_private_chats() {
@@ -1662,8 +1704,8 @@ Task<> test_memory_tools() {
     const auto private_self_id = self_private_row->id;
     const auto private_person_id = person_private_row->id;
 
-    // 3. The tail shows counts, while lookups supply the ids. Self and person
-    // calls share the same three-lookup limit.
+    // 3. The tail shows counts and visible speaker briefs. Lookups supply
+    // fact IDs and share the same three-lookup limit.
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"看看记忆"})", "call_silent_3")};
         const auto target = line_number(history, "你还记得我吗");
@@ -1682,9 +1724,9 @@ Task<> test_memory_tools() {
     require(tail.contains(std::format("她记得 2 条关于小明({})的事（look_up_person）。", caller_row)) &&
                 tail.contains("她记得自己的 2 件事（look_up_person self）。"),
             "hints count only group-visible facts and name the caller's row: " + tail);
-    require(!tail.contains("深夜写代码") && !tail.contains("养了一只猫") && !tail.contains("住在杭州") && !tail.contains("喜欢爬山") &&
+    require(tail.contains("- 小明: 喜欢爬山；10001住在杭州") && !tail.contains("深夜写代码") && !tail.contains("养了一只猫") &&
                 !tail.contains("私聊事实") && !tail.contains("[f"),
-            "the tail contains no facts or fact ids: " + tail);
+            "the speaker brief contains only visible human facts, without fact IDs: " + tail);
     const auto receipts = text_of(h.model->requests[first_lookup_request + 1].back());
     require(receipts.contains("她记得的关于自己的事：") && receipts.contains(std::format("[f{}]", self_fact)) &&
                 receipts.contains("深夜写代码") && receipts.contains("她记得的关于小明的事：") &&
@@ -1722,15 +1764,16 @@ Task<> test_memory_tools() {
                 std::ranges::none_of(remaining, [](const auto &fact) { return fact.fact.contains("杭州"); }),
             "forget_fact deletes only the record named by fact_id");
 
-    // A visible fact about an uncalled speaker is not prefetched into a hint.
+    // An uncalled speaker still gets a brief.
     h.model->answer = [](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         return std::vector{test::tool_call("stay_silent", R"({"reason":"看看"})")};
     };
     std::ignore = h.say(6, 10001, "小明", {onebot::text_segment("随便聊聊")}, 30003);
     co_await h.responder->run_turn(k_chat);
     const auto &uncalled_tail = std::get<provider::TextPart>(h.model->requests.back().back().parts.back()).text;
-    require(uncalled_tail.contains("她记得自己的 2 件事（look_up_person self）。") && !uncalled_tail.contains("条关于小明"),
-            "self hints remain on uncalled turns, but caller hints do not: " + uncalled_tail);
+    require(uncalled_tail.contains("她记得自己的 2 件事（look_up_person self）。") && uncalled_tail.contains("- 小明: 喜欢爬山") &&
+                !uncalled_tail.contains("条关于小明"),
+            "uncalled turns still show the speaker brief and self hint: " + uncalled_tail);
 
     // Facts from a private chat alone must not create a group caller hint.
     require(h.store.add_fact({.person_id = 20002, .fact = "只有私聊知道", .quote = "q", .chat = private_chat, .time = h.clock}).has_value(),
@@ -1750,7 +1793,7 @@ Task<> test_memory_tools() {
     std::ignore = h.say(8, 10001, "小明", {onebot::at_segment(30003), onebot::text_segment(" 还记得吗")}, 30003);
     co_await h.responder->run_turn(k_chat);
     const auto &disabled_tail = std::get<provider::TextPart>(h.model->requests[disabled_request].back().parts.back()).text;
-    require(!disabled_tail.contains("look_up_person") &&
+    require(!disabled_tail.contains("look_up_person") && !disabled_tail.contains("喜欢爬山") &&
                 std::ranges::none_of(h.model->tools[disabled_request], [](const auto &tool) { return tool.name == "look_up_person"; }) &&
                 text_of(h.model->requests[disabled_request + 1].back()).contains("现在用不了 look_up_person。"),
             "disabled facts expose neither hints nor the tool, and reject a scripted call");
@@ -1761,11 +1804,33 @@ Task<> test_recall_hint() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
     h.config.memory.enabled = true;
-    h.config.memory.facts = false;
+    h.config.memory.facts = true;
+    h.config.memory.instruction_mode = "field";
+    h.config.learning.enabled = true;
+    h.responder->spawn = [](Task<>) {};
+    require(h.store.learn_expression(k_chat, "聊水果", "聊到果干", 10).has_value(), "seed a learned expression");
+    require(h.store.add_fact({.person_id = 20001, .fact = "爱吃梨", .chat = k_chat}).has_value(), "seed a speaker fact");
     retrieval::Retriever retriever(h.config.memory, h.store);
-    retriever.backend = [](std::vector<std::string> texts, std::string) -> Task<Result<std::vector<retrieval::Vector>>> {
+    lighter::Event both_queries_started;
+    bool expression_started = false;
+    bool recall_started = false;
+    bool expressions_overlapped = false;
+    bool recall_overlapped = false;
+    retriever.backend = [&](std::vector<std::string> texts, std::string instruction) -> Task<Result<std::vector<retrieval::Vector>>> {
+        expression_started |= instruction == retrieval::k_expression_task;
+        recall_started |= instruction == retrieval::k_recall_task;
+        if (expression_started && recall_started) both_queries_started.set();
+        if (instruction == retrieval::k_expression_task) {
+            co_await both_queries_started.wait();
+            expressions_overlapped = true;
+        }
+        if (instruction == retrieval::k_recall_task) {
+            co_await both_queries_started.wait();
+            recall_overlapped = true;
+        }
         std::vector<retrieval::Vector> vectors;
-        for (const auto &text : texts) vectors.push_back(text.contains("芒果") ? retrieval::Vector{1, 0} : retrieval::Vector{0, 1});
+        for (const auto &text : texts)
+            vectors.push_back(text.contains("芒果") || text.contains("聊水果") ? retrieval::Vector{1, 0} : retrieval::Vector{0, 1});
         co_return vectors;
     };
     memory::Memory memory(h.config.memory, "莉莉娅", 480, h.store, retriever);
@@ -1799,10 +1864,13 @@ Task<> test_recall_hint() {
     };
     std::ignore = h.say(5, 20001, "小明", {onebot::text_segment("聊聊芒果")});
     co_await h.responder->run_turn(k_chat);
+    require(expressions_overlapped && recall_overlapped, "both pre-flight queries must reach the handshake before either completes");
     const auto &tail = std::get<provider::TextPart>(h.model->requests.back().back().parts.back()).text;
     require(tail.contains("可能有关的旧聊天：10-03 晚上「聊到芒果」（search_history 可查）。") &&
                 !tail.contains("芒果完整摘要包含具体细节") && !tail.contains("另一条线索"),
             "a matching old summary reaches the tail only as its first-cue pointer: " + tail);
+    require(tail.contains("聊到果干") && tail.contains("- 小明: 爱吃梨") && tail.contains("本轮新消息 1 条"),
+            "expression results, speaker facts, and rhythm reach the same tail");
     co_await tasks.join();
 }
 
@@ -1923,20 +1991,20 @@ Task<> test_batching() {
     ChatConfig settings;
     chat::Flow flow;
     flow.arrive({.sender_id = 1}, 100);
-    require(chat::debounce_wait(flow, settings, 100) == 10, "quiet starts at newest arrival");
+    require(chat::debounce_wait(flow, settings, 100) == 6, "quiet starts at newest arrival");
     flow.arrive({.sender_id = 2}, 108);
-    require(flow.first_arrival == 100 && chat::debounce_wait(flow, settings, 110) == 8, "arrivals extend quiet only");
-    require(chat::debounce_wait(flow, settings, 118) == 0, "quiet boundary starts turn");
-    flow.last_arrival = 143;
-    require(chat::debounce_wait(flow, settings, 144) == 1, "oldest arrival bounds continuous chatter");
-    flow.addressed = 1;
-    flow.last_arrival = 110;
-    require(chat::debounce_wait(flow, settings, 111) == 3, "called quiet timing");
+    require(flow.first_arrival == 100 && chat::debounce_wait(flow, settings, 110) == 4, "arrivals extend quiet only");
+    require(chat::debounce_wait(flow, settings, 114) == 0, "quiet boundary starts turn");
     flow.last_arrival = 114;
-    require(chat::debounce_wait(flow, settings, 114) == 1, "called age timing");
+    require(chat::debounce_wait(flow, settings, 114) == 1, "oldest arrival bounds continuous chatter");
+    flow.addressed = 1;
+    flow.last_arrival = 105;
+    require(chat::debounce_wait(flow, settings, 105) == 3, "called quiet timing");
+    flow.last_arrival = 109;
+    require(chat::debounce_wait(flow, settings, 109) == 1, "called age timing");
     flow.addressed.reset();
     flow.named = 1;
-    require(chat::debounce_wait(flow, settings, 115) == 0, "name also selects called age cap");
+    require(chat::debounce_wait(flow, settings, 110) == 0, "name also selects called age cap");
     flow.named.reset();
     flow.arrive({.from_self = true}, 114);
     require(chat::debounce_wait(flow, settings, 114) > 0, "own messages do not count toward size");
@@ -1948,7 +2016,64 @@ Task<> test_batching() {
     std::ignore = flow.consume();
     require(!flow.first_arrival && chat::debounce_wait(flow, settings, 114) == 0, "consumption resets first arrival");
     flow.arrive({.sender_id = 1}, 200);
-    require(flow.first_arrival == 200 && chat::debounce_wait(flow, settings, 200) == 10, "new batch has new age");
+    require(flow.first_arrival == 200 && chat::debounce_wait(flow, settings, 200) == 6, "new batch has new age");
+    flow.last_self_reply = 20;
+    require(chat::debounce_wait(flow, settings, 200) == 4, "active quiet applies at the inclusive window boundary");
+    require(chat::debounce_wait(flow, settings, 201) == 5, "normal quiet resumes beyond the active window");
+    flow.last_self_reply = 201;
+    require(chat::debounce_wait(flow, settings, 200) == 6, "future reply timestamps do not make a chat active");
+    flow.arrive({.sender_id = 2}, 211);
+    require(chat::debounce_wait(flow, settings, 211) == 1, "active age limit applies");
+    flow.addressed = 1;
+    require(chat::debounce_wait(flow, settings, 211) == 0, "called tier wins over active tier");
+    flow.addressed.reset();
+    std::ignore = flow.consume();
+    require(flow.last_self_reply == 201, "consuming arrivals preserves participation");
+
+    flow.arrive({.sender_id = 1}, 400);
+    flow.arrive({.sender_id = 2}, 401);
+    flow.arrive({.from_self = true}, 402);
+    require(chat::debounce_wait(flow, settings, 402) == 6, "two other messages and an own message are not a burst");
+    flow.arrive({.sender_id = 1}, 403);
+    require(chat::debounce_wait(flow, settings, 403) == 4, "three closely spaced messages cap the quiet period");
+    flow.arrive({.sender_id = 2}, 411);
+    require(chat::debounce_wait(flow, settings, 411) == 1, "burst caps the age period");
+    flow.last_arrival = 412;
+    require(chat::debounce_wait(flow, settings, 412) == 0, "a 12-second span still counts as a burst");
+    flow.arrive({.sender_id = 2}, 413);
+    require(chat::debounce_wait(flow, settings, 413) == 2, "elapsed age cap is normal for a wider span");
+    settings.called_quiet_seconds = 8;
+    settings.called_max_seconds = 20;
+    flow.addressed = 1;
+    flow.last_arrival = 409;
+    require(chat::debounce_wait(flow, settings, 409) == 8, "burst does not override configured called quiet");
+    settings.debounce_quiet_seconds = 0;
+    require(chat::debounce_wait(flow, settings, 409) == 0, "zero normal quiet disables debounce even when called");
+    co_return;
+}
+
+Task<> test_rhythm_summary() {
+    std::vector<store::StoredMessage> rows{
+        {.sender_id = 1, .time = 100, .row_id = 1}, {.sender_id = 0, .time = 217, .row_id = 2},
+        {.sender_id = 2, .time = 220, .row_id = 3}, {.sender_id = 2, .time = 225, .row_id = 4},
+        {.sender_id = 1, .time = 223, .row_id = 5}, {.sender_id = k_self, .time = 226, .from_self = true, .row_id = 6},
+    };
+    const auto burst = chat::rhythm_summary(rows, 2, 230, 226, 180);
+    require(burst.contains("本轮新消息 3 条（跨度 5 秒") && burst.contains("wait") && burst.contains("最近 5 条里你发了 1 条") &&
+                burst.contains("距你上次发言 4 秒（你正在这段对话里）"),
+            "a burst excludes notices and own messages and reports participation");
+    rows.erase(rows.begin() + 3, rows.begin() + 5);
+    const auto restart = chat::rhythm_summary(rows, 2, 406, 226, 180);
+    require(restart.contains("安静了 2 分钟后新发了 1 条") && restart.contains("距你上次发言 3 分钟（你正在这段对话里）"),
+            "restart gap ignores notices and reports active-window boundary in minutes");
+    const auto quiet = chat::rhythm_summary(rows, 6, 407, 226, 180);
+    require(quiet.contains("本轮新消息 0 条") && !quiet.contains("你正在这段对话里"), "an own-only round reports zero new human lines");
+    require(chat::rhythm_summary({rows[1]}, 2, 230, 0, 180).empty() && chat::rhythm_summary({}, 0, 230, 0, 180).empty(),
+            "notice-only and empty rows have no rhythm summary");
+    for (i64 id = 7; id <= 16; ++id) rows.push_back({.sender_id = 2, .time = 226 + id, .row_id = id});
+    const auto steady = chat::rhythm_summary(rows, 16, 250, 0, 180);
+    require(steady.contains("本轮新消息 1 条。最近 10 条里你发了 0 条") && !steady.contains("距你上次发言"),
+            "participation samples only the newest ten chat lines");
     co_return;
 }
 
@@ -2127,18 +2252,54 @@ Task<> test_unaddressed_reply_held_back() {
     std::ignore = h.say(3, 20001, "小明", {onebot::text_segment("后天吃什么")});
     co_await h.responder->run_turn(k_chat);
     require(h.sent == std::vector<std::string>{"火锅"}, "likely is sent");
+    require(h.responder->chats[k_chat].flow.last_self_reply == h.clock, "a sent reply records the chat's last participation");
+    to_her = "unsure";
+    h.sent.clear();
+    std::ignore = h.say(4, 20001, "小明", {onebot::text_segment("下顿吃什么")});
+    co_await h.responder->run_turn(k_chat);
+    require(h.sent == std::vector<std::string>{"火锅"}, "unsure can reply during the active window even with a drop probability of one");
+    to_her = "no";
+    h.sent.clear();
+    std::ignore = h.say(5, 20001, "小明", {onebot::text_segment("哪天吃什么")});
+    co_await h.responder->run_turn(k_chat);
+    require(h.sent.empty(), "no is still held back during the active window");
     // Called by name: even "no" goes out.
     to_her = "no";
     h.sent.clear();
-    std::ignore = h.say(4, 20001, "小明", {onebot::text_segment("莉莉娅你说大后天吃什么")});
+    std::ignore = h.say(6, 20001, "小明", {onebot::text_segment("莉莉娅你说大后天吃什么")});
     co_await h.responder->run_turn(k_chat);
     require(h.sent == std::vector<std::string>{"火锅"}, "a reply when she is called is never held back");
+    to_her = "unsure";
+    h.sent.clear();
+    h.responder->chats[k_chat].flow.last_self_reply = h.clock + 30;
+    std::ignore = h.say(7, 20001, "小明", {onebot::text_segment("午饭吃什么")});
+    co_await h.responder->run_turn(k_chat);
+    require(h.sent.empty(), "a future reply timestamp does not mark the turn active");
     // Probability 0 sends everything.
     h.config.chat.unaddressed_drop_probability = 0.0;
     h.sent.clear();
-    std::ignore = h.say(5, 20001, "小明", {onebot::text_segment("周末吃什么")});
+    std::ignore = h.say(8, 20001, "小明", {onebot::text_segment("周末吃什么")});
     co_await h.responder->run_turn(k_chat);
     require(h.sent == std::vector<std::string>{"火锅"}, "nothing held back at probability 0");
+    co_await tasks.join();
+}
+
+Task<> test_active_after_reply() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    h.config.chat.unaddressed_drop_probability = 1.0;
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"说完了"})")};
+        const auto target = line_number(history, "周末去哪儿");
+        return std::vector{
+            test::tool_call("reply", std::format(R"({{"target":"{}","to_her":"likely","text":"可以去郊外"}})", target), "first"),
+            test::tool_call("reply", std::format(R"({{"target":"{}","to_her":"unsure","text":"还能去书店"}})", target), "second"),
+        };
+    };
+    std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("周末去哪儿")});
+    co_await h.responder->run_turn(k_chat);
+    require(h.sent == std::vector<std::string>{"可以去郊外", "还能去书店"},
+            "a successful reply makes the next call active in the same round");
     co_await tasks.join();
 }
 
@@ -2730,11 +2891,11 @@ Task<> test_look_up_term() {
     require(long_unknown_receipt.size() <= 600 && long_unknown_receipt.contains("…"),
             "an echoed long term is truncated with a marker: " + long_unknown_receipt);
 
-    // 4. Test 3-call limit per turn
+    // 4. Distinct queries exercise the three-call limit without stalling.
     int calls = 0;
-    h.model->answer = [&calls](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+    h.model->answer = [&calls](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (++calls <= 4) {
-            return std::vector{test::tool_call("look_up_term", R"({"term":"T0"})")};
+            return std::vector{test::tool_call("look_up_term", std::format(R"({{"term":"T{}"}})", calls - 1))};
         }
         return std::vector{test::tool_call("stay_silent", R"({"reason":"达到上限"})")};
     };
@@ -2917,6 +3078,7 @@ Task<> test_media_behaviour_retrieval() {
 int main() {
     try {
         for (auto *test : {&test_batching,
+                           &test_rhythm_summary,
                            &test_stale_reply,
                            &test_stop_between_bubbles,
                            &test_expression_deadline,
@@ -2944,6 +3106,7 @@ int main() {
                            &test_planner_mistakes,
                            &test_tool_dispatcher,
                            &test_tool_limits,
+                           &test_loop_guard,
                            &test_private_chats,
                            &test_no_pokes_in_private,
                            &test_only_latest_turn_replayed,
@@ -2956,6 +3119,7 @@ int main() {
                            &test_reply_bubble_delivery,
                            &test_direct_reply,
                            &test_unaddressed_reply_held_back,
+                           &test_active_after_reply,
                            &test_reminders,
                            &test_self_state_snapshot,
                            &test_self_state_unknowns_and_limits,

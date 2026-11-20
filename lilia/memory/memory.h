@@ -113,6 +113,12 @@ struct Memory {
     /// Number of this person's facts visible in `chat`, without retrieval.
     usize visible_fact_count(i64 person_id, const store::ChatKey &chat);
 
+    /// Concise visible facts for the newest distinct speakers in `rows`
+    /// (excluding `self_id` and notices), bounded by speaker count, facts per
+    /// speaker and total UTF-8 bytes; empty when none.
+    std::string active_speaker_briefs(const store::ChatKey &chat, const std::vector<store::StoredMessage> &rows, i64 self_id,
+                                      usize max_speakers = 4, usize facts_per_speaker = 2, usize max_bytes = 600);
+
     /// What she has said about herself (facts stored under `self_id`) that can
     /// be shown in `chat` (private-chat facts stay in their own private chat) and
     /// bear on `context`: the `limit` closest plus the newest few, oldest
