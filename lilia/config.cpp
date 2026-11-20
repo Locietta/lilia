@@ -70,9 +70,9 @@ void expand_paths(Config &config) {
 /// Every secret setting, with its name for error messages.
 std::vector<std::pair<std::string *, std::string>> secret_fields(Config &config) {
     std::vector<std::pair<std::string *, std::string>> fields{
-        {&config.onebot.access_token, "onebot.access_token"},     {&config.model.api_key, "model.api_key"},
-        {&config.model.chat_api_key, "model.chat_api_key"},       {&config.memory.api_key, "memory.api_key"},
-        {&config.search.hosted.api_key, "search.hosted.api_key"},
+        {&config.onebot.access_token, "onebot.access_token"}, {&config.model.api_key, "model.api_key"},
+        {&config.model.chat_api_key, "model.chat_api_key"},   {&config.decision.api_key, "decision.api_key"},
+        {&config.memory.api_key, "memory.api_key"},           {&config.search.hosted.api_key, "search.hosted.api_key"},
     };
     for (auto &fallback : config.model.fallbacks) fields.emplace_back(&fallback.api_key, "model.fallbacks.api_key");
     for (auto &fallback : config.model.helper_fallbacks) fields.emplace_back(&fallback.api_key, "model.helper_fallbacks.api_key");
@@ -132,6 +132,19 @@ Result<Config> parse_config(std::string_view text) {
         if (engine.kind != "deepseek" && engine.kind != "tavily" && engine.kind != "exa")
             return lighter::outcome_error(Error::config("search.engines: kind must be \"deepseek\", \"tavily\" or \"exa\""));
     }
+    const auto in_unit = [](double value) { return value >= 0.0 && value <= 1.0; };
+    const auto &dec = config.decision;
+    if (!dec.timeout_seconds || dec.gate_mid_burst_wait_seconds > 30) {
+        return lighter::outcome_error(Error::config("decision: timeout_seconds must be positive and gate_mid_burst_wait_seconds <= 30"));
+    }
+    if (!in_unit(dec.jargon_similar_threshold) || !in_unit(dec.review_keep_threshold) || !in_unit(dec.review_behaviour_threshold) ||
+        !in_unit(dec.gate_silent_threshold) || !in_unit(dec.gate_non_target_threshold) || !in_unit(dec.gate_to_her_guard) ||
+        !in_unit(dec.gate_mid_burst_threshold)) {
+        return lighter::outcome_error(Error::config("decision: thresholds must be in [0, 1]"));
+    }
+    if (dec.enabled && (dec.model.empty() || dec.base_url.empty())) {
+        return lighter::outcome_error(Error::config("decision: model and base_url are required when enabled"));
+    }
     return config;
 }
 
@@ -164,7 +177,8 @@ Result<Config> load_config(const std::filesystem::path &path, bool resolve_secre
     auto fields = secrets;
     fields.insert(fields.end(), references.begin(), references.end());
     for (const auto &[secret, field] : fields) {
-        if (!config->memory.enabled && field.starts_with("memory.") && is_reference(*secret)) {
+        if ((!config->memory.enabled && field.starts_with("memory.") && is_reference(*secret)) ||
+            (!config->decision.enabled && field.starts_with("decision.") && is_reference(*secret))) {
             secret->clear();
             continue;
         }

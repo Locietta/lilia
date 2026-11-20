@@ -28,6 +28,7 @@
 #include <lilia/provider/anthropic.h>
 #include <lilia/provider/fallback.h>
 #include <lilia/provider/google.h>
+#include <lilia/provider/google_decision.h>
 #include <lilia/provider/opencode.h>
 #include <lilia/store/store.h>
 
@@ -226,6 +227,17 @@ provider::Provider make_summarizer(const ModelConfig &model) {
     return make_helper(model, model.helper(), 2'000, true);
 }
 
+std::optional<provider::DecisionClient> make_decision(const Config &config) {
+    const auto &dec = config.decision;
+    if (!dec.enabled) return std::nullopt;
+    const bool own_key = !dec.api_key.empty();
+    return pro::make_proxy<provider::DecisionFacade, google_decision::Client>(google_decision::ClientOptions{
+        .auth = provider::api_key_auth(own_key ? dec.api_key : config.model.api_key, own_key ? dec.bearer : config.model.bearer),
+        .base_url = dec.base_url,
+        .model = dec.model,
+    });
+}
+
 provider::Provider make_digester(const ModelConfig &model) { return make_helper(model, model.helper(), 1'200); }
 
 provider::Provider make_searcher(const Config &config) {
@@ -283,6 +295,7 @@ std::unique_ptr<chat::Responder> probe_responder(const Config &config, store::St
         return nullptr;
     }
     responder->fallbacks = make_fallbacks(config.model);
+    responder->decision = make_decision(config);
     responder->chat_prompt = chat_prompt;
     responder->realtime = false;
     responder->scripts_enabled = false;
@@ -364,6 +377,7 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
         co_return 1;
     }
     responder.fallbacks = make_fallbacks(config.model);
+    responder.decision = make_decision(config);
     auto web = search::make_web(config.search);
     responder.web = &web;
     responder.digester = make_digester(config.model);
@@ -994,6 +1008,8 @@ Task<int> run_learn(Config config, std::filesystem::path log) {
     lighter::TaskGroup tasks(lighter::EventLoop::current());
     learn::Learner learner(config.learning, config.chat.name, config.chat.aliases, *store, make_learner(config.model),
                            [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
+    learner.decision = make_decision(config);
+    learner.decision_config = config.decision;
     const usize batch = std::max<usize>(config.learning.batch_messages, 2);
     std::vector<learn::Line> lines;
     for (const auto &line : *parsed) {
@@ -1054,6 +1070,8 @@ Task<int> learn_history(Config config, std::vector<i64> groups, usize count, std
     lighter::TaskGroup tasks(lighter::EventLoop::current());
     learn::Learner learner(config.learning, config.chat.name, config.chat.aliases, *store, make_learner(config.model),
                            [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
+    learner.decision = make_decision(config);
+    learner.decision_config = config.decision;
     learner.frequency_chats = config.chat.groups;
     retrieval::Retriever retriever(config.memory, *store);
     if (config.memory.enabled) learner.retriever = &retriever;
@@ -1160,6 +1178,8 @@ Task<int> review_expressions(Config config, bool apply, std::vector<std::string>
     lighter::TaskGroup tasks(lighter::EventLoop::current());
     learn::Learner learner(config.learning, config.chat.name, config.chat.aliases, apply ? *store : *scratch, make_learner(config.model),
                            [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
+    learner.decision = make_decision(config);
+    learner.decision_config = config.decision;
     std::vector<i64> rejected;
     for (usize start = 0; start < rows->size(); start += k_review_batch) {
         const usize end = std::min(rows->size(), start + k_review_batch);

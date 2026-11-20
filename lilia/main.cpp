@@ -477,6 +477,7 @@ Task<int> run_app(const Config &config) {
     responder.mcp = std::make_shared<mcp::Manager>(config.mcp);
     responder.mcp->start([&tasks](Task<> task) { tasks.spawn(std::move(task)); });
     responder.fallbacks = make_fallbacks(config.model);
+    responder.decision = make_decision(config);
     auto web = search::make_web(config.search);
     responder.web = &web;
     responder.digester = make_digester(config.model);
@@ -485,6 +486,8 @@ Task<int> run_app(const Config &config) {
     responder.archiver = &archiver;
     learn::Learner learner(config.learning, config.chat.name, config.chat.aliases, *store, make_learner(config.model),
                            [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
+    learner.decision = make_decision(config);
+    learner.decision_config = config.decision;
     if (config.learning.enabled) responder.learner = &learner;
     learner.frequency_chats = config.chat.groups;
     sticker::Collector collector(config.stickers, data_dir, *store, [&tasks](Task<> task) { tasks.spawn(std::move(task)); });

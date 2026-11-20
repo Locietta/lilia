@@ -298,10 +298,48 @@ struct McpConfig {
     std::vector<McpServerConfig> servers;
 };
 
+struct DecisionConfig {
+    /// Use Google's Gemini Decisions API (`gemini-decision-1`) for fast,
+    /// zero-output-token scoring and gating on selected pipeline stages.
+    bool enabled = false;
+    std::string base_url = "https://generativelanguage.googleapis.com";
+    /// Secret; empty inherits `model.api_key` (and `model.bearer`).
+    std::string api_key;
+    bool bearer = false;
+    std::string model = "gemini-decision-1";
+    u32 timeout_seconds = 10;
+
+    /// Stage 1: compare jargon context meaning against word-only meaning.
+    bool jargon_compare = true;
+    /// Stage 2: review extracted expressions/behaviours in one shared-prefill call.
+    bool review = true;
+    /// Stage 3: pre-gate unaddressed, non-active-window group turns before waking the chat model.
+    bool speaking_gate = true;
+
+    /// Probability thresholds (0..1):
+    /// jargon_compare: p(similar) >= threshold => ordinary word (not slang).
+    double jargon_similar_threshold = 0.5;
+    /// review: p(keep) < threshold (or choice != "keep") => rejected.
+    double review_keep_threshold = 0.5;
+    double review_behaviour_threshold = 0.65;
+    /// speaking_gate: drop silently when:
+    /// - p(should_engage) < gate_silent_threshold && p(to_lilia) < gate_to_her_guard, OR
+    /// - addressee in {others, closing} && p(should_engage) < gate_non_target_threshold && p(to_lilia) < gate_to_her_guard.
+    double gate_silent_threshold = 0.22;
+    double gate_non_target_threshold = 0.45;
+    double gate_to_her_guard = 0.20;
+    /// speaking_gate: when p(mid_burst) >= threshold, pause briefly once before re-evaluating.
+    double gate_mid_burst_threshold = 0.75;
+    u32 gate_mid_burst_wait_seconds = 4;
+    /// Include archived images of new messages in speaking_gate input.
+    bool gate_images = true;
+};
+
 struct Config {
     McpConfig mcp;
     OneBotConfig onebot;
     ModelConfig model;
+    DecisionConfig decision;
     SearchConfig search;
     ChatConfig chat;
     ArchiveConfig archive;

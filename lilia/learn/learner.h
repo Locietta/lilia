@@ -11,6 +11,7 @@
 
 #include <lilia/config.h>
 #include <lilia/onebot/types.h>
+#include <lilia/provider/decision.h>
 #include <lilia/provider/history.h>
 #include <lilia/provider/provider.h>
 #include <lilia/retrieval/retriever.h>
@@ -104,6 +105,15 @@ LearnerRequest build_review_request(std::string_view prompt, const std::vector<L
 /// nullopt when the review tool was not called.
 std::optional<std::vector<Rejected>> parse_review(const std::vector<provider::OutputItem> &items, usize count);
 
+/// Decision API review request: shared untrusted items + optional source
+/// context, with one parallel choice question per candidate.
+provider::DecisionRequest build_review_decision(const std::vector<Learned> &learned, const std::vector<Line> &lines = {},
+                                                std::string_view self_name = {});
+
+/// nullopt when any candidate answer is missing from the decision result.
+std::optional<std::vector<Rejected>> parse_review_decision(const provider::DecisionResult &result, const std::vector<Learned> &learned,
+                                                           double keep_threshold, double behaviour_threshold);
+
 LearnerRequest build_jargon_request(std::string_view prompt, const std::vector<Line> &lines, std::string_view self_name);
 
 /// Words in the jieba dictionary with frequency >= 500 are common everyday words.
@@ -137,6 +147,11 @@ std::optional<Meaning> parse_meaning(const std::vector<provider::OutputItem> &it
 LearnerRequest build_compare_request(std::string_view prompt, std::string_view first, std::string_view second);
 /// nullopt when record_comparison was not called.
 std::optional<bool> parse_similar(const std::vector<provider::OutputItem> &items);
+
+/// Decision API comparison between context-inferred meaning and word-only meaning.
+provider::DecisionRequest build_jargon_compare_decision(std::string_view first, std::string_view second);
+/// nullopt when `is_similar` is missing from the decision result.
+std::optional<bool> parse_jargon_compare_decision(const provider::DecisionResult &result, double similar_threshold);
 
 /// Whether chats `a` and `b` share learned material under `groups` (each a
 /// sharing group; 0 means every chat). Empty `groups`: everything is shared;
@@ -204,6 +219,9 @@ struct Learner {
     std::string compare_prompt;
     store::Store &store;
     provider::Provider provider;
+    /// Optional Gemini Decisions client for `jargon_compare` and `review`.
+    std::optional<provider::DecisionClient> decision;
+    DecisionConfig decision_config;
     Spawn spawn;
     /// Embeds new patterns when set (memory on).
     retrieval::Retriever *retriever = nullptr;

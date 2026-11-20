@@ -802,3 +802,45 @@ Empty text parts are skipped; a request without conversation contents fails
 with a protocol error before HTTP. Google 400 `INVALID_ARGUMENT` errors reporting
 that the input token count exceeds the limit are classified as
 `CONTEXT_EXHAUSTED`, allowing the existing context recovery path to handle them.
+
+## Gemini Decisions API (`decision`)
+
+When `decision.enabled` is true, `google_decision::Client` calls Google's
+Decisions API (`POST /v1beta/decisions`, model `gemini-decision-1`, zero output
+tokens) through the `provider::DecisionClient` proxy facade. Every call is
+logged in `llm_calls` with `output_tokens = 0` and fails open to the existing
+generative path on transport/protocol error or timeout.
+
+Three stages are supported (each independently toggleable):
+
+1. **`jargon_compare`** (`decision.jargon_compare`, purpose
+   `decision:jargon_compare`): scores a single `noul` question (`is_similar`)
+   comparing the context-inferred meaning against the word-only meaning;
+   `p(similar) >= decision.jargon_similar_threshold` (default `0.5`) marks the
+   term as an ordinary word.
+2. **`review`** (`decision.review`, purpose `decision:review`): sends the
+   sanitized `<untrusted_review_items>` and optional `<untrusted_source_context>`
+   once as shared prefill with one parallel `choice` question per candidate
+   (normal expressions vs behavioural items use tailored rejection criteria and
+   thresholds `review_keep_threshold = 0.5`, `review_behaviour_threshold = 0.65`),
+   recording structured rejection reasons in `expression_reviews`.
+3. **Unaddressed group speaking gate** (`decision.speaking_gate`, purpose
+   `decision:gate`, `chat/gate.*`): runs before embedding pre-flight and the
+   generative chat loop **only** on unaddressed, non-active-window group turns
+   (`!called && !in_active_chat && !must_speak`). Sends up to 18 recent lines
+   (marking new lines `[NEW]`, plus up to 2 archived images of new lines when
+   `decision.gate_images` is true) with parallel questions `should_engage`
+   (`noul`), `addressee` (`choice`: `to_lilia`, `group`, `others`, `closing`),
+   and `mid_burst` (`noul`).
+   - If `mid_burst >= decision.gate_mid_burst_threshold` (default `0.75`) and
+     not already clearly non-target chatter, pauses once for
+     `decision.gate_mid_burst_wait_seconds` (default `4` s, waking early on
+     `@`/reply) and re-evaluates.
+   - Drops silently (`planner_turns.tool = "gate_silent"`, ignored by
+     `restore_records`) only under a recall-first rule:
+     `p(to_lilia) < decision.gate_to_her_guard` (default `0.20`) AND either
+     `p(should_engage) < decision.gate_silent_threshold` (default `0.22`) or
+     (`addressee` in `{others, closing}` and
+     `p(should_engage) < decision.gate_non_target_threshold`, default `0.45`).
+   - All called (`@`, reply, alias), private, active-window, and `must_speak`
+     turns bypass the gate with zero added latency.

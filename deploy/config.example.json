@@ -40,6 +40,18 @@
     // Lets the planner look things up online (see "search").
     "web_search": true
   },
+  "decision": {
+    // Optional Gemini Decisions API (gemini-decision-1) for fast,
+    // zero-output-token scoring on jargon comparison, expression review, and
+    // unaddressed group speaking pre-gating.
+    "enabled": false,
+    "base_url": "https://generativelanguage.googleapis.com",
+    "api_key": "$GEMINI_API_KEY",
+    "model": "gemini-decision-1",
+    "jargon_compare": true,
+    "review": true,
+    "speaking_gate": true
+  },
   "search": {
     // All asked at once, their results merged ("deepseek", "tavily", "exa").
     "engines": [{ "kind": "deepseek", "api_key": "$DEEPSEEK_API_KEY" }],

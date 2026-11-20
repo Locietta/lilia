@@ -193,6 +193,7 @@ std::deque<TurnRecord> restore_records(const std::vector<store::PlannerTurn> &tu
     i64 last_round = -1;
     u64 cycle = 0;
     for (const auto &turn : turns) {
+        if (turn.tool == "gate_silent") continue;
         if (turn.shown_row <= anchor_row || rows.empty() || turn.shown_row > rows.back().row_id) continue;
         if (records.empty() || turn.cycle != last_cycle || turn.round != last_round) {
             close();

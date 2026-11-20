@@ -16,7 +16,9 @@
 #include <lilia/provider/detail/anthropic_protocol.h>
 #include <lilia/provider/detail/completion_retry.h>
 #include <lilia/provider/fallback.h>
+#include <lilia/provider/google_decision.h>
 #include <lilia/provider/opencode.h>
+#include <lilia/tests/support/fake_decision.h>
 #include <lilia/tests/support/fake_provider.h>
 #include <lilia/tests/support/fake_ws_peer.h>
 
@@ -348,6 +350,117 @@ lighter::Task<> test_chain() {
     require(failed.has_error() && failing->requests.size() == 3, "all fail: the error, after trying each");
 }
 
+void test_google_decision() {
+    using namespace google_decision::protocol;
+    require(request_url({}) == "https://generativelanguage.googleapis.com/v1beta/decisions", "default decision route");
+    require(request_url({.base_url = "https://generativelanguage.googleapis.com/"}) ==
+                "https://generativelanguage.googleapis.com/v1beta/decisions",
+            "trailing slash normalized");
+    require(request_url({.base_url = "https://proxy.example/v1beta"}) == "https://proxy.example/v1beta/decisions", "path prefix kept");
+    require(request_url({.base_url = "https://proxy.example/v1beta/decisions"}) == "https://proxy.example/v1beta/decisions",
+            "explicit decisions route kept");
+
+    provider::DecisionRequest req{
+        .input = {provider::DecisionTextPart{.text = "hello"}},
+        .questions =
+            {{"ok", {.kind = provider::DecisionQuestionKind::NOUL, .instructions = "is ok?"}},
+             {"cat",
+              {.kind = provider::DecisionQuestionKind::CHOICE, .instructions = "pick one", .criteria = {{"a", "alpha"}, {"b", "beta"}}}}},
+    };
+    const auto encoded = encode_request(req, {.model = "gemini-decision-1"});
+    require(encoded.has_value(), "text decision request encodes");
+    glz::generic wire;
+    require(!glz::read_json(wire, *encoded), "request is valid JSON");
+    require(field(wire, "model")->get_string() == "gemini-decision-1", "model encoded");
+    require(field(wire, "input")->is_string() && field(wire, "input")->get_string() == "hello", "single text encodes as string");
+    const auto &qs = *field(wire, "questions");
+    require(field(*field(qs, "ok"), "type")->get_string() == "noul", "noul question encoded");
+    require(field(*field(qs, "cat"), "type")->get_string() == "choice" && field(*field(qs, "cat"), "criteria")->is_object(),
+            "choice question encoded");
+
+    // Multimodal input encodes as array with inline base64 image using mime_type.
+    provider::DecisionRequest mm{
+        .input = {provider::DecisionTextPart{.text = "look:"}, provider::DecisionImagePart{.media_type = "image/png", .data = "AAAA"}},
+        .questions = {{"q", {.kind = provider::DecisionQuestionKind::NOUL, .instructions = "red?"}}},
+    };
+    const auto mm_encoded = encode_request(mm, {.model = "gemini-decision-1"});
+    wire = glz::generic{};
+    require(mm_encoded && !glz::read_json(wire, *mm_encoded), "multimodal decision request encodes");
+    const auto &parts = field(wire, "input")->get_array();
+    require(parts.size() == 2 && field(parts[0], "type")->get_string() == "text" && field(parts[1], "type")->get_string() == "image" &&
+                field(parts[1], "data")->get_string() == "AAAA" && field(parts[1], "mime_type")->get_string() == "image/png",
+            "multimodal parts match Gemini Decisions schema");
+
+    // Validation failures
+    require(encode_request({}, {.model = "gemini-decision-1"}).has_error(), "empty request rejected");
+    require(encode_request(req, {.model = ""}).has_error(), "empty model rejected");
+    provider::DecisionRequest bad_choice{
+        .input = {provider::DecisionTextPart{.text = "x"}},
+        .questions = {{"c", {.kind = provider::DecisionQuestionKind::CHOICE, .instructions = "pick"}}},
+    };
+    require(encode_request(bad_choice, {.model = "gemini-decision-1"}).has_error(), "choice without criteria rejected");
+
+    // Valid response decoding
+    const std::string ok_body = R"({
+        "answers": {
+            "ok": {"type": "noul", "noul": 0.88, "confidence": 0.88},
+            "cat": {"type": "choice", "choice": "a", "confidence": 0.91, "probabilities": {"a": 0.91, "b": 0.09}}
+        },
+        "usage": {"total_input_tokens": 321, "total_output_tokens": 0, "total_tokens": 321}
+    })";
+    const auto decoded = decode_response(ok_body, req, "gemini-decision-1");
+    require(decoded.has_value(), "valid decision response decodes");
+    require(decoded->usage.input_tokens == 321 && decoded->usage.output_tokens == 0 && decoded->usage.total_tokens == 321,
+            "decision usage decoded");
+    require(decoded->answers.at("ok").probability == 0.88 && decoded->answers.at("cat").choice == "a" &&
+                decoded->answers.at("cat").option_probability("b") == 0.09,
+            "decision answers decoded");
+
+    // Error envelopes & malformed responses
+    const auto err400 = decode_status_error(400, R"({"error":{"message":"Unknown parameter","code":"invalid_request"}})");
+    require(err400.status == 400 && !err400.retryable() && err400.api_type == "invalid_request" && err400.detail == "Unknown parameter",
+            "string error code decoded");
+    require(decode_status_error(429, R"({"error":{"message":"quota","status":"RESOURCE_EXHAUSTED"}})").retryable(), "429 is retryable");
+    require(decode_response(R"({"answers":{"ok":{"type":"noul","noul":0.5}}})", req, "m").has_error(), "missing answer rejected");
+    require(
+        decode_response(R"({"answers":{"ok":{"type":"noul","noul":1.5},"cat":{"type":"choice","choice":"a","confidence":0.9}}})", req, "m")
+            .has_error(),
+        "out-of-range probability rejected");
+
+    // Config validation
+    const auto cfg = parse_config(R"({"decision":{"enabled":true,"api_key":"$GEMINI_API_KEY","gate_silent_threshold":0.25}})");
+    require(cfg && cfg->decision.enabled && cfg->decision.gate_silent_threshold == 0.25, "valid decision config parses");
+    require(parse_config(R"({"decision":{"gate_silent_threshold":1.5}})").has_error(), "threshold > 1 rejected");
+    require(parse_config(R"({"decision":{"timeout_seconds":0}})").has_error(), "zero timeout rejected");
+    require(parse_config(R"({"decision":{"enabled":true,"model":""}})").has_error(), "empty model when enabled rejected");
+}
+
+lighter::Task<> test_decide_recorded() {
+    auto store = store::Store::open_memory();
+    require(store.has_value(), "open store");
+    auto state = std::make_shared<test::FakeDecisionClient::State>();
+    state->answer = [](const provider::DecisionRequest &) {
+        return provider::DecisionResult{
+            .answers = {{"q", {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.9, .confidence = 0.9}}},
+            .usage = {.total_tokens = 120, .input_tokens = 120, .output_tokens = 0},
+            .model = "gemini-decision-1",
+            .request_id = "req-42",
+        };
+    };
+    auto client = test::fake_decision_client(state);
+    store::LlmCall call{.time = 100, .chat = {.type = "group", .id = 7}, .model = "gemini-decision-1", .purpose = "decision:gate"};
+    provider::DecisionRequest req{
+        .input = {provider::DecisionTextPart{.text = "hi"}},
+        .questions = {{"q", {.kind = provider::DecisionQuestionKind::NOUL, .instructions = "ok?"}}},
+    };
+    const auto res = co_await decide_recorded(client, req, std::chrono::seconds(5), *store, call);
+    require(res.has_value() && call.input_tokens == 120 && call.output_tokens == 0 && call.stop == "decision" &&
+                call.request_id == "req-42",
+            "decide_recorded populates telemetry fields");
+    const auto chat_tokens = store->tokens_since(0, store::TokenScope::CHATS);
+    require(chat_tokens.has_value() && *chat_tokens == 120, "decision tokens recorded under chat scope");
+}
+
 } // namespace
 
 int main() {
@@ -356,14 +469,18 @@ int main() {
         test_part_cache();
         test_opencode();
         test_google();
+        test_google_decision();
         lighter::EventLoop loop;
         auto task = test_retry_after();
         loop.schedule(task);
         auto chain = test_chain();
         loop.schedule(chain);
+        auto recorded = test_decide_recorded();
+        loop.schedule(recorded);
         loop.run();
         std::ignore = task.value();
         std::ignore = chain.value();
+        std::ignore = recorded.value();
         return 0;
     } catch (const std::exception &e) {
         std::fputs(e.what(), stderr);

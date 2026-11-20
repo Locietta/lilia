@@ -21,7 +21,9 @@
 #include <xmake/bin2obj/chat_private_md.hpp>
 #include <xmake/bin2obj/reply_text_md.hpp>
 
+#include <lilia/calls.h>
 #include <lilia/chat/delivery.h>
+#include <lilia/chat/gate.h>
 #include <lilia/chat/tools/registry.h>
 #include <lilia/json.h>
 #include <lilia/learn/frequency.h>
@@ -216,6 +218,160 @@ Task<> Responder::run_turn(store::ChatKey chat) {
     auto rows = log_window(chat);
     if (rows.empty()) co_return;
     const ChatInfo info{.chat = chat, .chat_name = state.name, .name = settings.name, .self_name = self_name(chat)};
+    const u64 cycle = ++state.cycles;
+
+    // Whom each line is said to, from its @s, quotes and her name; computed
+    // once per row, so the rendered history stays a cacheable prefix.
+    const auto edges_of = [&](const std::vector<store::StoredMessage> &lines) {
+        const auto lookup = [&](i64 message_id) -> std::optional<store::StoredMessage> {
+            if (const auto it = std::ranges::find(lines, message_id, &store::StoredMessage::message_id); it != lines.end()) return *it;
+            auto stored = store.message(chat, message_id);
+            return stored.has_value() && *stored ? std::optional<store::StoredMessage>(**stored) : std::nullopt;
+        };
+        const auto name_of = [&](i64 user) { return person(this, chat, user); };
+        std::vector<LineEdges> out;
+        for (const auto &line : lines) {
+            auto it = state.edges.find(line.row_id);
+            if (it == state.edges.end()) {
+                it = state.edges.emplace(line.row_id, line_edges(line, self.user_id, info.self_name, settings.aliases, lookup, name_of))
+                         .first;
+            }
+            out.push_back(it->second);
+        }
+        // Rows before the window are not shown again.
+        if (!lines.empty()) std::erase_if(state.edges, [&](const auto &entry) { return entry.first < lines.front().row_id; });
+        return out;
+    };
+    // Facts about the lines new to this round, not instructions: the model decides.
+    const auto facts = [&](const std::optional<i64> &called_msg, i64 from_row, const std::vector<LineEdges> &edges) {
+        std::vector<std::string> out;
+        // The notice that called her: a poke, or a reminder of hers.
+        if (const auto it = called_msg ? std::ranges::find(rows, *called_msg, &store::StoredMessage::message_id) : rows.end();
+            it != rows.end() && is_notice(*it)) {
+            out.push_back(it->sender_name == k_reminder_sender ?
+                              std::format("#{} 是你自己定的提醒，到时间了。", it->row_id) :
+                              std::format("#{} 有人戳了戳你（可以用 call_tool 的 poke 戳回去）。", it->row_id));
+        }
+        if (chat.type != "group") return out;
+        const auto join = [](const std::vector<std::string> &items) {
+            std::string joined;
+            for (const auto &item : items) joined += (joined.empty() ? "" : "、") + item;
+            return joined;
+        };
+        // Whom a line @s or quotes is on the line itself (→你, →小明); her
+        // name in the text is not, and may be talk about her.
+        std::vector<std::string> named_rows;
+        for (usize i = 0; from_row > 0 && i < rows.size() && i < edges.size(); ++i) {
+            if (rows[i].row_id < from_row || rows[i].from_self || is_notice(rows[i])) continue;
+            if (!edges[i].to_her && edges[i].names_her) named_rows.push_back(std::format("#{}", rows[i].row_id));
+        }
+        if (!named_rows.empty()) out.push_back(std::format("{} 提到了你的名字。", join(named_rows)));
+        // QQ's 复读: what people are doing, for the model to join or not.
+        if (const auto chain = repeat_chain(rows); chain && chain->people >= 2)
+            out.push_back(std::format("最后 {} 个人在复读「{}」。", chain->people, chain->text));
+        return out;
+    };
+    i64 first_new_row = 0;
+    for (const auto &row : rows) {
+        if (std::ranges::contains(fresh, row.message_id, &store::StoredMessage::message_id)) {
+            first_new_row = row.row_id;
+            break;
+        }
+    }
+    i64 newest = fresh.back().message_id;
+
+    // Stage 3: Pre-gate unaddressed, non-active-window group turns via Gemini Decisions
+    // before running embedding pre-flight or waking the generative chat model.
+    if (decision && config.decision.enabled && config.decision.speaking_gate && chat.type == "group" && !called && !in_active_chat &&
+        !must_speak) {
+        bool gate_waited = false;
+        for (;;) {
+            const auto gate_edges = edges_of(rows);
+            const auto gate_now = now();
+            const i64 rhythm_start = first_new_row > 0 ? first_new_row : std::numeric_limits<i64>::max();
+            const auto gate_rhythm =
+                rhythm_summary(rows, rhythm_start, gate_now, state.flow.last_self_reply, settings.active_window_seconds);
+            const auto gate_facts = facts(addressed, first_new_row, gate_edges);
+            Pictures gate_pictures;
+            if (config.decision.gate_images && first_new_row > 0) {
+                std::vector<store::StoredMessage> new_rows;
+                for (const auto &row : rows) {
+                    if (row.row_id >= first_new_row && !row.from_self && !is_notice(row)) new_rows.push_back(row);
+                }
+                if (!new_rows.empty()) gate_pictures = pictures_of(store, config.data_dir, new_rows, picture_cache);
+            }
+            const auto gate_req = build_speaking_gate_request(info, rows, gate_edges, first_new_row, settings.utc_offset_minutes,
+                                                              gate_rhythm.empty() ? std::string() : "当前节奏：" + gate_rhythm, gate_facts,
+                                                              gate_pictures, config.decision.gate_images);
+            store::LlmCall gate_call{.time = gate_now, .chat = chat, .model = config.decision.model, .purpose = "decision:gate"};
+            const auto gate_clock = std::chrono::steady_clock::now();
+            auto gate_res =
+                co_await decide_recorded(*decision, gate_req, std::chrono::seconds(config.decision.timeout_seconds), store, gate_call);
+            const auto gate_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - gate_clock).count();
+            if (gate_res.has_error()) {
+                log::warn("{} decision gate failed after {} ms ({}); falling through to chat model", describe(chat), gate_ms,
+                          gate_call.error);
+                break;
+            }
+            const auto verdict = evaluate_speaking_gate(*gate_res, config.decision, !gate_waited);
+            if (!verdict) {
+                log::warn("{} decision gate incomplete after {} ms; falling through to chat model", describe(chat), gate_ms);
+                break;
+            }
+            log::info("{} decision gate in {} ms ({} in tokens): {} ({})", describe(chat), gate_ms, gate_call.input_tokens,
+                      verdict->action == GateAction::SILENT ? "silent" :
+                      verdict->action == GateAction::WAIT   ? "wait" :
+                                                              "pass",
+                      verdict->reason);
+            if (verdict->action == GateAction::WAIT) {
+                gate_waited = true;
+                const i64 wait_s = static_cast<i64>(config.decision.gate_mid_burst_wait_seconds);
+                if (pause) {
+                    co_await pause(chat, wait_s);
+                } else if (realtime) {
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(wait_s);
+                    auto arrival = state.arrival;
+                    while (!state.flow.addressed) {
+                        arrival->reset();
+                        if (state.flow.addressed) break;
+                        const auto remaining =
+                            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+                        if (remaining <= std::chrono::milliseconds::zero()) break;
+                        auto arrived_evt = co_await lighter::with_timeout(arrival->wait(), remaining);
+                        if (!arrived_evt.has_value()) break;
+                    }
+                }
+                auto arrived = state.flow.consume();
+                addressed = std::exchange(state.flow.addressed, std::nullopt);
+                named = std::exchange(state.flow.named, std::nullopt);
+                called = called || addressed || named;
+                if (!arrived.empty()) {
+                    co_await settle_images(arrived);
+                    if (auto latest = log_window(chat); !latest.empty()) rows = std::move(latest);
+                    newest = arrived.back().message_id;
+                }
+                if (called) break;
+                continue;
+            }
+            if (verdict->action == GateAction::SILENT) {
+                std::ignore = store.add_planner_turn({.time = now(),
+                                                      .chat = chat,
+                                                      .cycle = cycle,
+                                                      .round = 0,
+                                                      .first_new_row = first_new_row,
+                                                      .shown_row = rows.back().row_id,
+                                                      .tool = "gate_silent",
+                                                      .to_her = verdict->addressee,
+                                                      .reason = verdict->reason});
+                log::info("{} gate stays silent: {}", describe(chat), verdict->reason);
+                if (observer) observer(chat, {.reason = "gate: " + verdict->reason}, {});
+                co_return;
+            }
+            break;
+        }
+    }
+
     const bool knows_people = memory && config.memory.facts;
     const bool has_stickers = stickers_ready(this);
     const auto rule = memory_rule(memory != nullptr, knows_people);
@@ -260,7 +416,6 @@ Task<> Responder::run_turn(store::ChatKey chat) {
     });
     auto tools = turn_tools(offered, external_definitions);
     mcp::Budget mcp_budget;
-    const u64 cycle = ++state.cycles;
 
     // Notes for this turn: in the tail of every round, never in the history.
     TurnTail notes{.presence = std::exchange(state.presence_note, {}), .utc_offset_minutes = settings.utc_offset_minutes};
@@ -290,8 +445,8 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         if (const auto count = memory->visible_fact_count(self.user_id, chat); count > 0)
             notes.self_hint = std::format("你记得自己的 {} 件事（look_up_person self）。", count);
         // Only the caller gets a hint; other people remain available through look_up_person.
-        const auto called = addressed ? addressed : named;
-        const auto calling = called ? std::ranges::find(rows, *called, &store::StoredMessage::message_id) : rows.end();
+        const auto called_msg = addressed ? addressed : named;
+        const auto calling = called_msg ? std::ranges::find(rows, *called_msg, &store::StoredMessage::message_id) : rows.end();
         if (calling != rows.end() && !calling->from_self && !is_notice(*calling)) {
             if (const auto count = memory->visible_fact_count(calling->sender_id, chat); count > 0)
                 notes.caller_hint =
@@ -304,65 +459,6 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         const auto it = std::ranges::find(rows, message_id, &store::StoredMessage::message_id);
         return it == rows.end() ? 0 : it->row_id;
     };
-    // Whom each line is said to, from its @s, quotes and her name; computed
-    // once per row, so the rendered history stays a cacheable prefix.
-    const auto edges_of = [&](const std::vector<store::StoredMessage> &lines) {
-        const auto lookup = [&](i64 message_id) -> std::optional<store::StoredMessage> {
-            if (const auto it = std::ranges::find(lines, message_id, &store::StoredMessage::message_id); it != lines.end()) return *it;
-            auto stored = store.message(chat, message_id);
-            return stored.has_value() && *stored ? std::optional<store::StoredMessage>(**stored) : std::nullopt;
-        };
-        const auto name_of = [&](i64 user) { return person(this, chat, user); };
-        std::vector<LineEdges> out;
-        for (const auto &line : lines) {
-            auto it = state.edges.find(line.row_id);
-            if (it == state.edges.end()) {
-                it = state.edges.emplace(line.row_id, line_edges(line, self.user_id, info.self_name, settings.aliases, lookup, name_of))
-                         .first;
-            }
-            out.push_back(it->second);
-        }
-        // Rows before the window are not shown again.
-        if (!lines.empty()) std::erase_if(state.edges, [&](const auto &entry) { return entry.first < lines.front().row_id; });
-        return out;
-    };
-    // Facts about the lines new to this round, not instructions: the model decides.
-    const auto facts = [&](const std::optional<i64> &called, i64 from_row, const std::vector<LineEdges> &edges) {
-        std::vector<std::string> out;
-        // The notice that called her: a poke, or a reminder of hers.
-        if (const auto it = called ? std::ranges::find(rows, *called, &store::StoredMessage::message_id) : rows.end();
-            it != rows.end() && is_notice(*it)) {
-            out.push_back(it->sender_name == k_reminder_sender ?
-                              std::format("#{} 是你自己定的提醒，到时间了。", it->row_id) :
-                              std::format("#{} 有人戳了戳你（可以用 call_tool 的 poke 戳回去）。", it->row_id));
-        }
-        if (chat.type != "group") return out;
-        const auto join = [](const std::vector<std::string> &items) {
-            std::string joined;
-            for (const auto &item : items) joined += (joined.empty() ? "" : "、") + item;
-            return joined;
-        };
-        // Whom a line @s or quotes is on the line itself (→你, →小明); her
-        // name in the text is not, and may be talk about her.
-        std::vector<std::string> named;
-        for (usize i = 0; from_row > 0 && i < rows.size() && i < edges.size(); ++i) {
-            if (rows[i].row_id < from_row || rows[i].from_self || is_notice(rows[i])) continue;
-            if (!edges[i].to_her && edges[i].names_her) named.push_back(std::format("#{}", rows[i].row_id));
-        }
-        if (!named.empty()) out.push_back(std::format("{} 提到了你的名字。", join(named)));
-        // QQ's 复读: what people are doing, for the model to join or not.
-        if (const auto chain = repeat_chain(rows); chain && chain->people >= 2)
-            out.push_back(std::format("最后 {} 个人在复读「{}」。", chain->people, chain->text));
-        return out;
-    };
-    i64 first_new_row = 0;
-    for (const auto &row : rows) {
-        if (std::ranges::contains(fresh, row.message_id, &store::StoredMessage::message_id)) {
-            first_new_row = row.row_id;
-            break;
-        }
-    }
-    i64 newest = fresh.back().message_id;
 
     // New lines during the turn simply join the history the next round shows.
     // Returns true when any new human message arrived so loop-guard state resets.

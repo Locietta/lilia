@@ -16,7 +16,8 @@ using lighter::Task;
 namespace {
 
 /// with_timeout takes lighter's error type; hand the outcome through as a value.
-Task<Result<provider::ProviderCallCompletion>> settle(lighter::Task<provider::ProviderCallCompletion, Error> call) {
+template <typename T>
+Task<Result<T>> settle(lighter::Task<T, Error> call) {
     auto outcome = co_await std::move(call);
     co_return outcome;
 }
@@ -54,6 +55,29 @@ Task<Result<std::vector<provider::OutputItem>>> call_recorded(provider::Provider
         log::error("cannot record model call: {}", recorded.error().message());
     if (completion.has_error()) co_return lighter::outcome_error(std::move(completion).error());
     co_return std::move(items);
+}
+
+Task<Result<provider::DecisionResult>> decide_recorded(provider::DecisionClient &client, const provider::DecisionRequest &request,
+                                                       std::chrono::seconds deadline, store::Store &store, store::LlmCall &call) {
+    auto settled = co_await lighter::with_timeout(settle(client->decide(request)), deadline);
+    auto decision = settled.has_error() ?
+                        Result<provider::DecisionResult>(lighter::outcome_error(Error::api(
+                            "timeout", std::format("the decision call exceeded its {}s deadline", deadline.count()), "", true))) :
+                        *std::move(settled);
+    if (decision.has_error()) {
+        call.error = decision.error().message();
+        call.request_id = decision.error().request_id;
+    } else {
+        if (!decision->model.empty()) call.model = decision->model;
+        call.input_tokens = decision->usage.input_tokens;
+        call.output_tokens = decision->usage.output_tokens;
+        call.stop = "decision";
+        call.request_id = decision->request_id;
+    }
+    if (auto recorded = store.add_llm_call(call); recorded.has_error())
+        log::error("cannot record decision call: {}", recorded.error().message());
+    if (decision.has_error()) co_return lighter::outcome_error(std::move(decision).error());
+    co_return *std::move(decision);
 }
 
 std::string answer_text(const std::vector<provider::OutputItem> &items) {

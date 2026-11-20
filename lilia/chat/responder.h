@@ -26,6 +26,7 @@
 #include <lilia/memory/memory.h>
 #include <lilia/sticker/sticker.h>
 #include <lilia/onebot/session.h>
+#include <lilia/provider/decision.h>
 #include <lilia/provider/provider.h>
 #include <lilia/search/search.h>
 #include <lilia/store/store.h>
@@ -160,6 +161,8 @@ struct Responder {
     const Config &config;
     store::Store &store;
     provider::Provider model;
+    /// Optional Gemini Decisions client for the unaddressed group speaking gate.
+    std::optional<provider::DecisionClient> decision;
     /// Searches with its host's own web_search tool, when the engines found
     /// nothing (`search.hosted_fallback`).
     provider::Provider searcher;

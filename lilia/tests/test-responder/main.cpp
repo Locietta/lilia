@@ -17,6 +17,7 @@
 
 #include <lilia/chat/context.h>
 #include <lilia/chat/detail/responder.h>
+#include <lilia/chat/gate.h>
 #include <lilia/chat/pictures.h>
 #include <lilia/chat/responder.h>
 #include <lilia/chat/tools/registry.h>
@@ -26,6 +27,7 @@
 #include <lilia/onebot/message.h>
 #include <lilia/retrieval/retriever.h>
 #include <lilia/sticker/sticker.h>
+#include <lilia/tests/support/fake_decision.h>
 #include <lilia/tests/support/fake_provider.h>
 #include <lilia/tests/support/fake_ws_peer.h>
 #include <lilia/text.h>
@@ -3201,6 +3203,117 @@ Task<> test_media_behaviour_retrieval() {
     co_await tasks.join();
 }
 
+provider::DecisionResult gate_result(double engage, std::string addr, double p_to_lilia, double burst = 0.05) {
+    return {
+        .answers =
+            {
+                {"should_engage",
+                 {.kind = provider::DecisionQuestionKind::NOUL, .probability = engage, .confidence = std::max(engage, 1.0 - engage)}},
+                {"addressee",
+                 {.kind = provider::DecisionQuestionKind::CHOICE,
+                  .probability = 0.85,
+                  .confidence = 0.85,
+                  .choice = std::move(addr),
+                  .probabilities = {{"to_lilia", p_to_lilia}, {"group", 1.0 - p_to_lilia}}}},
+                {"mid_burst",
+                 {.kind = provider::DecisionQuestionKind::NOUL, .probability = burst, .confidence = std::max(burst, 1.0 - burst)}},
+            },
+        .usage = {.total_tokens = 320, .input_tokens = 320, .output_tokens = 0},
+        .model = "gemini-decision-1",
+    };
+}
+
+Task<> test_speaking_gate() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    h.config.decision.enabled = true;
+    h.config.decision.speaking_gate = true;
+    h.config.decision.gate_silent_threshold = 0.22;
+    h.config.decision.gate_non_target_threshold = 0.45;
+    h.config.decision.gate_to_her_guard = 0.20;
+    h.config.decision.gate_mid_burst_threshold = 0.75;
+    h.config.decision.gate_mid_burst_wait_seconds = 4;
+
+    auto dec_state = std::make_shared<test::FakeDecisionClient::State>();
+    h.responder->decision = test::fake_decision_client(dec_state);
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"done"})")};
+        const auto target = line_number(history, "说话");
+        return std::vector{test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","to_her":"group","text":"收到"})")};
+    };
+
+    // 1. Unaddressed group chatter judged silent -> skips main chat model, logs gate_silent.
+    dec_state->answer = [](const provider::DecisionRequest &) { return gate_result(0.12, "others", 0.01); };
+    std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("小红你昨天那个文件发我一下")});
+    co_await h.responder->run_turn(k_chat);
+    require(dec_state->requests.size() == 1 && h.model->requests.empty() && h.sent.empty(), "gate silent skips waking main chat model");
+    const auto turns = h.store.planner_turns(k_chat, 0);
+    require(turns && turns->size() == 1 && turns->front().tool == "gate_silent", "gate_silent recorded in planner_turns");
+    const auto restored = chat::restore_records(*turns, *h.store.recent_messages(k_chat, 10), 0);
+    require(restored.empty(), "restore_records ignores synthetic gate_silent entries");
+
+    // 2. Recall-first guard: low engage but high p(to_lilia) -> passes to main chat model!
+    dec_state->answer = [](const provider::DecisionRequest &) { return gate_result(0.15, "group", 0.35); };
+    std::ignore = h.say(2, 20001, "小明", {onebot::text_segment("大家来测试说话")});
+    co_await h.responder->run_turn(k_chat);
+    require(dec_state->requests.size() == 2 && !h.model->requests.empty() && h.sent.size() == 1, "high p(to_lilia) bypasses silent drop");
+
+    // 3. Active conversation window (just replied) -> gate is bypassed completely!
+    const usize dec_before_active = dec_state->requests.size();
+    const usize model_before_active = h.model->requests.size();
+    std::ignore = h.say(3, 20002, "小红", {onebot::text_segment("接着说话")});
+    co_await h.responder->run_turn(k_chat);
+    require(dec_state->requests.size() == dec_before_active && h.model->requests.size() > model_before_active,
+            "active chat window bypasses speaking gate");
+
+    // Expire active window.
+    h.clock += 300;
+
+    // 4. Called (@mention) -> gate is bypassed completely!
+    const usize dec_before_called = dec_state->requests.size();
+    std::ignore = h.say(4, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 请说话")});
+    co_await h.responder->run_turn(k_chat);
+    require(dec_state->requests.size() == dec_before_called, "called turn bypasses speaking gate");
+
+    // Expire active window again.
+    h.clock += 300;
+
+    // 5. mid_burst WAIT -> pauses once, refreshes new line, re-evaluates and drops silently.
+    usize pauses = 0;
+    h.responder->pause = [&](const store::ChatKey &, i64 seconds) -> Task<> {
+        ++pauses;
+        h.clock += seconds;
+        std::ignore = h.say(6, 20001, "小明", {onebot::text_segment("哦没事了我自己搞定了")});
+        co_return;
+    };
+    int gate_seq = 0;
+    dec_state->answer = [&](const provider::DecisionRequest &) {
+        return ++gate_seq == 1 ? gate_result(0.40, "group", 0.05, 0.85) : gate_result(0.08, "closing", 0.01, 0.05);
+    };
+    const usize model_before_wait = h.model->requests.size();
+    std::ignore = h.say(5, 20001, "小明", {onebot::text_segment("等一下我有个事")});
+    co_await h.responder->run_turn(k_chat);
+    require(pauses == 1 && gate_seq == 2 && h.model->requests.size() == model_before_wait,
+            "mid_burst pauses once, ingests follow-up, and re-evaluates");
+
+    // 6. Decision API failure -> falls through gracefully to main chat model!
+    dec_state->answer = [](const provider::DecisionRequest &) { return std::nullopt; };
+    const usize model_before_fail = h.model->requests.size();
+    std::ignore = h.say(7, 20002, "小红", {onebot::text_segment("兜底说话")});
+    co_await h.responder->run_turn(k_chat);
+    require(h.model->requests.size() > model_before_fail, "decision API failure falls through to main chat model");
+
+    // 7. must_speak (replay blind comparison) -> bypasses speaking gate!
+    h.clock += 300;
+    h.responder->must_speak = true;
+    const usize dec_before_must = dec_state->requests.size();
+    std::ignore = h.say(8, 20002, "小红", {onebot::text_segment("强制说话")});
+    co_await h.responder->run_turn(k_chat);
+    require(dec_state->requests.size() == dec_before_must, "must_speak bypasses speaking gate");
+
+    co_await tasks.join();
+}
+
 } // namespace
 
 int main() {
@@ -3256,7 +3369,8 @@ int main() {
                            &test_inspect_self_limit,
                            &test_unallowed_and_ignored_group_persistence,
                            &test_extended_tools,
-                           &test_look_up_term}) {
+                           &test_look_up_term,
+                           &test_speaking_gate}) {
             lighter::EventLoop loop;
             auto task = test();
             loop.schedule(task);

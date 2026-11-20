@@ -8,6 +8,7 @@
 
 #include <lilia/chat/responder.h>
 #include <lilia/config.h>
+#include <lilia/provider/decision.h>
 #include <lilia/provider/provider.h>
 
 namespace lilia {
@@ -31,6 +32,8 @@ provider::Provider make_vision(const ModelConfig &model);
 provider::Provider make_learner(const ModelConfig &model);
 /// Chat summaries: the helper model, tool forced, room for a window's summary.
 provider::Provider make_summarizer(const ModelConfig &model);
+/// Gemini Decisions client; nullopt when `decision.enabled` is false.
+std::optional<provider::DecisionClient> make_decision(const Config &config);
 
 /// Feeds a JSONL chat log through the chat model loop (no
 /// OneBot server, in-memory store, no delays) and prints every decision. Each line:

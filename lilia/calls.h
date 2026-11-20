@@ -7,6 +7,7 @@
 #include <lighter/async/runtime/task.h>
 
 #include <lilia/error.h>
+#include <lilia/provider/decision.h>
 #include <lilia/provider/provider.h>
 #include <lilia/store/store.h>
 
@@ -25,6 +26,10 @@ lighter::Task<Result<std::vector<provider::OutputItem>>> call_recorded(provider:
                                                                        const std::vector<provider::ToolDefinition> &tools,
                                                                        std::chrono::seconds deadline, store::Store &store,
                                                                        store::LlmCall &call);
+
+/// One decision API call with a deadline, recorded in llm_calls (output_tokens = 0).
+lighter::Task<Result<provider::DecisionResult>> decide_recorded(provider::DecisionClient &client, const provider::DecisionRequest &request,
+                                                                std::chrono::seconds deadline, store::Store &store, store::LlmCall &call);
 
 /// The text of the assistant messages among `items`, joined.
 std::string answer_text(const std::vector<provider::OutputItem> &items);
