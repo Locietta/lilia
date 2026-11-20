@@ -31,9 +31,19 @@ std::string render_tail(const TurnTail &tail, const ChatInfo &info) {
     const auto facts = section_size();
     if (!tail.presence.empty()) text += tail.presence + "\n";
     const auto presence = section_size();
+    if (!tail.rhythm.empty()) {
+        text += tail.rhythm;
+        if (!text.ends_with('\n')) text += '\n';
+    }
+    const auto rhythm = section_size();
     if (!tail.reminders.empty())
-        text += "\n她定好的提醒（到时间会叫她；不需要了可以用 call_tool 的 cancel_reminder 取消）：\n" + tail.reminders;
+        text += "\n你定好的提醒（到时间会叫你；不需要了可以用 call_tool 的 cancel_reminder 取消）：\n" + tail.reminders;
     const auto reminders = section_size();
+    if (!tail.people_brief.empty()) {
+        text += "\n" + tail.people_brief;
+        if (!text.ends_with('\n')) text += '\n';
+    }
+    const auto people_brief = section_size();
     if (!tail.caller_hint.empty()) text += "\n" + tail.caller_hint + "\n";
     const auto caller_hint = section_size();
     if (!tail.self_hint.empty()) text += "\n" + tail.self_hint + "\n";
@@ -47,10 +57,10 @@ std::string render_tail(const TurnTail &tail, const ChatInfo &info) {
     if (!text.empty() && !text.ends_with('\n')) text += '\n';
     text += clock_line(tail.now, tail.utc_offset_minutes);
     const auto clock = section_size();
-    log::info("{}:{} tail bytes: boundary={} first-new-row={} facts={} presence={} reminders={} caller_hint={} self_hint={} "
-              "jargon={} recall={} expressions={} clock={} total={}",
-              info.chat.type, info.chat.id, boundary, first_new_row, facts, presence, reminders, caller_hint, self_hint, jargon, recall,
-              expressions, clock, text.size());
+    log::info("{}:{} tail bytes: boundary={} first-new-row={} facts={} presence={} rhythm={} reminders={} people_brief={} "
+              "caller_hint={} self_hint={} jargon={} recall={} expressions={} clock={} total={}",
+              info.chat.type, info.chat.id, boundary, first_new_row, facts, presence, rhythm, reminders, people_brief, caller_hint,
+              self_hint, jargon, recall, expressions, clock, text.size());
     return text;
 }
 

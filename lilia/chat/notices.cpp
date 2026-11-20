@@ -113,7 +113,7 @@ std::vector<store::ChatKey> Responder::fire_reminders() {
         if (!(chat.type == "group" ? std::ranges::contains(config.chat.groups, chat.id) :
                                      std::ranges::contains(config.chat.private_users, chat.id)))
             continue;
-        auto text = std::format("她 {} 定的提醒到了：{}", clock(reminder.created), reminder.note);
+        auto text = std::format("你 {} 定的提醒到了：{}", clock(reminder.created), reminder.note);
         // Late (she was offline): she decides whether it still matters.
         if (const i64 late = now() - reminder.due; late >= 600)
             text += std::format("（本该 {} 提醒，晚了 {} 分钟）", clock(reminder.due), late / 60);

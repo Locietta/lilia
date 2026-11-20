@@ -54,11 +54,13 @@ using Pictures = std::map<i64, PictureAttachments>;
 /// notes, facts about the new messages, the time.
 struct TurnTail {
     i64 first_new_row = 0;          ///< 0: nothing new since it last looked
-    std::vector<std::string> facts; ///< "#18345 提到了她的名字", a poke, 复读
+    std::vector<std::string> facts; ///< "#18345 提到了你的名字", a poke, 复读
     std::string presence;           ///< just woke up, was busy, back online
-    std::string reminders;          ///< her pending reminders here (render_reminders)
-    std::string caller_hint;        ///< count of facts about whoever called her
-    std::string self_hint;          ///< count of her own visible facts
+    std::string rhythm;             ///< recent chat cadence and your recent participation
+    std::string reminders;          ///< your pending reminders here (render_reminders)
+    std::string people_brief;       ///< compact known facts about recent active speakers
+    std::string caller_hint;        ///< count of facts about whoever called you
+    std::string self_hint;          ///< count of your own visible facts
     std::string jargon;             ///< slang terms in the recent lines
     std::string recall_hint;        ///< pointer to an older matching window summary
     std::string expressions;        ///< bounded few-shot style references for this turn

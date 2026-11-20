@@ -73,7 +73,7 @@ LineEdges line_edges(const store::StoredMessage &line, i64 self_id, std::string_
 
 std::string edge_label(const LineEdges &edges) {
     std::vector<std::string> names;
-    if (edges.to_her) names.emplace_back("她");
+    if (edges.to_her) names.emplace_back("你");
     for (const auto &name : edges.to) names.push_back(name);
     if (edges.to_all) names.emplace_back("全体");
     return names.empty() ? std::string() : "→" + join(names, "、");

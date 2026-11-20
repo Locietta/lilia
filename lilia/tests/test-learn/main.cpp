@@ -176,7 +176,7 @@ void test_behaviours() {
     require((*learned)[0].style == "保持沉默（stay_silent）" && (*learned)[1].style == "仅发表情包",
             "silence aliases canonicalize; sticker-only behaviour survives");
     const auto review = learn::build_review_request("REVIEW", *learned, lines, "莉莉娅");
-    require(text_of(review.history.back()).contains("来源行 1") && text_of(review.history.back()).contains("群友1: \\u005b图片\\u005d"),
+    require(text_of(review.history.back()).contains("来源行 1") && text_of(review.history.back()).contains("群友1: [图片]"),
             "review sees source references and subsequent conversation evidence");
     auto store = store::Store::open_memory();
     require(store.has_value(), "open behaviour store");

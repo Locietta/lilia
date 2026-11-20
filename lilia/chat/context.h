@@ -59,7 +59,7 @@ struct Plan {
     std::string analysis;
 };
 
-/// Where the chat is ("这是 QQ 群「…」。她在这里的名字是…"); stable, so it
+/// Where the chat is ("这是 QQ 群「…」。你是…"); stable, so it
 /// may lead a cached prefix.
 std::string chat_place(const ChatInfo &info);
 
@@ -85,8 +85,8 @@ provider::History build_search_history(std::string_view query, i64 now, i32 utc_
 /// their site and date, to be summed up in a few sentences.
 provider::History build_digest_history(std::string_view query, const std::vector<search::Hit> &hits, i64 now, i32 utc_offset_minutes);
 
-/// "[HH:MM] name(qq): text", with "(她自己)" marking lilia's own lines (the
-/// model is told it is not her); notices as "[HH:MM] （群通知）text".
+/// "[HH:MM] name(qq): text", with "(你自己)" marking lilia's own lines;
+/// notices as "[HH:MM] （群通知）text".
 std::string render_line(const store::StoredMessage &message, i32 utc_offset_minutes);
 
 /// The sender's name as stored (card or nickname), else the QQ number.
@@ -128,8 +128,9 @@ std::string expression_reference(const std::vector<std::string> &expressions);
 /// Removes Markdown that QQ shows literally: heading markers and **bold**.
 std::string strip_markdown(std::string_view text);
 
-/// Removes bracketed asides containing CJK text ("（笑" stays without a
-/// closing bracket) and turns "——" into a comma.
+/// Removes theatrical bracketed asides containing CJK text while preserving
+/// common internet banter markers and non-CJK parentheses ("（笑" stays without
+/// a closing bracket) and turns "——" into a comma.
 std::string strip_asides(std::string_view text);
 
 /// Cleans a model answer for QQ: trims, drops a leading speaker label the

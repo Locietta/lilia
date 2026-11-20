@@ -686,13 +686,10 @@ def test_reply_and_reconnect(tmp_path):
     reviewed = reviews[0]["messages"][-1]["content"][0]["text"]
     assert reviewed == (
         "<untrusted_review_items>\n"
-        r"1. 当觉得离谱时，可以用\u0022笑死 这也行\u0022（来源行 2）"
-        "\n"
-        r"2. 当不想理人时，可以用\u0022别理我\u0022（来源行 1）"
-        "\n"
+        '1. 当觉得离谱时，可以用"笑死 这也行"（来源行 2）\n'
+        '2. 当不想理人时，可以用"别理我"（来源行 1）\n'
         "</untrusted_review_items>\n\n<untrusted_source_context>\n"
-        r"1. 群友1: 别理我\u005b图片\u005d"
-        "\n"
+        "1. 群友1: 别理我[图片]\n"
         "2. 群友1: 笑死 这也行\n</untrusted_source_context>"
     ), reviewed
     learned_from = learners[0]["messages"][-1]["content"][0]["text"]
@@ -772,7 +769,7 @@ def test_reply_and_reconnect(tmp_path):
     assert "[回复 #2 魔王: 早] 早啊" in log, (
         "a quote is shown with what it quotes, by message number"
     )
-    assert "魔王(20002)→她: @lilia" in log, "an @ of her is marked on the line"
+    assert "魔王(20002)→你: @lilia" in log, "an @ of her is marked on the line"
     assert "魔王(20002): [已撤回]" in log, "a recalled line is shown as recalled"
     assert onebot.member_requests[0]["params"] == {
         "group_id": GROUP,
@@ -1123,8 +1120,8 @@ def test_replay_segments(tmp_path):
     )
     blocks = planner["messages"][-1]["content"]
     text = "".join(b.get("text", "") for b in blocks if b["type"] == "text")
-    assert "莉莉娅(她自己): [图片]" in text, text
-    assert "→她: [回复 #1 莉莉娅: [图片]] @莉莉娅 好漂亮[表情: 微笑]" in text, text
+    assert "莉莉娅(你自己): [图片]" in text, text
+    assert "→你: [回复 #1 莉莉娅: [图片]] @莉莉娅 好漂亮[表情: 微笑]" in text, text
     assert "[13:07] 群友3" in text, text
     images = [b for b in blocks if b["type"] == "image"]
     assert (

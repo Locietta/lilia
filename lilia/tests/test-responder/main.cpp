@@ -59,7 +59,7 @@ bool after_tool_result(const provider::History &history) {
         for (usize start = 0; start < text->text.size();) {
             const auto end = text->text.find('\n', start);
             const auto line = std::string_view(text->text).substr(start, end == std::string::npos ? std::string::npos : end - start);
-            if (line.starts_with('#') && !line.contains("(她自己)") && !line.contains("起是新消息")) return false;
+            if (line.starts_with('#') && !line.contains("(你自己)") && !line.contains("起是新消息")) return false;
             if (end == std::string::npos) break;
             start = end + 1;
         }
@@ -302,7 +302,7 @@ Task<> test_the_planner_decides() {
     require(text_of(h.model->requests[0].back()).contains("提到了她的名字"), "a fact, not an instruction");
     require(h.say(2, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 你坏了吗")}).has_value(), "an @");
     co_await h.responder->run_turn(k_chat);
-    require(text_of(h.model->requests[1].back()).contains("→她: ") && !text_of(h.model->requests[1].back()).contains("是对她说的"),
+    require(text_of(h.model->requests[1].back()).contains("→你: ") && !text_of(h.model->requests[1].back()).contains("是对她说的"),
             "the @ is pointed out on the line, not again in the facts");
     require(h.sent.empty() && h.helper->requests.empty(), "no reply is forced on the planner");
     co_await tasks.join();
@@ -1239,7 +1239,7 @@ Task<> test_planner_mistakes() {
         return std::vector{test::tool_call("dance", "{}", "toolu_1"), test::tool_call("search_web", R"({"query":"新番"})", "toolu_2"),
                            test::tool_call("wait", R"({"reason":"等他说完"})", "toolu_3"),
                            test::tool_call("reply",
-                                           R"({"target":")" + line_number(history, "(她自己)") + R"(","style":"short","text":"在追"})",
+                                           R"({"target":")" + line_number(history, "(你自己)") + R"(","style":"short","text":"在追"})",
                                            "toolu_4")};
     };
     std::ignore = h.say(2, 20001, "小明", {onebot::text_segment("第几集了")});

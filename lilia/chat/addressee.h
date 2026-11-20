@@ -36,7 +36,7 @@ struct LineEdges {
 LineEdges line_edges(const store::StoredMessage &line, i64 self_id, std::string_view self_name, const std::vector<std::string> &aliases,
                      const std::function<std::optional<store::StoredMessage>(i64)> &lookup, const std::function<std::string(i64)> &name_of);
 
-/// "→她", "→小明、阿紫", "→全体" or empty: how a line shows its addressee.
+/// "→你", "→小明、阿紫", "→全体" or empty: how a line shows its addressee.
 std::string edge_label(const LineEdges &edges);
 
 /// The text of a line for the model: "#row" put into its quote ("[回复 #1201

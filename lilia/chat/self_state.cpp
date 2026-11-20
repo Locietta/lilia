@@ -73,7 +73,7 @@ std::string self_state(Responder *r, const store::ChatKey &chat, std::string_vie
     if (recent_res.has_error()) {
         out += "  latest_sent: unknown（消息记录查询失败）\n";
     } else if (latest_snd) {
-        out += std::format("  latest_sent: #{} (message_time: {})（记录中她发出的消息，不证明对方已读）\n", latest_snd->row_id,
+        out += std::format("  latest_sent: #{} (message_time: {})（记录中你发出的消息，不证明对方已读）\n", latest_snd->row_id,
                            format_time_label(latest_snd->time, offset_minutes));
     } else {
         out += "  latest_sent: recent_window_unknown（32条窗口内未见发出记录，不代表从未发过）\n";
