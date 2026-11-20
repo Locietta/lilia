@@ -611,7 +611,7 @@ void test_planner() {
     require(repeated.repeat && !repeated.reply && repeated.target == 1030, "repeat a message");
     const auto looked = plan_of(tool_call("look_up_person", R"({"target":"#103"})"), rows);
     require(!looked.reply && looked.target == 1030, "look up whoever wrote a message");
-    for (const auto target : {"self", "她自己", "me"}) {
+    for (const auto target : {"self", "她自己", "me", "我自己", "你自己", "我"}) {
         const auto self = chat::parse_call(tool_call("look_up_person", std::format(R"({{"target":"{}"}})", target)).call, {});
         require(self.has_value() && self->self_target && self->target == 0, "self lookup needs no message row");
     }
@@ -653,7 +653,7 @@ void test_planner() {
                                 .onebot = true,
                                 .facts = true,
                                 .jargon = true};
-    require(names(chat::turn_tools(all)) == std::vector<std::string>{"reply", "stay_silent", "wait", "repeat", "find_sticker",
+    require(names(chat::turn_tools(all)) == std::vector<std::string>{"reply", "stay_silent", "wait", "repeat", "react", "find_sticker",
                                                                      "send_sticker", "search_web", "search_history", "look_up_person",
                                                                      "look_up_term", "remember", "call_tool", "find_tools"},
             "all offered core tools keep their specified order");
@@ -661,9 +661,9 @@ void test_planner() {
                 std::vector<std::string>{"reply", "stay_silent", "wait", "repeat", "look_up_term", "call_tool", "find_tools"},
             "jargon lookup stays in the core");
     const auto deferred = chat::deferred_tools(all);
-    require(names(deferred) == std::vector<std::string>{"find_expressions", "react", "poke", "recall_own_message", "query_onebot_action",
+    require(names(deferred) == std::vector<std::string>{"find_expressions", "poke", "recall_own_message", "query_onebot_action",
                                                         "update_fact", "forget_fact", "inspect_self", "set_reminder", "cancel_reminder",
-                                                        "update_sticker", "merge_stickers", "view_sticker"},
+                                                        "view_sticker"},
             "the deferred built-ins are listed in order without search_onebot_actions");
     const auto zero_tools = chat::turn_tools({});
     const auto self_it = std::ranges::find(deferred, std::string("inspect_self"), &provider::ToolDefinition::name);
@@ -678,9 +678,11 @@ void test_planner() {
             "call_tool carries its schema and only the available deferred tools");
     const auto archive_tools = chat::turn_tools({.archive = true});
     const auto archive_call = std::ranges::find(archive_tools, std::string("call_tool"), &provider::ToolDefinition::name);
-    require(archive_call != archive_tools.end() && archive_call->description.contains("view_sticker(sticker 或 message") &&
+    require(archive_call != archive_tools.end() && !archive_call->description.contains("update_sticker") &&
+                !archive_call->description.contains("merge_stickers") &&
+                archive_call->description.contains("view_sticker(sticker 或 message") &&
                 archive_call->description.contains("每次回复最多看两次"),
-            "archive-only catalog shows both alternatives and the limit");
+            "the sticker catalog keeps the viewer but no maintenance tools");
     const auto view_schema = chat::render_tool_definitions(chat::deferred_tools({.archive = true}), "view_sticker", false);
     require(view_schema.contains("sticker") && view_schema.contains("message") && view_schema.contains("每次回复最多看两次"),
             "find_tools still returns the complete viewer schema and limit");

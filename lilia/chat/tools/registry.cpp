@@ -56,30 +56,7 @@ constexpr usize k_max_look_ups = 3;
 constexpr usize k_max_jargon_look_ups = 3;
 constexpr usize k_max_sticker_finds = 3;
 constexpr usize k_max_sticker_views = 2;
-constexpr usize k_max_sticker_updates = 3;
-constexpr usize k_max_sticker_merges = 3;
 constexpr usize k_max_expression_finds = 3;
-
-std::vector<std::string_view> split_handles(std::string_view text) {
-    std::vector<std::string_view> out;
-    while (!text.empty()) {
-        usize best_pos = std::string_view::npos;
-        usize delim_len = 0;
-        constexpr std::string_view delims[] = {",", "，", "、", ";", "；", " ", "\t", "\r", "\n"};
-        for (const auto d : delims) {
-            const auto at = text.find(d);
-            if (at != std::string_view::npos && (best_pos == std::string_view::npos || at < best_pos)) {
-                best_pos = at;
-                delim_len = d.size();
-            }
-        }
-        auto item = trim(best_pos == std::string_view::npos ? text : text.substr(0, best_pos));
-        if (!item.empty()) out.push_back(item);
-        if (best_pos == std::string_view::npos) break;
-        text = text.substr(best_pos + delim_len);
-    }
-    return out;
-}
 constexpr usize k_max_reacts = 3;
 constexpr usize k_max_own_recalls = 2;
 constexpr usize k_max_onebot_queries = 3;
@@ -150,29 +127,54 @@ std::optional<i64> parse_fact_id(const glz::generic &input, std::string_view key
     return std::nullopt;
 }
 
-i64 resolve_remember_target(const ToolContext &ctx, std::string_view target_raw) {
+/// The ways a target names herself ("她自己" is an old alias).
+bool names_herself(std::string_view lower_target) {
+    return lower_target == "self" || lower_target == "me" || lower_target == "我" || lower_target == "我自己" || lower_target == "你自己" ||
+           lower_target == "她自己";
+}
+
+/// The newest line in this turn's rows from `person_id` (not a notice).
+const store::StoredMessage *newest_row_of(const ToolContext &ctx, i64 person_id) {
+    for (auto it = ctx.rows.rbegin(); it != ctx.rows.rend(); ++it) {
+        if (is_notice(*it) || it->from_self || it->sender_id != person_id) continue;
+        return &*it;
+    }
+    return nullptr;
+}
+
+/// Whom a remember target names, and the row the fact is quoted from (a line
+/// the model named itself, or that person's newest line in this turn's rows).
+struct RememberTarget {
+    i64 person_id = 0;
+    const store::StoredMessage *source = nullptr;
+};
+
+RememberTarget resolve_remember_target(const ToolContext &ctx, std::string_view target_raw) {
     target_raw = trim(target_raw);
-    if (target_raw.empty()) return 0;
+    if (target_raw.empty()) return {};
+    const auto herself = ctx.responder->self.user_id;
     std::string lower_target(target_raw);
     std::ranges::transform(lower_target, lower_target.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (lower_target == "self" || target_raw == "她自己" || lower_target == "me" || target_raw == ctx.info.name ||
-        target_raw == ctx.info.self_name || target_raw == std::to_string(ctx.responder->self.user_id)) {
-        return ctx.responder->self.user_id;
+    if (names_herself(lower_target) || target_raw == ctx.info.name || target_raw == ctx.info.self_name ||
+        target_raw == std::to_string(herself)) {
+        return {.person_id = herself};
     }
+    // A row the model named is the provenance; hers only when she wrote it.
     if (const auto *t = find_target(target_raw, ctx.rows)) {
-        return t->from_self ? ctx.responder->self.user_id : t->sender_id;
+        return {.person_id = t->from_self ? herself : t->sender_id, .source = t};
     }
     i64 parsed_qq = 0;
     const auto [end, ec] = std::from_chars(target_raw.data(), target_raw.data() + target_raw.size(), parsed_qq);
     if (ec == std::errc{} && end == target_raw.data() + target_raw.size() && parsed_qq > 0) {
-        return (parsed_qq == ctx.responder->self.user_id) ? ctx.responder->self.user_id : parsed_qq;
+        if (parsed_qq == herself) return {.person_id = herself};
+        return {.person_id = parsed_qq, .source = newest_row_of(ctx, parsed_qq)};
     }
     for (const auto &row : ctx.rows) {
-        if (row.sender_name == target_raw || display_name(row) == target_raw) {
-            return row.from_self ? ctx.responder->self.user_id : row.sender_id;
-        }
+        if (row.sender_name != target_raw && display_name(row) != target_raw) continue;
+        if (row.from_self) return {.person_id = herself};
+        return {.person_id = row.sender_id, .source = newest_row_of(ctx, row.sender_id)};
     }
-    return 0;
+    return {};
 }
 
 Task<std::string> search_web(Responder *r, store::ChatKey chat, ChatInfo info, std::string query) {
@@ -235,10 +237,10 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
     {
         tools.push_back({
             .name = "reply",
-            .description = "让她说话，回应其中一条消息：messages 每项是她按一次发送的 QQ 气泡，通常只发一条",
+            .description = "开口说话，回应其中一条消息：messages 每项是你按一次发送的 QQ 气泡，通常只发一条",
             .input_schema =
                 {.properties = {{"target", property("string", "要回应的消息编号，例如 \"#18345\"")},
-                                {"to_her", property("string", "那条消息是不是在对她说：called | likely | group | unsure | no")},
+                                {"to_her", property("string", "那条消息是不是在对你说：called | likely | group | unsure | no")},
                                 {"quote", property("boolean", "是否引用那条消息")},
                                 {"at", property("boolean", "是否 @ 对方（群聊中有效）")},
                                 {"style", property("string", "short：一个气泡，几个词到一句短话，闲聊默认；normal：最多三个短气泡；long：一"
@@ -289,8 +291,8 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
     if (set.onebot) {
         tools.push_back({
             .name = "recall_own_message",
-            .description = "撤回她自己刚才发的一条消息（例如发错了、说了不该说的话）",
-            .input_schema = {.properties = {{"target", property("string", "要撤回的她自己的消息编号，例如 \"#18345\"")}},
+            .description = "撤回你自己刚才发的一条消息（例如发错了、说了不该说的话）",
+            .input_schema = {.properties = {{"target", property("string", "要撤回的你自己发的消息编号，例如 \"#18345\"")}},
                              .required = {"target"}},
         });
         tools.push_back({
@@ -315,7 +317,7 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
         // chooses itself.
         tools.push_back({
             .name = "find_sticker",
-            .description = "找几张她能发的表情包看看（编号、标签和画面），然后可以用 send_sticker 发其中一张",
+            .description = "找几张你能发的表情包看看（编号、标签和画面），然后可以用 send_sticker 发其中一张",
             .input_schema = {.properties = {{"feeling",
                                              property("string", "想表达的感觉或反应，比如\"笑死\"\"无语\"\"震惊\"\"好耶\"\"晚安\"")}},
                              .required = {"feeling"}},
@@ -325,28 +327,6 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
             .description = "发一张表情包，用来表达情绪或反应",
             .input_schema = {.properties = {{"sticker", property("string", "find_sticker 找到的表情包编号，例如 \"s12\"")}},
                              .required = {"sticker"}},
-        });
-        tools.push_back({
-            .name = "update_sticker",
-            .description = "修正一张表情包的画面描述、标签或用法。看清候选和上下文后，如果描述/标签/用法明显不对或太窄，写更准确的内容；"
-                           "改过之后自动打标不会再覆盖这些字段",
-            .input_schema = {.properties = {{"sticker", property("string", "表情包编号，例如 \"s12\"")},
-                                            {"description", property("string", "可选，新的画面/动作描述，一句话（四十字以内）")},
-                                            {"tags", property("string", "可选，新的标签，最多 5 个，用顿号分开")},
-                                            {"usage", property("string", "可选，新的用法，一句话：当……时发，表示……（四十字以内）")}},
-                             .required = {"sticker"}},
-        });
-        tools.push_back({
-            .name = "merge_stickers",
-            .description = "合并去重表情包：当候选表情包中有完全相同或只有细微变体（画质/微小裁剪/水印等且用法无意义区别）的重复项时，"
-                           "保留一张作为主表情包，将重复表情包合并进来并剔除，合并其使用数据和标签",
-            .input_schema = {.properties = {{"sticker", property("string", "要保留的主表情包编号，例如 \"s12\"")},
-                                            {"duplicate",
-                                             property("string", "要剔除并合并到主表情包的重复表情包编号，例如 \"s15\"（支持多个编号）")},
-                                            {"description", property("string", "可选，合并后的画面/动作描述，一句话（四十字以内）")},
-                                            {"tags", property("string", "可选，合并后的标签，最多 5 个，用顿号分开")},
-                                            {"usage", property("string", "可选，合并后的用法，一句话（四十字以内）")}},
-                             .required = {"sticker", "duplicate"}},
         });
     }
     tools.push_back({
@@ -365,7 +345,7 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
         tools.push_back({
             .name = "poke",
             .description = "戳一戳群友（QQ 的戳一戳）：被人戳了想戳回去，或者想逗一下谁",
-            .input_schema = {.properties = {{"target", property("string", "那人发的某条消息的编号，或者「戳了戳她」那条群通知的编号")}},
+            .input_schema = {.properties = {{"target", property("string", "那人发的某条消息的编号，或者「戳了戳你」那条群通知的编号")}},
                              .required = {"target"}},
         });
     }
@@ -381,7 +361,7 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
     if (set.people) {
         tools.push_back({
             .name = "look_up_person",
-            .description = "想想她以前记下的自己或某个群友的事。结果会告诉你，然后你再决定下一步",
+            .description = "想想你以前记下的关于自己或某个群友的事。结果会告诉你，然后你再决定下一步",
             .input_schema = {.properties = {{"target", property("string", "\"self\" 查自己，或填那人发的消息编号，例如 \"#18345\"")}},
                              .required = {"target"}},
         });
@@ -399,7 +379,7 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
             .name = "remember",
             .description = "记录关于自己或某个群友的一条重要事实（偏好、习惯、身份设定等）",
             .input_schema = {.properties = {{"target",
-                                             property("string", "记录对象：\"self\"（关于她自己）、群友 QQ 号或消息编号（如 \"#18345\"）")},
+                                             property("string", "记录对象：\"self\"（关于你自己）、群友 QQ 号或消息编号（如 \"#18345\"）")},
                                             {"fact", property("string", "简短的事实描述")}},
                              .required = {"target", "fact"}},
         });
@@ -419,7 +399,7 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
     if (set.web) {
         tools.push_back({
             .name = "search_web",
-            .description = "上网搜索她不知道或者拿不准的事：新闻、事实、数据、天气、价格。结果会告诉你，然后你再决定下一步",
+            .description = "上网搜索你不知道或者拿不准的事：新闻、事实、数据、天气、价格。结果会告诉你，然后你再决定下一步",
             .input_schema = {.properties = {{"query",
                                              property("string", "要查什么，写成一句完整的搜索需求，例如\"杭州西湖区今天下雨吗\"")}},
                              .required = {"query"}},
@@ -436,7 +416,7 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
     tools.push_back({
         .name = "set_reminder",
         .description =
-            "定一个提醒：过一段时间再叫她回来做某件事（比如答应了“十分钟后喊大家”）。到时间聊天记录里会出现一条「（提醒）…」，她会被叫醒，"
+            "定一个提醒：过一段时间再叫你回来做某件事（比如答应了“十分钟后喊大家”）。到时间聊天记录里会出现一条「（提醒）…」，你会被叫醒，"
             "再决定怎么做",
         .input_schema = {.properties = {{"minutes", property("integer", "多少分钟以后，1 到 1440")},
                                         {"note", property("string", "到时候要做什么，写清楚，比如\"喊小明和小红上线打游戏\"")}},
@@ -444,24 +424,23 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
     });
     tools.push_back({
         .name = "cancel_reminder",
-        .description = "取消一个还没到时间的提醒（参考里列着她定好的提醒和编号）",
+        .description = "取消一个还没到时间的提醒（参考里列着你定好的提醒和编号）",
         .input_schema = {.properties = {{"reminder", property("string", "提醒的编号，例如 \"r3\"")}}, .required = {"reminder"}},
     });
     tools.push_back({
         .name = "stay_silent",
-        .description = "她不说话（或者不再说了），这一轮到此为止",
+        .description = "你不说话（或者不再说了），这一轮到此为止",
         .input_schema = {.properties = {{"reason", property("string", "简短的理由")}}, .required = {"reason"}},
     });
     return tools;
 }
 
-constexpr std::string_view k_core_names[] = {"reply",          "stay_silent",  "wait",       "repeat",
-                                             "find_sticker",   "send_sticker", "search_web", "search_history",
-                                             "look_up_person", "look_up_term", "remember"};
-constexpr std::string_view k_deferred_names[] = {"run_script",         "find_expressions",    "react",           "poke",
-                                                 "recall_own_message", "query_onebot_action", "update_fact",     "forget_fact",
-                                                 "inspect_self",       "set_reminder",        "cancel_reminder", "update_sticker",
-                                                 "merge_stickers",     "view_sticker"};
+constexpr std::string_view k_core_names[] = {"reply",          "stay_silent",    "wait",         "repeat",
+                                             "react",          "find_sticker",   "send_sticker", "search_web",
+                                             "search_history", "look_up_person", "look_up_term", "remember"};
+constexpr std::string_view k_deferred_names[] = {"run_script",          "find_expressions", "poke",        "recall_own_message",
+                                                 "query_onebot_action", "update_fact",      "forget_fact", "inspect_self",
+                                                 "set_reminder",        "cancel_reminder",  "view_sticker"};
 
 std::vector<std::string> required_arguments(const provider::ToolDefinition &tool) {
     if (!tool.raw_schema) return tool.input_schema.required;
@@ -481,7 +460,7 @@ std::string catalog_line(const provider::ToolDefinition &tool) {
         return text;
     };
     if (tool.name == "view_sticker")
-        return "view_sticker(sticker 或 message，必须且只能填一个)：每次回复最多看两次；查看表情画面和当前描述、标签、用法\n";
+        return "view_sticker(sticker 或 message，必须且只能填一个)：每次回复最多看两次；查看表情画面和描述、标签、用法\n";
     std::string line = tool.name + "(";
     bool first = true;
     for (const auto &arg : required_arguments(tool)) {
@@ -679,21 +658,14 @@ std::expected<Plan, std::string> parse_call(const provider::ToolCall &call, cons
     }
     if (call.name == "look_up_person") {
         const auto raw = string_field(input, "target");
-        const auto target = trim(raw);
-        if (target == "self" || target == "她自己" || target == "me") return Plan{.self_target = true};
+        if (names_herself(lower_ascii(trim(raw)))) return Plan{.self_target = true};
     }
     if (call.name == "repeat" || call.name == "poke" || call.name == "look_up_person") {
         const auto *target = find_target(string_field(input, "target"), rows);
         if (!target) return no_target();
         return Plan{.target = target->message_id, .repeat = call.name == "repeat", .poke = call.name == "poke"};
     }
-    if (call.name == "send_sticker" || call.name == "update_sticker") return Plan{.sticker = string_field(input, "sticker")};
-    if (call.name == "merge_stickers") {
-        auto target = string_field(input, "sticker");
-        if (target.empty()) target = string_field(input, "keep");
-        if (target.empty()) target = string_field(input, "target");
-        return Plan{.sticker = std::move(target)};
-    }
+    if (call.name == "send_sticker") return Plan{.sticker = string_field(input, "sticker")};
     if (call.name == "wait") {
         // A number, or a string that starts with one ("5秒"). MaiBot waits 30
         // seconds without one; the model is told instead.
@@ -763,10 +735,10 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
         .name = "reply",
         .run = [&ctx](const provider::ToolCall &, Plan plan, i64 turn_id) -> Task<Step> {
             // A reply must contain the text to send.
-            if (plan.messages.empty()) co_return Step{.receipt = "没有发：messages 是空的，把她要说的话写进 messages。"};
+            if (plan.messages.empty()) co_return Step{.receipt = "没有发：messages 是空的，把你要说的话写进 messages。"};
             const auto delivered = co_await ctx.reply_to(plan);
             if (delivered.held_back)
-                co_return Step{.receipt = "没有发：没人叫她，这句也不是对她说的，她想了想还是没插话，这轮安静看着。",
+                co_return Step{.receipt = "没有发：没人叫你，这句也不是对你说的，你想了想还是没插话，这轮安静看着。",
                                .next = Next::END,
                                .ended = "held back a reply nobody asked for"};
             if (!delivered.refused.empty())
@@ -777,7 +749,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                 for (const auto id : delivered.message_ids) ids += (ids.empty() ? "" : ",") + std::to_string(id);
                 std::ignore = ctx.responder->store.set_planner_turn_sent(turn_id, ids);
             }
-            co_return spoke(ctx, std::format("她回复了 #{}，说的话在上面的聊天记录里。", row_of(ctx, plan.target)));
+            co_return spoke(ctx, std::format("你回复了 #{}，说的话在上面的聊天记录里。", row_of(ctx, plan.target)));
         },
     });
 
@@ -790,33 +762,12 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
             const auto feeling = string_field(call.input, "feeling");
             const auto candidates = co_await detail::find_stickers(ctx.responder, feeling);
             log::info("{} looks for stickers for \"{}\": {} found", detail::describe(ctx.chat), feeling, candidates.size());
-            co_return Step{
-                .receipt = candidates.empty() ?
-                               std::string("没找到能发的表情包。") :
-                               std::format("找到这些：\n{}要发就用 send_sticker 填编号；都不贴切就别发。不确定描述或想核对重复时，用 "
-                                           "call_tool 调 view_sticker 看画面。",
-                                           [&] {
-                                               auto text = sticker::render_candidates(candidates, ctx.responder->now());
-                                               for (const auto &candidate : candidates) {
-                                                   const bool edited = candidate.modified_by == "USER" || candidate.modified_by == "MODEL";
-                                                   i64 boundary = 0;
-                                                   if (edited) {
-                                                       auto bound = ctx.responder->store.sticker_evidence_boundary(candidate.id);
-                                                       if (bound.has_error()) {
-                                                           log::warn("failed to query sticker evidence boundary for sticker {}: {}",
-                                                                     candidate.id, bound.error().message());
-                                                           continue;
-                                                       }
-                                                       boundary = *bound;
-                                                   }
-                                                   auto evidence = ctx.responder->store.sticker_evidence(candidate.id, 2, boundary);
-                                                   if (!evidence || evidence->empty()) continue;
-                                                   text += std::format("{} 使用证据（累计 {} 次，片段为历史数据）：\n",
-                                                                       sticker::handle(candidate), candidate.usage_count);
-                                                   for (const auto &item : *evidence) text += item.snippet + "\n";
-                                               }
-                                               return text;
-                                           }())};
+            co_return Step{.receipt =
+                               candidates.empty() ?
+                                   std::string("没找到能发的表情包。") :
+                                   std::format("找到这些：\n{}要发就用 send_sticker 填编号；都不贴切就别发，看不清画面可以用 call_tool 调 "
+                                               "view_sticker。",
+                                               sticker::render_candidates(candidates, ctx.responder->now()))};
         },
     });
 
@@ -964,7 +915,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
         .run = [&ctx](const provider::ToolCall &, Plan plan, i64) -> Task<Step> {
             auto &state = ctx.responder->chats[ctx.chat];
             if (ctx.responder->now() - state.last_sticker < ctx.responder->config.stickers.cooldown_seconds)
-                co_return Step{.receipt = "她刚发过表情包，隔一会儿再发；可以用文字回应，或者不说话。"};
+                co_return Step{.receipt = "你刚发过表情包，隔一会儿再发；可以用文字回应，或者不说话。"};
             std::optional<store::Sticker> chosen;
             if (const auto id = sticker::parse_handle(plan.sticker)) {
                 if (auto pool = ctx.responder->store.stickers("registered"); pool.has_value()) {
@@ -974,160 +925,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
             if (!chosen) co_return Step{.receipt = "没有这个编号的表情包；编号要用 find_sticker 找到的，比如 s12。"};
             if (!co_await detail::send_sticker(ctx.responder, ctx.chat, *chosen)) co_return Step{.receipt = "没发出去。"};
             if (ctx.responder->observer) ctx.responder->observer(ctx.chat, plan, {"[表情]"});
-            co_return spoke(ctx, std::format("她发了表情包 {}。", sticker::handle(*chosen)));
-        },
-    });
-
-    handlers.push_back(ToolHandler{
-        // The main model's chance to correct a single-shot machine tag. Once
-        // edited, machine tagging and usage inference leave the fields alone.
-        .name = "update_sticker",
-        .available = offered.stickers,
-        .limit = k_max_sticker_updates,
-        .run = [&ctx](const provider::ToolCall &call, Plan plan, i64) -> Task<Step> {
-            const auto id = sticker::parse_handle(plan.sticker);
-            if (!id) co_return Step{.receipt = "没有这个表情包编号；编号要用 find_sticker 找到的，比如 s12。"};
-            auto found = ctx.responder->store.sticker_by_id(*id);
-            if (found.has_error() || !*found) co_return Step{.receipt = "没有这个表情包编号。"};
-            auto sticker = **found;
-            if (sticker.status == "rejected") co_return Step{.receipt = "这张表情包被筛掉了（不适合发），不修改。"};
-            auto tags = std::string(trim(string_field(call.input, "tags")));
-            auto usage = std::string(trim(string_field(call.input, "usage")));
-            auto description = std::string(trim(string_field(call.input, "description")));
-            if (tags.empty() && usage.empty() && description.empty())
-                co_return Step{.receipt = "描述、tags 和 usage 至少填一个；只改一个时另外两个保持原样。"};
-            if (tags.size() > 300) tags = bounded_utf8(tags, 300);
-            if (usage.size() > 300) usage = bounded_utf8(usage, 300);
-            if (description.size() > 300) description = bounded_utf8(description, 300);
-            if (tags.empty()) tags = sticker.tags;
-            if (usage.empty()) usage = sticker.usage;
-            if (description.empty()) description = sticker.description;
-            auto edited = ctx.responder->store.edit_sticker_model(sticker.id, tags, usage, description);
-            if (edited.has_error()) co_return Step{.receipt = "没改成功。"};
-            log::info("{} updated sticker {}: [{}] [{}] [{}]", detail::describe(ctx.chat), sticker::handle(sticker), description, tags,
-                      usage);
-            co_return Step{.receipt = std::format("已更新 {}：描述：{}｜标签：{}｜用法：{}。以后自动打标不会再覆盖这些字段。",
-                                                  sticker::handle(sticker), description.empty() ? "（还没有）" : description,
-                                                  tags.empty() ? "（还没有）" : tags, usage.empty() ? "（还没有）" : usage)};
-        },
-    });
-
-    handlers.push_back(ToolHandler{
-        .name = "merge_stickers",
-        .available = offered.stickers,
-        .limit = k_max_sticker_merges,
-        .run = [&ctx](const provider::ToolCall &call, Plan plan, i64) -> Task<Step> {
-            auto target_handle = plan.sticker;
-            if (target_handle.empty()) target_handle = string_field(call.input, "sticker");
-            if (target_handle.empty()) target_handle = string_field(call.input, "keep");
-            if (target_handle.empty()) target_handle = string_field(call.input, "target");
-
-            const auto target_id = sticker::parse_handle(target_handle);
-            if (!target_id) {
-                co_return Step{.receipt = "没有这个表情包编号；sticker 填写要保留的主表情包编号，比如 s12。"};
-            }
-
-            std::vector<std::string> raw_duplicates;
-            const auto *dup_field = field(call.input, "duplicate");
-            if (!dup_field) dup_field = field(call.input, "duplicates");
-            if (dup_field) {
-                if (dup_field->is_string()) {
-                    raw_duplicates.push_back(dup_field->get_string());
-                } else if (dup_field->is_array()) {
-                    for (const auto &item : dup_field->get_array()) {
-                        if (item.is_string()) raw_duplicates.push_back(item.get_string());
-                    }
-                }
-            }
-
-            std::vector<i64> dup_ids;
-            for (std::string_view raw : raw_duplicates) {
-                for (const auto part : split_handles(raw)) {
-                    const auto id = sticker::parse_handle(part);
-                    if (!id) {
-                        co_return Step{.receipt = std::format("无法解析重复表情包编号「{}」；请填写如 s15。", part)};
-                    }
-                    if (std::ranges::find(dup_ids, *id) == dup_ids.end()) {
-                        dup_ids.push_back(*id);
-                    }
-                }
-            }
-
-            if (dup_ids.empty()) {
-                co_return Step{.receipt = "没有填写要合并的重复表情包编号；duplicate 填写要剔除的表情包编号，比如 s15。"};
-            }
-
-            for (const auto dup_id : dup_ids) {
-                if (dup_id == *target_id) {
-                    co_return Step{.receipt = "不能将表情包与自身合并。"};
-                }
-            }
-
-            auto target_found = ctx.responder->store.sticker_by_id(*target_id);
-            if (target_found.has_error() || !*target_found) {
-                co_return Step{.receipt = "没有找到要保留的表情包编号。"};
-            }
-            const auto target_sticker = **target_found;
-            if (target_sticker.status != "registered") {
-                co_return Step{.receipt = "要保留的表情包必须是已登记（registered）状态。"};
-            }
-
-            std::vector<store::Sticker> dup_stickers;
-            for (const auto dup_id : dup_ids) {
-                auto dup_found = ctx.responder->store.sticker_by_id(dup_id);
-                if (dup_found.has_error() || !*dup_found) {
-                    co_return Step{.receipt = std::format("没有找到重复表情包 s{}。", dup_id)};
-                }
-                if ((*dup_found)->status == "rejected") {
-                    co_return Step{.receipt = std::format("表情包 s{} 已经被剔除（rejected），无需再次合并。", dup_id)};
-                }
-                dup_stickers.push_back(**dup_found);
-            }
-
-            auto merged = ctx.responder->store.merge_stickers(*target_id, dup_ids);
-            if (merged.has_error()) {
-                co_return Step{.receipt = "合并表情包失败。"};
-            }
-
-            for (const auto &dup : dup_stickers) {
-                if (!dup.path.empty() && dup.path != target_sticker.path) {
-                    std::error_code ec;
-                    const auto file_path = std::filesystem::path(ctx.responder->config.data_dir) / dup.path;
-                    if (std::filesystem::exists(file_path, ec)) {
-                        std::filesystem::remove(file_path, ec);
-                    }
-                }
-            }
-
-            auto tags = std::string(trim(string_field(call.input, "tags")));
-            auto usage = std::string(trim(string_field(call.input, "usage")));
-            auto description = std::string(trim(string_field(call.input, "description")));
-            if (tags.size() > 300) tags = bounded_utf8(tags, 300);
-            if (usage.size() > 300) usage = bounded_utf8(usage, 300);
-            if (description.size() > 300) description = bounded_utf8(description, 300);
-            if (!tags.empty() || !usage.empty() || !description.empty()) {
-                auto updated = ctx.responder->store.sticker_by_id(*target_id);
-                if (updated.has_value() && *updated) {
-                    if (tags.empty()) tags = (*updated)->tags;
-                    if (usage.empty()) usage = (*updated)->usage;
-                    if (description.empty()) description = (*updated)->description;
-                    std::ignore = ctx.responder->store.edit_sticker_model(*target_id, tags, usage, description);
-                }
-            }
-
-            std::string dup_names;
-            for (const auto &dup : dup_stickers) {
-                if (!dup_names.empty()) dup_names += "、";
-                dup_names += sticker::handle(dup);
-            }
-            const auto target_name = sticker::handle(target_sticker);
-            log::info("{} merged sticker(s) {} into {}", detail::describe(ctx.chat), dup_names, target_name);
-
-            std::string receipt = std::format("已将表情包 {} 合并到 {}，并从候选库中剔除 {}。", dup_names, target_name, dup_names);
-            if (!tags.empty() || !usage.empty() || !description.empty()) {
-                receipt += std::format(" 已更新 {} 的描述、标签与用法。", target_name);
-            }
-            co_return Step{.receipt = std::move(receipt)};
+            co_return spoke(ctx, std::format("你发了表情包 {}。", sticker::handle(*chosen)));
         },
     });
 
@@ -1153,7 +951,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
             }
             if (ctx.responder->observer) ctx.responder->observer(ctx.chat, plan, {target->text});
             log::info("{} repeats {}: {}", detail::describe(ctx.chat), plan.target, target->text);
-            co_return spoke(ctx, std::format("她复读了 #{}。", target->row_id));
+            co_return spoke(ctx, std::format("你复读了 #{}。", target->row_id));
         },
     });
 
@@ -1193,7 +991,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
             if (ctx.chat.type == "private" && !state.flow.unseen.empty()) {
                 receipt = std::format("等了 {} 秒，对方发来了新消息。", ctx.responder->now() - before);
             } else if (ctx.chat.type == "group" && state.flow.addressed) {
-                receipt = std::format("等了 {} 秒，有人叫了她。", ctx.responder->now() - before);
+                receipt = std::format("等了 {} 秒，有人叫了你。", ctx.responder->now() - before);
             } else {
                 receipt = std::format("等了 {} 秒。", ctx.responder->now() - before);
             }
@@ -1216,7 +1014,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
             state.poked[user] = ctx.responder->now();
             if (ctx.responder->observer) ctx.responder->observer(ctx.chat, plan, {"[戳一戳]"});
             log::info("{} pokes {}", detail::describe(ctx.chat), user);
-            co_return Step{.receipt = std::format("她戳了戳 {}。", detail::person(ctx.responder, ctx.chat, user))};
+            co_return Step{.receipt = std::format("你戳了戳 {}。", detail::person(ctx.responder, ctx.chat, user))};
         },
     });
 
@@ -1273,14 +1071,14 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                 context += it->text + "\n";
             if (plan.self_target) {
                 const auto rendered = co_await ctx.responder->memory->self_notes(user, ctx.chat, std::move(context), k_self_facts);
-                if (rendered.empty()) co_return Step{.receipt = "她对自己还没记下什么。"};
-                co_return Step{.receipt = "她记得的关于自己的事：\n" + rendered};
+                if (rendered.empty()) co_return Step{.receipt = "你对自己还没记下什么。"};
+                co_return Step{.receipt = "你记得的关于自己的事：\n" + rendered};
             }
             const auto name = detail::person(ctx.responder, ctx.chat, user);
             const auto rendered = co_await ctx.responder->memory->person_notes(user, ctx.chat, std::move(context),
                                                                                ctx.responder->config.memory.facts_per_person);
-            if (rendered.empty()) co_return Step{.receipt = std::format("她对{}还没记下什么。", name)};
-            co_return Step{.receipt = std::format("她记得的关于{}的事：{}", name, rendered)};
+            if (rendered.empty()) co_return Step{.receipt = std::format("你对{}还没记下什么。", name)};
+            co_return Step{.receipt = std::format("你记得的关于{}的事：{}", name, rendered)};
         },
     });
 
@@ -1296,7 +1094,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
             };
             const auto raw_term = string_field(call.input, "term");
             const auto term_query = trim(raw_term);
-            if (term_query.empty()) co_return Step{.receipt = "她还没记下「」的意思。"};
+            if (term_query.empty()) co_return Step{.receipt = "你还没记下「」的意思。"};
             const auto key = learn::normalize_match_text(term_query);
             const auto terms = detail::visible_jargon_terms(ctx.responder, ctx.chat);
             const auto it = std::ranges::find_if(terms, [&](const store::Jargon &term) {
@@ -1305,7 +1103,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                 return learn::normalize_match_text(term.content) == key;
             });
             if (it == terms.end()) {
-                co_return Step{.receipt = bounded(std::format("她还没记下「{}」的意思。", term_query))};
+                co_return Step{.receipt = bounded(std::format("你还没记下「{}」的意思。", term_query))};
             }
             log::info("{} looks up slang term f{}: {} bytes", detail::describe(ctx.chat), it->id, it->meaning.size());
             co_return Step{.receipt =
@@ -1323,23 +1121,27 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
             if (target_raw.empty()) co_return Step{.receipt = "target 不能为空。"};
             if (fact.empty()) co_return Step{.receipt = "fact 不能为空。"};
 
-            const i64 person_id = resolve_remember_target(ctx, target_raw);
-            if (person_id == 0) co_return Step{.receipt = std::format("找不到目标 \"{}\"，没有记下来。", target_raw)};
+            const auto target = resolve_remember_target(ctx, target_raw);
+            if (target.person_id == 0) co_return Step{.receipt = std::format("找不到目标 \"{}\"，没有记下来。", target_raw)};
 
-            const store::PersonFact record{
-                .person_id = person_id,
+            store::PersonFact record{
+                .person_id = target.person_id,
                 .fact = fact,
-                .quote = {},
                 .chat = ctx.chat,
-                .message_id = 0,
                 .time = ctx.responder->now(),
             };
+            // A fact is worth keeping only with the line it came from: the row
+            // the model named, or that person's newest line this turn.
+            if (target.source) {
+                record.message_id = target.source->message_id;
+                record.quote = bounded_utf8(trim(without_quote(target.source->text)), 160);
+            }
 
             bool ok = false;
             if (ctx.responder->memory) {
                 ok = co_await ctx.responder->memory->remember(record, true);
                 if (!ok) {
-                    auto existing = ctx.responder->store.facts(person_id, 0);
+                    auto existing = ctx.responder->store.facts(target.person_id, 0);
                     if (existing.has_value() && std::ranges::any_of(*existing, [&](const auto &k) { return k.fact == record.fact; })) {
                         ok = true;
                     }
@@ -1352,9 +1154,9 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
             if (!ok) co_return Step{.receipt = "未能记下该事实。"};
 
             std::string target_desc =
-                (person_id == ctx.responder->self.user_id) ? "自己" : detail::person(ctx.responder, ctx.chat, person_id);
+                (target.person_id == ctx.responder->self.user_id) ? "你" : detail::person(ctx.responder, ctx.chat, target.person_id);
             log::info("{} remembered fact about {}: {}", detail::describe(ctx.chat), target_desc, fact);
-            co_return Step{.receipt = std::format("记住了关于 {} 的事实：{}", target_desc, fact)};
+            co_return Step{.receipt = std::format("记住了关于{}的事实：{}", target_desc, fact)};
         },
     });
 
@@ -1431,7 +1233,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
             }
             log::info("{} sets reminder r{} in {} min: {}", detail::describe(ctx.chat), *added, plan.minutes, plan.note);
             co_return Step{.receipt =
-                               std::format("定好了：r{}，{} 提醒她「{}」。", *added,
+                               std::format("定好了：r{}，{} 提醒你「{}」。", *added,
                                            format_local_time(due, ctx.responder->config.chat.utc_offset_minutes).substr(11), plan.note)};
         },
     });
@@ -1482,7 +1284,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
             }
             if (ctx.responder->observer) ctx.responder->observer(ctx.chat, plan, {"[表情回应]"});
             log::info("{} reacts to {} with emoji {}", detail::describe(ctx.chat), plan.target, *emoji_id);
-            co_return Step{.receipt = std::format("她对 #{} 做出了回应（{}）。", target->row_id, plan.emoji)};
+            co_return Step{.receipt = std::format("你对 #{} 贴了表情（{}）。", target->row_id, plan.emoji)};
         },
     });
 
@@ -1493,14 +1295,14 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
         .run = [&ctx](const provider::ToolCall &, Plan plan, i64) -> Task<Step> {
             const auto target = std::ranges::find(ctx.rows, plan.target, &store::StoredMessage::message_id);
             if (target == ctx.rows.end()) co_return Step{.receipt = "没找到这条消息。"};
-            if (!target->from_self) co_return Step{.receipt = "只能撤回她自己发的消息。"};
+            if (!target->from_self) co_return Step{.receipt = "只能撤回你自己发的消息。"};
             if (target->text == onebot::k_recalled_text) co_return Step{.receipt = "这条消息已经撤回了。"};
             if (!co_await detail::call_action(ctx.responder, "delete_msg", std::format(R"({{"message_id":{}}})", plan.target))) {
                 co_return Step{.receipt = "撤回失败（可能超过撤回时限或没有权限）。"};
             }
             ctx.responder->recall(ctx.chat, plan.target);
             log::info("{} recalled own message {}", detail::describe(ctx.chat), plan.target);
-            co_return Step{.receipt = std::format("她撤回了 #{}。", target->row_id)};
+            co_return Step{.receipt = std::format("你撤回了 #{}。", target->row_id)};
         },
     });
 
@@ -1654,7 +1456,7 @@ Task<Step> execute_tool_call(std::span<ToolHandler> handlers, const provider::To
     if (!handler->available || handler->limit == 0) co_return Step{.receipt = std::format("现在用不了 {}。", call.name)};
     if (handler->used >= handler->limit)
         co_return Step{.receipt = std::format("这次已经用过 {} 次 {} 了，根据现有的信息决定。", handler->used, call.name)};
-    if (handler->stops && must_still_speak) co_return Step{.receipt = "这次需要她说点什么，用 reply。"};
+    if (handler->stops && must_still_speak) co_return Step{.receipt = "这次需要你说点什么，用 reply。"};
     if (!parsed) co_return Step{.receipt = std::move(parsed).error()};
     ++handler->used;
     parsed->follow_up = follow_up;
