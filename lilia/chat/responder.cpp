@@ -184,7 +184,7 @@ Task<> catch_up(Responder *r, i64 group, i64 since) {
     if (added == 0) co_return;
     log::info("{}: caught up on {} message(s) from while she was away", describe(chat), added);
     auto &state = r->chats[chat];
-    state.presence_note = std::format("她刚上线：{} 以后有些消息是她不在线时发的，已经过去的事不用回；有人叫过她的话现在回，可以说刚看到。",
+    state.presence_note = std::format("你刚上线：{} 以后有些消息是你不在线时发的，已经过去的事不用回；有人叫过你的话现在回，可以说刚看到。",
                                       clock_of(first, r->config.chat.utc_offset_minutes));
     if (!state.flow.unseen.empty() && !state.busy) {
         state.busy = true;

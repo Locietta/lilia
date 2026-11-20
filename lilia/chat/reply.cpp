@@ -31,7 +31,7 @@ constexpr usize k_min_repeated = 10;
 constexpr double k_mmr_lambda = 0.85;
 
 std::string speaker(const Responder *r, const store::StoredMessage &message) {
-    if (message.from_self) return r->config.chat.name + "（她自己）";
+    if (message.from_self) return r->config.chat.name + "（你自己）";
     return message.sender_name.empty() ? std::to_string(message.sender_id) : message.sender_name;
 }
 

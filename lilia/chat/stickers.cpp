@@ -62,7 +62,9 @@ Task<bool> send_sticker(Responder *r, store::ChatKey chat, store::Sticker sticke
     });
     if (stored.has_error()) log::error("cannot record sent sticker: {}", stored.error().message());
     std::ignore = r->store.sticker_used(sticker.id, r->now());
-    r->chats[chat].last_sticker = r->now();
+    const i64 sent_at = r->now();
+    r->chats[chat].last_sticker = sent_at;
+    r->chats[chat].flow.last_self_reply = sent_at;
     // How the group takes it is evidence of what the sticker is for.
     if (r->stickers && chat.type == "group") r->stickers->observe_own(chat.id, sticker.id);
     log::info("{} sent sticker {}: [{}] {}", describe(chat), sticker::handle(sticker), sticker.tags, sticker.description);

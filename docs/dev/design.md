@@ -49,22 +49,29 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     and stores what she missed (not for a chat she has never seen). Whoever
     called her in the last half hour is answered late; the next turn is told
     she just came back online.
-  - The worker batches unseen arrivals until the first of 10 s of quiet,
-    8 messages from others, or 45 s since the oldest unseen arrival.
-    An @, quote of her, her name or a private message uses 4 s quiet and
-    a 15 s age cap instead. `chat.debounce_quiet_seconds`,
-    `debounce_max_messages`, `debounce_max_seconds`, `called_quiet_seconds`
-    and `called_max_seconds` configure these limits. Consuming the queue
-    resets its first-arrival time. The arrival event interrupts the timed
-    wait to recompute limits; replay skips batching (`realtime = false`).
+  - The worker batches unseen arrivals with cadence-aware pacing targeting a
+    decision or reply within ~15 s: by default, 6 s of quiet, 8 messages from
+    others, or 15 s since the oldest unseen arrival. An @, quote of her, her
+    name or a private message uses 3 s quiet and a 10 s age cap; an active
+    conversation window (`chat.active_window_seconds`, default 180 s after her
+    last reply or sticker) uses 4 s quiet and a 12 s cap. When 3 or more
+    unseen messages from others arrive within 12 s (a burst), quiet and age
+    are capped at 4 s and 12 s so she wakes promptly to reply or `wait` as
+    the topic unfolds. `chat.debounce_quiet_seconds`,
+    `debounce_max_messages`, `debounce_max_seconds`, `called_quiet_seconds`,
+    `called_max_seconds`, `active_window_seconds`, `active_quiet_seconds` and
+    `active_max_seconds` configure these limits. Consuming the queue resets
+    its first-arrival time. The arrival event interrupts the timed wait to
+    recompute limits; replay skips batching (`realtime = false`).
   - In a group turn where nobody @ed, quoted or named her, a reply the
-    model itself marks `to_her` "no" or "unsure" is held back with
-    probability `chat.unaddressed_drop_probability` (default 0.9; 2026-11-07,
+    model itself marks `to_her` "no" (or "unsure" outside an active
+    conversation window) is held back with probability
+    `chat.unaddressed_drop_probability` (default 0.9; 2026-11-07,
     when she was sending as many lines as the rest of a four-person group).
     The model reads a receipt saying she kept out of it, and the turn ends,
     so it cannot try again under another label. Replay's `must_speak`
-    turns are exempt. The group prompt also makes silence the default when
-    she is not called.
+    turns are exempt. The group prompt separates addressed/continuing replies,
+    fitting short reactions/stickers/contributions, and quiet observation.
   - Immediately before a reply's first bubble, even after typing, new unseen
     rows beyond the model's rendered-log row watermark cause a refusal if
     the target's sender wrote again or somebody called her. This happens at
@@ -88,32 +95,39 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     - Its rules depend on the chat (2026-10-12): `chat_group.md` (whom a
       line is said to, when to chip in) or `chat_private.md` (MaiBot's
       private prompt: everything is said to her; mind the other's pace).
-    - Who a line is said to (`chat/addressee`, 2026-10-12): `→她` / `→小明` /
+    - Who a line is said to (`chat/addressee`, 2026-10-12): `→你` / `→小明` /
       `→全体` from its @s and quotes, quotes as `[回复 #row 小明: …]` (hers
       restored from her stored segments), computed once per row. An @ without a
-      name is named when stored. LLMs find the addressee of a group-chat line
-      far better with this structure than from text (Tan et al. 2023; Penzo et
-      al. 2024): in a four-person group, friends say 你 to each other.
-    - Each round it writes a short analysis, then calls tools
+      name is named when stored. Chat rendering, prompts and tool receipts use
+      consistent second-person phrasing (`(你自己)`, `→你`, `你回复了 #n`). LLMs
+      find the addressee of a group-chat line far better with this structure
+      than from text (Tan et al. 2023; Penzo et al. 2024): in a four-person
+      group, friends say 你 to each other.
+    - Each round it may optionally jot a brief thought, then calls tools
       (`chat/tools/registry.*`, extracted 2026-10-26). A stable core contains
-      `reply`, `stay_silent`, `wait`, `repeat`, sticker search and sending,
-      web and history search, person and slang lookups, and `remember` when
-      available. `call_tool(name, arguments)` reaches the less common tools;
-      its compact catalog lists the tools available here. `find_tools(query)`
-      returns their complete schemas and the read-only OneBot action catalog
-      (2026-10-31). The list stays fixed throughout a turn.
-      Deferred tools include expression search (up to 8 MMR-ranked learned
-      expressions), `react`, `poke`, `recall_own_message`, `inspect_self`,
-      fact updates and deletions, reminders, `query_onebot_action`, and
-      `update_sticker`. The OneBot gateway confines group and message queries to
-      the current chat, translating `#<row_id>` to message or forward IDs.
-      Dispatcher calls use the inner tool's availability, limits and receipts,
-      and log the inner name and arguments. No call means silence.
+      `reply`, `stay_silent`, `wait`, `repeat`, `react`, sticker search and
+      sending (`find_sticker`, `send_sticker`), web and history search, person
+      and slang lookups, and `remember` when available. `call_tool(name,
+arguments)` reaches the less common tools; its compact catalog lists the
+      tools available here. `find_tools(query)` returns their complete schemas
+      and the read-only OneBot action catalog (2026-10-31). The list stays
+      fixed throughout a turn. Deferred tools include expression search (up to
+      8 MMR-ranked learned expressions), `poke`, `recall_own_message`,
+      `inspect_self`, fact updates and deletions, reminders,
+      `query_onebot_action`, and `view_sticker`. Sticker library maintenance
+      (`update_sticker`, `merge_stickers`) is kept off the chat model; the chat
+      model acts strictly as a sticker consumer. The OneBot gateway confines
+      group and message queries to the current chat, translating `#<row_id>` to
+      message or forward IDs. Dispatcher calls use the inner tool's
+      availability, limits and receipts, and log the inner name and arguments.
+      No call means silence. An anti-loop guard stops stalled turns if the
+      exact same non-progress call set repeats across consecutive rounds or
+      three consecutive rounds fail without progress.
     - Reminders (2026-10-24) are her own timer, for what she said she would
       come back to ("十分钟后喊大家"). They are stored (`reminders`), so a
       restart keeps them; the pending ones are listed in the tail. Every 15 s
       a watcher fires the due ones: each becomes a notice line
-      "（提醒）她 21:30 定的提醒到了：…" (sender `提醒`) that calls her like an
+      "（提醒）你 21:30 定的提醒到了：…" (sender `提醒`) that calls her like an
       @, and the model decides what to do; one fired while she was offline
       says how late it is. At most 5 pending per chat, 1 minute to a day
       ahead, 2 set per turn. Replay fires them on its own clock, before the
@@ -124,7 +138,7 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       as not run. In a private chat a new message ends a wait (MaiBot's); in
       group chats a wait wakes early when someone @s or replies to her
       (`state.flow.addressed`).
-      Results are short ("她回复了 #n", "等了 N 秒", what a search found);
+      Results are short ("你回复了 #n", "等了 N 秒", what a search found);
       her bubbles show up as her own lines. The chat tool step can carry extra
       parts after the tool result (`record.extra`, following outcomes in the
       same user turn): `search_history` loads the hit's message rows, runs
@@ -137,10 +151,15 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       poke back.
     - Per round only a tail changes: the first new line, facts about the new
       lines (a poke, her name in a line that does not @ or quote her, 复读),
-      presence, counts of visible facts about the caller and herself, matched
-      slang terms (without meanings), a short recall cue, and the time. Whom a line
-      @s or quotes is on the line itself and is not repeated. `look_up_person`
-      reads the facts on request, including her own with target `self`;
+      presence, an objective rhythm and recent-participation summary
+      (`rhythm_summary`), pending reminders, compact visible facts for recent
+      active speakers (`Memory::active_speaker_briefs`, DB-only without
+      embeddings), counts of visible facts about the caller and herself,
+      matched slang terms (without meanings), a short recall cue, bounded style
+      references, and the time. Expression lookup and memory recall run
+      concurrently before round 0 (`lighter::when_all`). Whom a line @s or
+      quotes is on the line itself and is not repeated. `look_up_person` reads
+      the facts on request, including her own with target `self`;
       `look_up_term` explains slang terms on demand (limit 3 per turn);
       `search_history` can follow a recall cue (2026-10-31).
       Each rendered request logs the tail's byte counts by section and in total,
@@ -210,7 +229,7 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       12 lines); showing the newest is lilia's choice.
     - Limits: 16 rounds per turn, 3 waits in a row (MaiBot's), 3 replies per
       turn (lilia's), waits of 1–60 s. Per turn, 2 web searches, 3 person look-ups,
-      3 slang term look-ups, 3 expression searches, 3 sticker searches, 3 sticker updates (`update_sticker`),
+      3 slang term look-ups, 3 expression searches, 3 sticker searches,
       3 reactions, 2 self-recalls, 3 OneBot read-only queries and `memory.max_searches` history searches.
       Replay passes waits in simulated time.
     - Each tool is one entry of a table in `chat/tools/registry.*` (2026-10-13;
@@ -234,7 +253,7 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     receipt asking her to write again. Replay's forced reply uses the same model.
     The two-stage writer and expression selector were removed on 2026-10-30.
     `model.model` names the chat model, `chat_*` optionally overrides its endpoint,
-    `fallbacks` supplies backups, and `max_tokens` defaults to 2048.
+    `fallbacks` supplies backups, and `max_tokens` defaults to 4096.
     Helper settings remain separate. Old planner/writer config keys are rejected.
     Database tables retain their historical names. Schema 21 records each call
     in `llm_calls.purpose`; old rows keep an empty value. `planner` means a
@@ -472,12 +491,17 @@ asks every configured engine and prints what each found.
        Each leg ranks 4x what is wanted; RRF (k 60, 0.7/0.3) fuses them.
        The gate looks at the dense similarity; recency is a small boost;
        expressions use MMR (0.85).
-   - Facts about people and herself are written through `remember`,
-     `update_fact` and `forget_fact`; automatic extraction is removed.
-     Reads share public facts and restrict private facts to their source chat.
-     Explicit updates and deletions require the exact source chat; updates
-     preserve scope. `Memory::person_notes` retrieves older facts semantically
-     when a person has more than `facts_per_person` facts.
+   - Facts about people and herself are written through `remember` (recording
+     source `message_id` and bounded `quote` provenance when resolved to a
+     shown row), `update_fact` and `forget_fact`; automatic extraction is
+     removed. Reads share public facts across groups and restrict private facts
+     to their source chat. Explicit updates and deletions allow editing public
+     facts from any group chat (preserving original scope) while keeping
+     private facts strictly confined to their originating private chat.
+     `Memory::active_speaker_briefs` injects compact recent facts for active
+     speakers in the turn tail without embedding calls; `Memory::person_notes`
+     retrieves older facts semantically when a person has more than
+     `facts_per_person` facts.
    - Window summaries cover departing context, supply the cached prefix and
      automatic recall, and are searched by `search_history` alongside raw chunks
      and legacy rolling summaries. Rolling summaries are no longer generated;
@@ -609,20 +633,16 @@ asks every configured engine and prints what each found.
      `40 << 20` (41,943,040). Raising it increases decoding work and memory use.
      Chat and automatic sticker tagging retain the default; this flag requires
      `--retag` and cannot be combined with the other sticker maintenance modes.
-   - The model sends and corrects them itself (2026-10-11):
-     `find_sticker(feeling)` shows the closest few of the whole pool
-     (`retrieval/` over tags and description; word matching plus a uniform
-     sample without memory), marking ones she sent within a day;
-     `send_sticker(s<id>)` sends the one it picks. The main chat model now has a
-     deferred `update_sticker` tool (through `call_tool`, limit 3 per turn) with
-     `sticker` plus optional `description`, `tags` and `usage`: it can correct a
-     machine description, tag or usage after seeing the candidates and context.
-     Once edited,
-     `modified_by = 'MODEL'`, `tags_by = 'MODEL'`, and machine tagging and usage
-     inference preserve the correction; usage learning may append scenarios after 24 new snippets. Candidate results include two recent anonymised evidence snippets. A later model edit can
-     still change them. Rejected
-     stickers are not editable. `repeat` resends someone's sticker (复读) by
-     its URL.
+   - The model sends stickers as a consumer (2026-10-11; maintenance decoupled
+     from the chat hot path): `find_sticker(feeling)` shows the closest few of
+     the whole pool (`retrieval/` over tags and description; word matching plus
+     a uniform sample without memory), marking ones she sent within a day;
+     `send_sticker(s<id>)` sends the one it picks; deferred `view_sticker` lets
+     her inspect an unclear sticker or archived message image on demand.
+     Sticker tagging, deduplication and manual curation stay in offline/CLI
+     workflows (`lilia stickers`, `scripts/apply_sticker_edits.py`,
+     `scripts/apply_sticker_cull.py`) rather than live chat tools. `repeat`
+     resends someone's sticker (复读) by its URL.
 5. **Historical cleanup notes (writer path removed 2026-10-30). Replace the ad hoc parts** (review against MaiBot `0f94cfa8`,
    2026-10-12). About a fifth of `chat/` and half the rules in `planner.md`
    and `writer.md` patch symptoms. Each change is measured in replay first.

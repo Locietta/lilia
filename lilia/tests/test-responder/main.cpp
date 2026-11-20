@@ -299,7 +299,7 @@ Task<> test_the_planner_decides() {
     // Named, or even @-ed: the model looks at once, and its silence stands.
     require(h.say(1, 20001, "小明", {onebot::text_segment("莉莉娅好像又坏了")}).has_value(), "her name opens the gate");
     co_await h.responder->run_turn(k_chat);
-    require(text_of(h.model->requests[0].back()).contains("提到了她的名字"), "a fact, not an instruction");
+    require(text_of(h.model->requests[0].back()).contains("提到了你的名字"), "a fact, not an instruction");
     require(h.say(2, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 你坏了吗")}).has_value(), "an @");
     co_await h.responder->run_turn(k_chat);
     require(text_of(h.model->requests[1].back()).contains("→你: ") && !text_of(h.model->requests[1].back()).contains("是对她说的"),
@@ -553,7 +553,7 @@ Task<> test_pokes_and_repeats() {
         std::string seen;
         for (const auto &item : history) seen += text_of(item);
         if (after_tool_result(history)) return analysed("好了", test::tool_call("stay_silent", R"({"reason":"好了"})"));
-        if (seen.contains("有人戳了戳她")) {
+        if (seen.contains("有人戳了戳你")) {
             return analysed("小明戳她，戳回去", deferred_call("poke", R"({"target":")" + line_number(history, "戳了戳") + R"("})"));
         }
         return analysed("在复读，不跟", test::tool_call("stay_silent", R"({"reason":"不跟"})"));
@@ -1073,6 +1073,7 @@ Task<> test_stickers() {
     require(h.outgoing.size() == 1 && h.outgoing[0].front().type == "image" &&
                 h.stored_text(h.next_sent) == "[表情: 一只猫瞪大眼睛，配字\"啊？\"]",
             "the sticker goes out and is stored as what it shows");
+    require(h.responder->chats[k_chat].flow.last_self_reply == h.clock, "sending a sticker updates active reply time");
     require(text_of(requests[0].front()).contains("先用 find_sticker"), "the planner is told how to use stickers");
 
     // 复读 of a sticker sends the same sticker again.
@@ -1250,7 +1251,7 @@ Task<> test_planner_mistakes() {
     std::string receipts;
     for (const auto &outcome : outcomes) receipts += "[" + outcome.receipt + "]";
     require(outcomes.size() == 4 && outcomes[0].receipt == "没有 dance 这个工具。" && outcomes[1].receipt == "现在用不了 search_web。" &&
-                outcomes[2].receipt.starts_with("没说等多少秒") && outcomes[3].receipt.ends_with(" 是她自己说的，选别人的一条。"),
+                outcomes[2].receipt.starts_with("没说等多少秒") && outcomes[3].receipt.ends_with(" 是你自己说的，选别人的一条。"),
             "each mistake has its receipt: " + receipts);
     require(h.sent.size() == 1 && h.helper->requests.empty(), "nothing more was sent");
     co_await tasks.join();
@@ -1720,8 +1721,8 @@ Task<> test_memory_tools() {
     const auto &request = h.model->requests[first_lookup_request];
     const auto &tail = std::get<provider::TextPart>(request.back().parts.back()).text;
     const auto caller_row = line_number(request, "你还记得我吗");
-    require(tail.contains(std::format("她记得 2 条关于小明({})的事（look_up_person）。", caller_row)) &&
-                tail.contains("她记得自己的 2 件事（look_up_person self）。"),
+    require(tail.contains(std::format("你记得 2 条关于小明({})的事（look_up_person）。", caller_row)) &&
+                tail.contains("你记得自己的 2 件事（look_up_person self）。"),
             "hints count only group-visible facts and name the caller's row: " + tail);
     require(tail.contains("- 小明: 喜欢爬山；10001住在杭州") && !tail.contains("深夜写代码") && !tail.contains("养了一只猫") &&
                 !tail.contains("私聊事实") && !tail.contains("[f"),
@@ -1770,9 +1771,10 @@ Task<> test_memory_tools() {
     std::ignore = h.say(6, 10001, "小明", {onebot::text_segment("随便聊聊")}, 30003);
     co_await h.responder->run_turn(k_chat);
     const auto &uncalled_tail = std::get<provider::TextPart>(h.model->requests.back().back().parts.back()).text;
-    require(uncalled_tail.contains("她记得自己的 2 件事（look_up_person self）。") && uncalled_tail.contains("- 小明: 喜欢爬山") &&
+    require(uncalled_tail.contains("当前节奏：") && uncalled_tail.contains("近期活跃群友印象") &&
+                uncalled_tail.contains("你记得自己的 2 件事（look_up_person self）。") && uncalled_tail.contains("- 小明: 喜欢爬山") &&
                 !uncalled_tail.contains("条关于小明"),
-            "uncalled turns still show the speaker brief and self hint: " + uncalled_tail);
+            "uncalled turns still show rhythm, speaker brief and self hint: " + uncalled_tail);
 
     // Facts from a private chat alone must not create a group caller hint.
     require(h.store.add_fact({.person_id = 20002, .fact = "只有私聊知道", .quote = "q", .chat = private_chat, .time = h.clock}).has_value(),
@@ -2377,7 +2379,7 @@ Task<> test_reminders() {
     co_await h.responder->run_turn(k_chat);
     require(h.model->requests.size() > before, "a turn");
     const auto tail = text_of(h.model->requests[before].back());
-    require(tail.contains("（提醒）") && tail.contains("是她自己定的提醒，到时间了"), "the planner sees why it was woken: " + tail);
+    require(tail.contains("（提醒）") && tail.contains("是你自己定的提醒，到时间了"), "the planner sees why it was woken: " + tail);
     require(h.sent == std::vector<std::string>{"小明上线了"}, "and acts on it");
     require(h.store.pending_reminders(k_chat)->empty() && h.responder->fire_reminders().empty(), "a reminder fires once");
     co_await tasks.join();

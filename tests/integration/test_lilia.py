@@ -710,6 +710,7 @@ def test_reply_and_reconnect(tmp_path):
         "stay_silent",
         "wait",
         "repeat",
+        "react",
         "search_web",
         "look_up_term",
         "call_tool",
@@ -721,7 +722,6 @@ def test_reply_and_reconnect(tmp_path):
     dispatcher = next(tool for tool in planner["tools"] if tool["name"] == "call_tool")
     for name in (
         "find_expressions",
-        "react",
         "recall_own_message",
         "query_onebot_action",
         "poke",
@@ -730,6 +730,9 @@ def test_reply_and_reconnect(tmp_path):
         "cancel_reminder",
     ):
         assert name + "(" in dispatcher["description"], name
+    assert "react(" not in dispatcher["description"]
+    assert "update_sticker(" not in dispatcher["description"]
+    assert "merge_stickers(" not in dispatcher["description"]
     assert "search_onebot_actions" not in dispatcher["description"]
     # The round, its result, then her own lines: one persistent history.
     assert (

@@ -40,8 +40,8 @@ namespace {
 /// MaiBot's model loop: rounds per turn (its 16 since 074a8f41).
 constexpr usize k_max_rounds = 16;
 
-constexpr std::string_view k_speaker_role = "你在 QQ 聊天里就是{name}（下面说的「她」就是你）：每次决定她接下来要不要说话、回应哪条消息；"
-                                            "要说话，就由你写出她要发的话。";
+constexpr std::string_view k_speaker_role = "你在 QQ 聊天里就是{name}：每次决定接下来要不要说话、回应哪条消息；"
+                                            "要说话，就由你写出要发的话。";
 /// A round's analysis as logged in planner_turns.
 constexpr usize k_logged_analysis_bytes = 400;
 
@@ -57,17 +57,16 @@ bool succeeded(const provider::ToolCall &call, const Step &step) {
     if (name == "inspect_self" || name == "find_tools" || name == "search_history") return true;
     if (name == "view_sticker") return !step.extra.empty();
     if (name == "find_sticker") return receipt.starts_with("找到这些：") || receipt == "没找到能发的表情包。";
-    if (name == "look_up_person") return receipt.starts_with("她记得") || receipt.starts_with("她对");
+    if (name == "look_up_person") return receipt.starts_with("你记得") || receipt.starts_with("你对");
     if (name == "look_up_term") return !trim(string_field(call.input, "term")).empty();
-    if (name == "update_sticker" || name == "update_fact") return receipt.starts_with("已更新 ");
-    if (name == "merge_stickers") return receipt.starts_with("已将表情包 ");
+    if (name == "update_fact") return receipt.starts_with("已更新 ");
     if (name == "remember") return receipt.starts_with("记住了关于 ");
     if (name == "forget_fact") return receipt.starts_with("已忘掉 ");
     if (name == "search_web") return receipt.starts_with("查到的：");
     if (name == "find_expressions") return receipt.starts_with("可以借鉴这些说话方式与行为");
     if (name == "set_reminder") return receipt.starts_with("定好了：");
     if (name == "cancel_reminder") return receipt.starts_with('r');
-    if (name == "recall_own_message") return receipt.starts_with("她撤回了 #");
+    if (name == "recall_own_message") return receipt.starts_with("你撤回了 #");
     if (name == "run_script") return receipt.starts_with("exit=0 signal=0 timeout=false ");
     if (name == "query_onebot_action") {
         constexpr std::string_view errors[]{"不支持动作",   "params 不是合法",     "私聊不能", "只能查询",
@@ -316,14 +315,14 @@ Task<> Responder::run_turn(store::ChatKey chat) {
     std::tie(notes.expressions, notes.recall_hint) = co_await lighter::when_all(expression_notes(), recall_note());
     if (knows_people) {
         if (const auto count = memory->visible_fact_count(self.user_id, chat); count > 0)
-            notes.self_hint = std::format("她记得自己的 {} 件事（look_up_person self）。", count);
+            notes.self_hint = std::format("你记得自己的 {} 件事（look_up_person self）。", count);
         // Only the caller gets a hint; other people remain available through look_up_person.
         const auto called = addressed ? addressed : named;
         const auto calling = called ? std::ranges::find(rows, *called, &store::StoredMessage::message_id) : rows.end();
         if (calling != rows.end() && !calling->from_self && !is_notice(*calling)) {
             if (const auto count = memory->visible_fact_count(calling->sender_id, chat); count > 0)
                 notes.caller_hint =
-                    std::format("她记得 {} 条关于{}(#{})的事（look_up_person）。", count, display_name(*calling), calling->row_id);
+                    std::format("你记得 {} 条关于{}(#{})的事（look_up_person）。", count, display_name(*calling), calling->row_id);
         }
     }
     log::info("{} ready for her turn in {} ms", describe(chat),
@@ -361,8 +360,8 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         if (const auto it = called ? std::ranges::find(rows, *called, &store::StoredMessage::message_id) : rows.end();
             it != rows.end() && is_notice(*it)) {
             out.push_back(it->sender_name == k_reminder_sender ?
-                              std::format("#{} 是她自己定的提醒，到时间了。", it->row_id) :
-                              std::format("#{} 有人戳了戳她（可以用 call_tool 的 poke 戳回去）。", it->row_id));
+                              std::format("#{} 是你自己定的提醒，到时间了。", it->row_id) :
+                              std::format("#{} 有人戳了戳你（可以用 call_tool 的 poke 戳回去）。", it->row_id));
         }
         if (chat.type != "group") return out;
         const auto join = [](const std::vector<std::string> &items) {
@@ -370,14 +369,14 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             for (const auto &item : items) joined += (joined.empty() ? "" : "、") + item;
             return joined;
         };
-        // Whom a line @s or quotes is on the line itself (→她, →小明); her
+        // Whom a line @s or quotes is on the line itself (→你, →小明); her
         // name in the text is not, and may be talk about her.
         std::vector<std::string> named;
         for (usize i = 0; from_row > 0 && i < rows.size() && i < edges.size(); ++i) {
             if (rows[i].row_id < from_row || rows[i].from_self || is_notice(rows[i])) continue;
             if (!edges[i].to_her && edges[i].names_her) named.push_back(std::format("#{}", rows[i].row_id));
         }
-        if (!named.empty()) out.push_back(std::format("{} 提到了她的名字。", join(named)));
+        if (!named.empty()) out.push_back(std::format("{} 提到了你的名字。", join(named)));
         // QQ's 复读: what people are doing, for the model to join or not.
         if (const auto chain = repeat_chain(rows); chain && chain->people >= 2)
             out.push_back(std::format("最后 {} 个人在复读「{}」。", chain->people, chain->text));
@@ -412,7 +411,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         const auto target = std::ranges::find(rows, plan.target, &store::StoredMessage::message_id);
         // She answers others, not herself: the model picks again.
         if (target != rows.end() && target->from_self)
-            co_return Delivered{.refused = std::format("#{} 是她自己说的，选别人的一条。", target->row_id)};
+            co_return Delivered{.refused = std::format("#{} 是你自己说的，选别人的一条。", target->row_id)};
         if (target == rows.end()) {
             log::warn("model target {} is not in the chat log", plan.target);
             co_return Delivered{};
@@ -483,16 +482,13 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         if (auto pending = store.pending_reminders(chat); pending.has_value())
             tail.reminders = render_reminders(*pending, settings.utc_offset_minutes);
         tail.now = now();
-        // Orchestrator merge hook: move to tail.rhythm / tail.people_brief once TurnTail adds them.
         const i64 rhythm_start = tail.first_new_row > 0 ? tail.first_new_row : std::numeric_limits<i64>::max();
         if (auto rhythm = rhythm_summary(rows, rhythm_start, tail.now, state.flow.last_self_reply, settings.active_window_seconds);
             !rhythm.empty())
-            tail.facts.push_back(std::move(rhythm));
+            tail.rhythm = "当前节奏：" + std::move(rhythm);
         if (knows_people) {
-            if (auto briefs = memory->active_speaker_briefs(chat, rows, self.user_id); !briefs.empty()) {
-                briefs.pop_back(); // Each tail fact gets a trailing newline when rendered.
-                tail.facts.push_back(std::move(briefs));
-            }
+            if (auto briefs = memory->active_speaker_briefs(chat, rows, self.user_id); !briefs.empty())
+                tail.people_brief = "近期活跃群友印象（需要更多再调 look_up_person）：\n" + std::move(briefs);
         }
         const i64 shown = rows.back().row_id;
         reply_guard.seen_row = shown;
@@ -622,8 +618,8 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                 co_await execute_tool_call(handlers, *active, std::move(parsed), turn_id, analysis, must_still_speak(), replies > 0);
             if (handler != handlers.end() && handler->used > used_before) {
                 const bool immediate = replies > replies_before || (active->name == "wait" && step.next == Next::PAUSE) ||
-                                       (active->name == "poke" && step.receipt.starts_with("她戳了戳 ")) ||
-                                       (active->name == "react" && step.receipt.starts_with("她对 #"));
+                                       (active->name == "poke" && step.receipt.starts_with("你戳了戳 ")) ||
+                                       (active->name == "react" && step.receipt.starts_with("你对 #"));
                 if (immediate || succeeded(*active, step)) made_progress(*active, immediate);
             }
             record.outcomes.push_back({.call_id = call->id, .receipt = step.receipt});
