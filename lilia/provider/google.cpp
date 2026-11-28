@@ -49,8 +49,13 @@ Result<Json> thinking_config(const ClientOptions &options) {
     if (field(config, "thinkingLevel") && level != "LOW" && level != "MEDIUM" && level != "HIGH")
         return lighter::outcome_error(Error::config("Google thinkingLevel must be LOW, MEDIUM or HIGH"));
     if (generation >= 3) {
+        const auto *budget = field(config, "thinkingBudget");
+        const bool disable_requested = budget && budget->is_number() && budget->get_number() == 0;
         config.get_object().erase("thinkingBudget");
-        if (!level.empty()) config["thinkingLevel"] = level;
+        if (!level.empty())
+            config["thinkingLevel"] = level;
+        else if (disable_requested)
+            config["thinkingLevel"] = "LOW";
     } else {
         config.get_object().erase("thinkingLevel");
         if (!level.empty() && !field(config, "thinkingBudget"))

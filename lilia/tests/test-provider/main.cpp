@@ -228,7 +228,17 @@ void test_google() {
                 wire = glz::generic{};
                 require(body && !glz::read_json(wire, *body), "default thinking request encodes");
                 const auto thinking = field(*field(wire, "generationConfig"), "thinkingConfig");
-                require((thinking != nullptr) == (budget_model && disabled), "new Gemini omits default and disabled thinking config");
+                if (!disabled) {
+                    require(thinking == nullptr, "default thinking omits thinkingConfig");
+                } else if (budget_model) {
+                    require(thinking != nullptr && field(*thinking, "thinkingBudget")->get_number() == 0 &&
+                                !field(*thinking, "thinkingLevel"),
+                            "older Gemini disables thinking with budget 0");
+                } else {
+                    require(thinking != nullptr && field(*thinking, "thinkingLevel")->get_string() == "LOW" &&
+                                !field(*thinking, "thinkingBudget"),
+                            "new Gemini maps disabled thinking to LOW instead of falling back to default high");
+                }
             }
         }
     }

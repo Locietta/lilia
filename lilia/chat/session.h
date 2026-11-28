@@ -20,11 +20,12 @@ namespace lilia::chat {
 // The model's history of one chat, the way MaiBot's model keeps one: the
 // chat's lines (stored rows after the window's anchor) interleaved with the
 // model's own rounds (its analysis, its tool calls and their results). Each
-// round renders it again; within a turn it grows until a window trim, so
-// consecutive calls share a cacheable prefix. Only the latest completed
-// turn is replayed alongside the active turn.
+// round renders it again; between window trims it only grows, so consecutive
+// turns share an immutable cacheable prefix (required for Gemini implicit
+// caching). When the anchor advances or on restart, only the latest completed
+// turn (`k_kept_turns`) is kept.
 
-inline constexpr usize k_kept_turns = 1; ///< completed turns replayed alongside the active turn
+inline constexpr usize k_kept_turns = 1; ///< completed turns kept across a window trim or restart
 
 /// One model round as it stays in the chat's history.
 struct TurnRecord {

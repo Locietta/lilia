@@ -16,9 +16,9 @@ from test_lilia import find_binary
     [
         ("gemini-2.5-flash", None, {"thinkingBudget": 0}),
         ("gemini-2.5-flash", "medium", {"thinkingBudget": 8192}),
-        ("gemini-3-pro", None, None),
+        ("gemini-3-pro", None, {"thinkingLevel": "LOW"}),
         ("gemini-3-pro", "low", {"thinkingLevel": "LOW"}),
-        ("gemini-4-argon", None, None),
+        ("gemini-4-argon", None, {"thinkingLevel": "LOW"}),
         ("gemini-4-argon", "high", {"thinkingLevel": "HIGH"}),
     ],
 )

@@ -84,14 +84,12 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     - It is rendered each round from the stored lines after the window's
       anchor (`#<row id> [HH:MM] name(qq)→addressee: text`) with the model's
       own rounds among them: its analysis, its tool calls and their results.
-      Only the latest completed turn is replayed alongside the active turn
-      (`k_kept_turns = 1`), including every round and matching tool result.
-      Older turns lose calls as well as analysis, avoiding repeated reply-text
-      examples. The latest calls keep their exact arguments: failed sends and
-      ongoing tool use need faithful records. Reply text also appears in the log.
-      Within a turn new lines follow a cached prefix; removing the previous
-      turn on the next turn can rebuild that prefix, a deliberate style/cache
-      trade-off. The newest window summaries (below) lead it.
+      Between window trims, turns stay strictly append-only so consecutive
+      turns share an immutable cached prefix (required for Gemini implicit
+      caching, which misses completely when `contents[0]` changes). When the
+      window anchor advances or on restart, older turns are pruned down to
+      `k_kept_turns = 1` completed turn with its matching tool results. The
+      newest window summaries (below) lead it.
     - Its rules depend on the chat (2026-10-12): `chat_group.md` (whom a
       line is said to, when to chip in) or `chat_private.md` (MaiBot's
       private prompt: everything is said to her; mind the other's pace).

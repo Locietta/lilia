@@ -1506,12 +1506,11 @@ Task<> test_history_survives_many_turns() {
     const auto &requests = h.model->requests;
     require(requests.size() == 9, "a cycle per line");
     for (usize i = 1; i < requests.size(); ++i) {
-        const auto analyses = std::ranges::count_if(requests[i], [](const provider::Item &item) {
-            return item.role == provider::Role::ASSISTANT && text_of(item).contains("只是闲聊，不用接");
-        });
-        require(analyses == 1, "only the latest turn's analysis is replayed without moving the anchor");
+        require(stable_text(requests[i]).starts_with(stable_text(requests[i - 1])),
+                "history stays strictly append-only for prefix caching while the anchor has not moved (turn " + std::to_string(i + 1) +
+                    ")");
         require(stable_text(requests[i]).contains("第1句") && stable_text(requests[i]).contains("第" + std::to_string(i + 1) + "句"),
-                "human history survives when old assistant turns are removed");
+                "human history survives across turns");
     }
     co_await tasks.join();
 }
@@ -1548,9 +1547,12 @@ Task<> test_rounds_survive_a_restart() {
 Task<> test_only_latest_turn_replayed() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
-    std::ignore = h.say(1, 20001, "friend", {onebot::text_segment("hello")});
+    h.config.chat.context_messages = 2;
+    for (i64 id = 1; id <= 5; ++id) std::ignore = h.say(id, 20001, "friend", {onebot::text_segment("msg" + std::to_string(id))});
     auto old = recorded("reply", R"({"text":"old wording"})", "old-call", "old receipt", "old reasoning");
+    old.after_row = 4;
     auto latest = recorded("reply", R"({"text":"latest wording"})", "latest-call", "latest receipt", "latest reasoning");
+    latest.after_row = 5;
     latest.cycle = 2;
     auto &state = h.responder->chats[k_chat];
     state.log_anchor = 0;
@@ -1559,6 +1561,7 @@ Task<> test_only_latest_turn_replayed() {
     h.model->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         return std::vector{test::tool_call("stay_silent", R"({"reason":"done"})")};
     };
+    // With 5 messages > 2 * context_messages (4), log_window moves the anchor and trims records to k_kept_turns.
     co_await h.responder->run_turn(k_chat);
     const auto &request = h.model->requests.front();
     std::string seen;
@@ -1568,7 +1571,7 @@ Task<> test_only_latest_turn_replayed() {
         seen += text_of(item);
         for (const auto &part : item.parts) {
             if (const auto *call = std::get_if<provider::ToolCall>(&part)) {
-                require(call->id == "latest-call", "older reply tool call is absent");
+                require(call->id == "latest-call", "older reply tool call is absent after window trim");
                 ++calls;
             }
             if (const auto *result = std::get_if<ToolOutcome>(&part)) {
@@ -1579,7 +1582,7 @@ Task<> test_only_latest_turn_replayed() {
     }
     require(calls == 1 && results == 1 && seen.contains("latest reasoning") && !seen.contains("old reasoning") &&
                 !seen.contains("old receipt"),
-            "one complete previous turn survives even without a window trim");
+            "window trim keeps only the latest completed turn with its matching result");
     co_await tasks.join();
 }
 
