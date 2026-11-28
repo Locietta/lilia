@@ -164,3 +164,130 @@ def test_vertex_fallback_to_google_flex(
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_decision_fallback_to_opencode_systemone(tmp_path):
+    """Google Decisions 429 falls back to OpenCode Go SystemOne and gates silently."""
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, dict(self.headers), body))
+            if self.path == "/v1beta/decisions":
+                payload = {
+                    "error": {
+                        "code": 429,
+                        "status": "too_many_requests",
+                        "message": "Your project has exceeded its monthly spending cap.",
+                    }
+                }
+                status = 429
+            elif self.path == "/systemone/v1/systemone":
+                payload = {
+                    "model": "gemini-decision-1",
+                    "answers": {
+                        "should_engage": {
+                            "type": "noul",
+                            "noul": 0.05,
+                            "confidence": 0.95,
+                        },
+                        "addressee": {
+                            "type": "choice",
+                            "choice": "others",
+                            "confidence": 0.96,
+                            "probabilities": {
+                                "to_lilia": 0.01,
+                                "group": 0.02,
+                                "others": 0.96,
+                                "closing": 0.01,
+                            },
+                        },
+                        "mid_burst": {"type": "noul", "noul": 0.1, "confidence": 0.9},
+                    },
+                    "usage": {"input_tokens": 120, "output_tokens": 0},
+                }
+                status = 200
+            else:
+                payload = {"error": {"message": f"unexpected path {self.path}"}}
+                status = 500
+            data = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(data)))
+            if status == 429:
+                self.send_header("retry-after", "3600")
+            self.end_headers()
+            self.wfile.write(data)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    root = f"http://127.0.0.1:{server.server_port}"
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "model": {
+                    "provider": "google",
+                    "base_url": root,
+                    "model": "gemini-4-neon",
+                    "api_key": "$LILIA_GOOGLE_TEST",
+                },
+                "decision": {
+                    "enabled": True,
+                    "provider": "google",
+                    "base_url": root,
+                    "api_key": "$LILIA_GOOGLE_TEST",
+                    "model": "gemini-decision-1",
+                    "speaking_gate": True,
+                    "fallbacks": [
+                        {
+                            "provider": "opencode",
+                            "base_url": root,
+                            "api_key": "$LILIA_OPENCODE_TEST",
+                            "model": "gemini-decision-1",
+                        }
+                    ],
+                },
+                "chat": {"groups": [555]},
+                "learning": {"enabled": False},
+                "data_dir": str(tmp_path / "data"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    log = tmp_path / "input.jsonl"
+    log.write_text(
+        json.dumps({"t": 0, "uid": 3001, "name": "test", "text": "午饭吃啥"}) + "\n",
+        encoding="utf-8",
+    )
+    try:
+        result = subprocess.run(
+            [str(find_binary()), "replay", str(log), "--free", "--config", str(config)],
+            env=dict(
+                os.environ,
+                LILIA_GOOGLE_TEST="google-test-key",
+                LILIA_OPENCODE_TEST="opencode-test-key",
+            ),
+            capture_output=True,
+            timeout=60,
+        )
+        assert result.returncode == 0, result.stderr.decode(errors="replace")
+        paths = [r[0] for r in requests]
+        assert paths == ["/v1beta/decisions", "/systemone/v1/systemone"], paths
+        google_hdrs = {k.lower(): v for k, v in requests[0][1].items()}
+        sys1_hdrs = {k.lower(): v for k, v in requests[1][1].items()}
+        assert google_hdrs["x-goog-api-key"] == "google-test-key"
+        assert sys1_hdrs["authorization"] == "Bearer opencode-test-key"
+        assert "x-goog-api-key" not in sys1_hdrs
+        assert sys1_hdrs.get("x-opencode-session") == "lilia-decision"
+        assert "input" in requests[0][2] and "state" not in requests[0][2]
+        assert "state" in requests[1][2] and "input" not in requests[1][2]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

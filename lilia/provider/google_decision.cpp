@@ -6,6 +6,7 @@
 #include <utility>
 
 #include <glaze/json.hpp>
+#include <xmake/version/lilia.hpp>
 
 #include <lighter/async/io/watcher.h>
 
@@ -52,6 +53,11 @@ namespace protocol {
 std::string request_url(const ClientOptions &options) {
     std::string root = options.base_url;
     while (root.ends_with('/')) root.pop_back();
+    if (options.provider == "opencode") {
+        if (root.ends_with("/systemone")) return root;
+        if (root.ends_with("/systemone/v1") || root.ends_with("/v1")) return root + "/systemone";
+        return root + "/systemone/v1/systemone";
+    }
     if (root.ends_with("/decisions")) return root;
     const auto authority = root.find("://");
     const auto path = root.find('/', authority == std::string::npos ? 0 : authority + 3);
@@ -64,13 +70,16 @@ Result<std::string> encode_request(const provider::DecisionRequest &request, con
     if (request.input.empty()) return lighter::outcome_error(Error::protocol("decision request has no input"));
     if (request.questions.empty()) return lighter::outcome_error(Error::protocol("decision request has no questions"));
 
+    const bool systemone = options.provider == "opencode";
+    const std::string input_key = systemone ? "state" : "input";
+
     Json body = Object{};
     body["model"] = options.model;
 
     if (request.input.size() == 1 && std::holds_alternative<provider::DecisionTextPart>(request.input.front())) {
         const auto &part = std::get<provider::DecisionTextPart>(request.input.front());
         if (part.text.empty()) return lighter::outcome_error(Error::protocol("decision request text input is empty"));
-        body["input"] = part.text;
+        body[input_key] = part.text;
     } else {
         Array parts;
         for (const auto &part : request.input) {
@@ -79,11 +88,16 @@ Result<std::string> encode_request(const provider::DecisionRequest &request, con
                 parts.push_back(Object{{"type", "text"}, {"text", t->text}});
             } else if (const auto *img = std::get_if<provider::DecisionImagePart>(&part)) {
                 if (img->data.empty() || img->media_type.empty()) continue;
-                parts.push_back(Object{{"type", "image"}, {"data", img->data}, {"mime_type", img->media_type}});
+                if (systemone) {
+                    parts.push_back(
+                        Object{{"type", "image_url"}, {"image_url", Object{{"url", "data:" + img->media_type + ";base64," + img->data}}}});
+                } else {
+                    parts.push_back(Object{{"type", "image"}, {"data", img->data}, {"mime_type", img->media_type}});
+                }
             }
         }
         if (parts.empty()) return lighter::outcome_error(Error::protocol("decision request has no non-empty input parts"));
-        body["input"] = std::move(parts);
+        body[input_key] = std::move(parts);
     }
 
     Object questions;
@@ -115,6 +129,7 @@ Error decode_status_error(int status, std::string_view body, std::string request
     if (auto value = parse(body)) {
         if (const auto *error = field(*value, "error")) {
             type = text(*error, "status");
+            if (type.empty()) type = text(*error, "type");
             if (type.empty()) type = text(*error, "code");
             if (auto message = text(*error, "message"); !message.empty()) detail = std::move(message);
             if (status == 0) {
@@ -131,13 +146,16 @@ Result<provider::DecisionResult> decode_response(std::string_view body, const pr
     if (field(*value, "error")) return lighter::outcome_error(decode_status_error(0, body));
 
     provider::DecisionResult out{.model = std::string(model)};
+    if (auto returned_model = text(*value, "model"); !returned_model.empty()) out.model = std::move(returned_model);
     if (const auto *usage = field(*value, "usage")) {
         const auto count = [&](std::string_view key) -> u64 {
             const auto *n = field(*usage, key);
             return n && n->is_number() && n->get_number() >= 0 ? static_cast<u64>(n->get_number()) : 0;
         };
         out.usage.input_tokens = count("total_input_tokens");
+        if (out.usage.input_tokens == 0) out.usage.input_tokens = count("input_tokens");
         out.usage.output_tokens = count("total_output_tokens");
+        if (out.usage.output_tokens == 0) out.usage.output_tokens = count("output_tokens");
         out.usage.total_tokens = count("total_tokens");
         if (out.usage.total_tokens == 0) out.usage.total_tokens = out.usage.input_tokens + out.usage.output_tokens;
     }
@@ -192,8 +210,16 @@ lighter::Task<provider::DecisionResult, Error> Client::decide(const provider::De
         auto auth = co_await options.auth().or_fail();
         auto http = http_client.on().post(protocol::request_url(options));
         http.json_text(body);
-        if (!auth.api_key.empty()) http.header("x-goog-api-key", auth.api_key);
-        if (!auth.bearer_token.empty()) http.bearer_auth(auth.bearer_token);
+        if (options.provider == "opencode") {
+            const auto &token = !auth.bearer_token.empty() ? auth.bearer_token : auth.api_key;
+            if (!token.empty()) http.bearer_auth(token);
+            http.header("x-opencode-session", "lilia-decision");
+            http.header("user-agent", options.user_agent.empty() ? "lilia/" + std::string(xmake::version::version) : options.user_agent);
+        } else {
+            if (!auth.api_key.empty()) http.header("x-goog-api-key", auth.api_key);
+            if (!auth.bearer_token.empty()) http.bearer_auth(auth.bearer_token);
+            if (!options.user_agent.empty()) http.header("user-agent", options.user_agent);
+        }
         auto response = co_await std::move(http).send();
         Error error;
         if (!response) {

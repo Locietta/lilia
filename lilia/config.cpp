@@ -76,6 +76,7 @@ std::vector<std::pair<std::string *, std::string>> secret_fields(Config &config)
     };
     for (auto &fallback : config.model.fallbacks) fields.emplace_back(&fallback.api_key, "model.fallbacks.api_key");
     for (auto &fallback : config.model.helper_fallbacks) fields.emplace_back(&fallback.api_key, "model.helper_fallbacks.api_key");
+    for (auto &fallback : config.decision.fallbacks) fields.emplace_back(&fallback.api_key, "decision.fallbacks.api_key");
     for (auto &engine : config.search.engines) fields.emplace_back(&engine.api_key, "search.engines." + engine.kind + ".api_key");
     for (auto &server : config.mcp.servers)
         for (auto &[key, value] : server.env) fields.emplace_back(&value, "mcp.servers." + server.name + ".env." + key);
@@ -134,6 +135,11 @@ Result<Config> parse_config(std::string_view text) {
     }
     const auto in_unit = [](double value) { return value >= 0.0 && value <= 1.0; };
     const auto &dec = config.decision;
+    const auto known_decision_provider = [](const std::string &kind) { return kind == "google" || kind == "opencode"; };
+    if (!known_decision_provider(dec.provider) ||
+        !std::ranges::all_of(dec.fallbacks, [&](const DecisionFallback &f) { return known_decision_provider(f.provider); })) {
+        return lighter::outcome_error(Error::config("unknown decision provider"));
+    }
     if (!dec.timeout_seconds || dec.gate_mid_burst_wait_seconds > 30) {
         return lighter::outcome_error(Error::config("decision: timeout_seconds must be positive and gate_mid_burst_wait_seconds <= 30"));
     }
@@ -142,7 +148,7 @@ Result<Config> parse_config(std::string_view text) {
         !in_unit(dec.gate_mid_burst_threshold)) {
         return lighter::outcome_error(Error::config("decision: thresholds must be in [0, 1]"));
     }
-    if (dec.enabled && (dec.model.empty() || dec.base_url.empty())) {
+    if (dec.enabled && (dec.model.empty() || (dec.base_url.empty() && dec.provider != "opencode"))) {
         return lighter::outcome_error(Error::config("decision: model and base_url are required when enabled"));
     }
     return config;

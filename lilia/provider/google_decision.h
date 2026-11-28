@@ -14,8 +14,11 @@ namespace lilia::google_decision {
 
 struct ClientOptions {
     provider::AuthResolver auth;
+    /// "google" (Gemini Decisions /v1beta/decisions) or "opencode" (SystemOne /systemone/v1/systemone).
+    std::string provider = "google";
     std::string base_url = "https://generativelanguage.googleapis.com";
     std::string model = "gemini-decision-1";
+    std::string user_agent;
     usize max_retries = 1;
     std::chrono::milliseconds initial_retry_delay{300};
 };

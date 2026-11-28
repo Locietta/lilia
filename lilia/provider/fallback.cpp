@@ -30,4 +30,21 @@ Provider make_chain(std::vector<Link> links) {
     return pro::make_proxy<ProviderFacade, Chain>(Chain{.links = std::move(links)});
 }
 
+lighter::Task<DecisionResult, Error> DecisionChain::decide(const DecisionRequest &request) {
+    Error failure = Error::config("no decision provider to call");
+    for (usize i = 0; i < links.size(); ++i) {
+        auto outcome = co_await links[i].client->decide(request);
+        if (outcome) co_return *std::move(outcome);
+        failure = std::move(outcome).error();
+        if (i + 1 < links.size())
+            log::warn("decision {} failed, {} answers instead: {}", links[i].label, links[i + 1].label, failure.message());
+    }
+    co_await lighter::fail(std::move(failure));
+}
+
+DecisionClient make_decision_chain(std::vector<DecisionLink> links) {
+    if (links.size() == 1) return std::move(links.front().client);
+    return pro::make_proxy<DecisionFacade, DecisionChain>(DecisionChain{.links = std::move(links)});
+}
+
 } // namespace lilia::provider

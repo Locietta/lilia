@@ -298,15 +298,31 @@ struct McpConfig {
     std::vector<McpServerConfig> servers;
 };
 
+/// A backup decision endpoint tried when the primary decision endpoint fails.
+struct DecisionFallback {
+    /// "google" (Gemini Decisions /v1beta/decisions) or "opencode" (SystemOne /systemone/v1/systemone).
+    std::string provider = "google";
+    /// Empty inherits `decision.base_url` for "google", or OpenCode Go root for "opencode".
+    std::string base_url;
+    /// Secret; empty inherits `decision.api_key` (or `model.api_key`).
+    std::string api_key;
+    bool bearer = false;
+    /// Empty inherits `decision.model`.
+    std::string model;
+};
+
 struct DecisionConfig {
-    /// Use Google's Gemini Decisions API (`gemini-decision-1`) for fast,
+    /// Use a Decisions API (`gemini-decision-1`) for fast,
     /// zero-output-token scoring and gating on selected pipeline stages.
     bool enabled = false;
+    /// "google" (Gemini Decisions /v1beta/decisions) or "opencode" (SystemOne /systemone/v1/systemone).
+    std::string provider = "google";
     std::string base_url = "https://generativelanguage.googleapis.com";
     /// Secret; empty inherits `model.api_key` (and `model.bearer`).
     std::string api_key;
     bool bearer = false;
     std::string model = "gemini-decision-1";
+    std::vector<DecisionFallback> fallbacks;
     u32 timeout_seconds = 10;
 
     /// Stage 1: compare jargon context meaning against word-only meaning.

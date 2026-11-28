@@ -437,12 +437,107 @@ void test_google_decision() {
             .has_error(),
         "out-of-range probability rejected");
 
+    // OpenCode SystemOne decision protocol
+    require(request_url({.provider = "opencode", .base_url = "https://opencode.ai/inference/go"}) ==
+                "https://opencode.ai/inference/go/systemone/v1/systemone",
+            "opencode root maps to systemone route");
+    require(request_url({.provider = "opencode", .base_url = "https://opencode.ai/inference/go/"}) ==
+                "https://opencode.ai/inference/go/systemone/v1/systemone",
+            "opencode trailing slash normalized");
+    require(request_url({.provider = "opencode", .base_url = "https://opencode.ai/inference/go/systemone/v1"}) ==
+                "https://opencode.ai/inference/go/systemone/v1/systemone",
+            "opencode systemone/v1 prefix kept");
+    require(request_url({.provider = "opencode", .base_url = "https://opencode.ai/inference/go/systemone/v1/systemone"}) ==
+                "https://opencode.ai/inference/go/systemone/v1/systemone",
+            "explicit systemone route kept");
+
+    const auto sys1_encoded = encode_request(req, {.provider = "opencode", .model = "gemini-decision-1"});
+    wire = glz::generic{};
+    require(sys1_encoded && !glz::read_json(wire, *sys1_encoded), "systemone text request encodes");
+    require(!field(wire, "input") && field(wire, "state")->is_string() && field(wire, "state")->get_string() == "hello",
+            "systemone uses state instead of input");
+
+    const auto sys1_mm_encoded = encode_request(mm, {.provider = "opencode", .model = "gemini-decision-1"});
+    wire = glz::generic{};
+    require(sys1_mm_encoded && !glz::read_json(wire, *sys1_mm_encoded), "systemone multimodal request encodes");
+    const auto &sys1_parts = field(wire, "state")->get_array();
+    require(sys1_parts.size() == 2 && field(sys1_parts[0], "type")->get_string() == "text" &&
+                field(sys1_parts[1], "type")->get_string() == "image_url" &&
+                field(*field(sys1_parts[1], "image_url"), "url")->get_string() == "data:image/png;base64,AAAA",
+            "systemone multimodal encodes images as data-URI image_url parts");
+
+    const std::string sys1_body = R"({
+        "model": "gemini-decision-1",
+        "answers": {
+            "ok": {"type": "noul", "noul": 0.77, "confidence": 0.77},
+            "cat": {"type": "choice", "choice": "b", "confidence": 0.85, "probabilities": {"a": 0.15, "b": 0.85}}
+        },
+        "usage": {"input_tokens": 153, "output_tokens": 0, "cost": 0}
+    })";
+    const auto sys1_decoded = decode_response(sys1_body, req, "fallback");
+    require(sys1_decoded && sys1_decoded->model == "gemini-decision-1" && sys1_decoded->usage.input_tokens == 153 &&
+                sys1_decoded->usage.output_tokens == 0 && sys1_decoded->usage.total_tokens == 153 &&
+                sys1_decoded->answers.at("ok").probability == 0.77 && sys1_decoded->answers.at("cat").choice == "b",
+            "systemone response and input_tokens usage decode");
+    const auto sys1_err =
+        decode_status_error(401, R"({"error":{"type":"authentication_error","message":"OpenCode Go requires an API key"}})");
+    require(sys1_err.status == 401 && sys1_err.api_type == "authentication_error" && sys1_err.detail == "OpenCode Go requires an API key",
+            "opencode error type decoded");
+
     // Config validation
-    const auto cfg = parse_config(R"({"decision":{"enabled":true,"api_key":"$GEMINI_API_KEY","gate_silent_threshold":0.25}})");
-    require(cfg && cfg->decision.enabled && cfg->decision.gate_silent_threshold == 0.25, "valid decision config parses");
+    const auto cfg = parse_config(R"({
+        "decision": {
+            "enabled": true,
+            "api_key": "$GEMINI_API_KEY",
+            "gate_silent_threshold": 0.25,
+            "fallbacks": [
+                {"provider": "google", "api_key": "$GEMINI_API_KEY2"},
+                {"provider": "opencode", "api_key": "$OPENCODE_API_KEY", "model": "gemini-decision-1"}
+            ]
+        }
+    })");
+    require(cfg && cfg->decision.enabled && cfg->decision.gate_silent_threshold == 0.25 && cfg->decision.fallbacks.size() == 2 &&
+                cfg->decision.fallbacks[1].provider == "opencode",
+            "valid decision config with fallbacks parses");
+    require(parse_config(R"({"decision":{"provider":"anthropic"}})").has_error(), "unknown decision provider rejected");
+    require(parse_config(R"({"decision":{"fallbacks":[{"provider":"anthropic"}]}})").has_error(),
+            "unknown decision fallback provider rejected");
     require(parse_config(R"({"decision":{"gate_silent_threshold":1.5}})").has_error(), "threshold > 1 rejected");
     require(parse_config(R"({"decision":{"timeout_seconds":0}})").has_error(), "zero timeout rejected");
     require(parse_config(R"({"decision":{"enabled":true,"model":""}})").has_error(), "empty model when enabled rejected");
+}
+
+lighter::Task<> test_decision_chain() {
+    auto first = std::make_shared<test::FakeDecisionClient::State>();
+    auto second = std::make_shared<test::FakeDecisionClient::State>();
+    second->answer = [](const provider::DecisionRequest &) {
+        return provider::DecisionResult{
+            .answers = {{"q", {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.8, .confidence = 0.8}}},
+            .usage = {.total_tokens = 90, .input_tokens = 90, .output_tokens = 0},
+            .model = "gemini-decision-1",
+        };
+    };
+    provider::DecisionRequest req{
+        .input = {provider::DecisionTextPart{.text = "hi"}},
+        .questions = {{"q", {.kind = provider::DecisionQuestionKind::NOUL, .instructions = "ok?"}}},
+    };
+    std::vector<provider::DecisionLink> links;
+    links.push_back({"google:gemini-decision-1", test::fake_decision_client(first)});
+    links.push_back({"opencode:gemini-decision-1", test::fake_decision_client(second)});
+    auto chain = provider::make_decision_chain(std::move(links));
+    const auto res = co_await chain->decide(req);
+    require(res.has_value() && res->answers.at("q").probability == 0.8 && first->requests.size() == 1 && second->requests.size() == 1,
+            "decision chain fails over to fallback on error");
+
+    auto err1 = std::make_shared<test::FakeDecisionClient::State>();
+    auto err2 = std::make_shared<test::FakeDecisionClient::State>();
+    std::vector<provider::DecisionLink> failing_links;
+    failing_links.push_back({"first", test::fake_decision_client(err1)});
+    failing_links.push_back({"second", test::fake_decision_client(err2)});
+    auto failing = provider::make_decision_chain(std::move(failing_links));
+    const auto failed = co_await failing->decide(req);
+    require(failed.has_error() && err1->requests.size() == 1 && err2->requests.size() == 1,
+            "decision chain returns error after trying every link");
 }
 
 lighter::Task<> test_decide_recorded() {
@@ -487,6 +582,8 @@ int main() {
         loop.schedule(chain);
         auto recorded = test_decide_recorded();
         loop.schedule(recorded);
+        auto decision_chain = test_decision_chain();
+        loop.schedule(decision_chain);
         loop.run();
         std::ignore = task.value();
         std::ignore = chain.value();

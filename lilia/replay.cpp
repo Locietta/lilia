@@ -230,12 +230,32 @@ provider::Provider make_summarizer(const ModelConfig &model) {
 std::optional<provider::DecisionClient> make_decision(const Config &config) {
     const auto &dec = config.decision;
     if (!dec.enabled) return std::nullopt;
-    const bool own_key = !dec.api_key.empty();
-    return pro::make_proxy<provider::DecisionFacade, google_decision::Client>(google_decision::ClientOptions{
-        .auth = provider::api_key_auth(own_key ? dec.api_key : config.model.api_key, own_key ? dec.bearer : config.model.bearer),
-        .base_url = dec.base_url,
-        .model = dec.model,
-    });
+    const auto default_key = [&]() -> const std::string & { return !dec.api_key.empty() ? dec.api_key : config.model.api_key; };
+    const bool default_bearer = !dec.api_key.empty() ? dec.bearer : config.model.bearer;
+    const auto make_link = [&](const std::string &provider_kind, const std::string &base_url, const std::string &api_key, bool bearer,
+                               const std::string &model_name) -> provider::DecisionLink {
+        const std::string effective_url =
+            !base_url.empty() ? base_url : (provider_kind == "opencode" ? std::string(opencode::k_base_url) : dec.base_url);
+        const bool effective_bearer = provider_kind == "opencode" ? true : bearer;
+        const std::string label = provider_kind == "opencode" ? "opencode:" + model_name : model_name;
+        return {
+            .label = label,
+            .client = pro::make_proxy<provider::DecisionFacade, google_decision::Client>(google_decision::ClientOptions{
+                .auth = provider::api_key_auth(api_key, effective_bearer),
+                .provider = provider_kind,
+                .base_url = effective_url,
+                .model = model_name,
+            }),
+        };
+    };
+    std::vector<provider::DecisionLink> links;
+    links.push_back(make_link(dec.provider, dec.base_url, default_key(), default_bearer, dec.model));
+    for (const auto &fallback : dec.fallbacks) {
+        const bool own_key = !fallback.api_key.empty();
+        links.push_back(make_link(fallback.provider, fallback.base_url, own_key ? fallback.api_key : default_key(),
+                                  own_key ? fallback.bearer : default_bearer, fallback.model.empty() ? dec.model : fallback.model));
+    }
+    return provider::make_decision_chain(std::move(links));
 }
 
 provider::Provider make_digester(const ModelConfig &model) { return make_helper(model, model.helper(), 1'200); }
