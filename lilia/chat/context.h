@@ -81,9 +81,10 @@ std::string_view sticker_rule(bool enabled);
 /// `query`.
 provider::History build_search_history(std::string_view query, i64 now, i32 utc_offset_minutes);
 
-/// search_web: the pages the engines found about `query`, numbered with
-/// their site and date, to be summed up in a few sentences.
-provider::History build_digest_history(std::string_view query, const std::vector<search::Hit> &hits, i64 now, i32 utc_offset_minutes);
+/// search_web: the pages the engines found, numbered with their site and
+/// date and wrapped in `<untrusted_search_results>` for direct reading by
+/// the chat model.
+std::string render_search_hits(const std::vector<search::Hit> &hits);
 
 /// "[HH:MM] name(qq): text", with "(你自己)" marking lilia's own lines;
 /// notices as "[HH:MM] （群通知）text".

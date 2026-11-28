@@ -169,8 +169,6 @@ struct Responder {
     /// The search engines search_web asks first; null or empty: only the
     /// hosted search.
     search::Web *web = nullptr;
-    /// Sums up what the engines found; unset: the searcher.
-    std::optional<provider::Provider> digester;
     /// Tried in order when `model` fails or returns nothing.
     struct NamedProvider {
         std::string model;

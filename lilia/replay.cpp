@@ -258,8 +258,6 @@ std::optional<provider::DecisionClient> make_decision(const Config &config) {
     return provider::make_decision_chain(std::move(links));
 }
 
-provider::Provider make_digester(const ModelConfig &model) { return make_helper(model, model.helper(), 1'200); }
-
 provider::Provider make_searcher(const Config &config) {
     const auto &model = config.model;
     const auto &hosted = config.search.hosted;
@@ -400,7 +398,6 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
     responder.decision = make_decision(config);
     auto web = search::make_web(config.search);
     responder.web = &web;
-    responder.digester = make_digester(config.model);
     sticker::Collector collector(config.stickers, config.data_dir, *store, [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
     if (stickers) {
         auto source = store::Store::open_readonly(*stickers);

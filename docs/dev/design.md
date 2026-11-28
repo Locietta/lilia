@@ -419,8 +419,8 @@ Model calls (2026-10-11):
 
 - A `retry-after` over 10 s (a used-up subscription window) is not waited out;
   the call fails and the fallbacks answer.
-- The roles on `base_url` (learning, judging, summaries, sticker tagging, the
-  search digest) have `model.helper_fallbacks` behind them (2026-10-22):
+- The roles on `base_url` (learning, judging, summaries, sticker tagging) have
+  `model.helper_fallbacks` behind them (2026-10-22):
   `provider::Chain` (`provider/fallback.*`) is itself a provider that tries
   each in turn, keeping an attempt's output until it succeeds. A primary that
   hangs instead of failing still uses up the call's deadline.
@@ -434,15 +434,13 @@ DeepSeek's had the fresh Chinese news and posts but duplicates and stale
 pages, Exa's the official pages but less of what was posted this week), so
 one engine answering alone gave worse results on four of ten. Each call is
 recorded in `llm_calls` as `search:<kind>` with no tokens (they are paid per
-call). The helper model (`Responder::digester`) sums
-up the results (title, site, date and each engine's summary or excerpts) in
-three or four sentences, the same receipt as before, so the model's prompt
-is unchanged. When no engine found anything, or the summing up failed, the old
-path runs if `search.hosted_fallback`: a model with only its host's hosted
-`web_search` tool, on `search.hosted` (DeepSeek's or Claude's endpoint; not
-OpenCode). That path costs tens of thousands of input tokens a search with
-DeepSeek; five engine summaries come to about 2–3k. `lilia web-search <query>`
-asks every configured engine and prints what each found.
+call). Since 2026-11-29 the merged hits (title, site, date and each engine's
+summary/highlights, sanitized and wrapped in `<untrusted_search_results>`) go
+directly to the chat model without an intermediate helper digest hop. When no
+engine found anything, the old path runs if `search.hosted_fallback`: a model
+with only its host's hosted `web_search` tool, on `search.hosted` (DeepSeek's
+or Claude's endpoint; not OpenCode). `lilia web-search <query>` asks every
+configured engine and prints what each found.
 
 ## Roadmap
 

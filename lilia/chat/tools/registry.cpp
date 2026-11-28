@@ -218,12 +218,8 @@ Task<WebSearchOutcome> search_web(Responder *r, store::ChatKey chat, ChatInfo in
                 log::error("cannot record a search call: {}", recorded.error().message());
         }
         if (!web.hits.empty()) {
-            const auto digest = build_digest_history(query, web.hits, r->now(), config.chat.utc_offset_minutes);
-            auto &digester = r->digester ? *r->digester : r->searcher;
-            if (const auto items = co_await detail::call_model(r, digester, config.model.helper(), "digest", chat, digest, {})) {
-                outcome.text = clean_reply(detail::final_text(*items), info, {}, 2'000);
-                outcome.completed = true;
-            }
+            outcome.text = render_search_hits(web.hits);
+            outcome.completed = true;
         } else if (any_engine_ok) {
             outcome.completed = true;
         }

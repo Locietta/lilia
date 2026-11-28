@@ -25,7 +25,7 @@ constexpr i64 k_model_rest_seconds = 600;
 /// Per-purpose deadline for one model call (including the client's retries).
 std::chrono::seconds call_deadline(const Responder *r, std::string_view purpose) {
     const auto &model = r->config.model;
-    return std::chrono::seconds((purpose == "search" || purpose == "digest") ? model.search_timeout_seconds : model.timeout_seconds);
+    return std::chrono::seconds(purpose == "search" ? model.search_timeout_seconds : model.timeout_seconds);
 }
 
 } // namespace

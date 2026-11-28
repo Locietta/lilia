@@ -480,7 +480,6 @@ Task<int> run_app(const Config &config) {
     responder.decision = make_decision(config);
     auto web = search::make_web(config.search);
     responder.web = &web;
-    responder.digester = make_digester(config.model);
     archive::Archiver archiver(config.archive, data_dir, *store);
     // Also with archiving off: forwards sent by id are still fetched.
     responder.archiver = &archiver;

@@ -481,13 +481,6 @@ Task<> test_the_planner_searches_engines() {
     search::Web web;
     web.engines.push_back({.kind = "deepseek", .engine = pro::make_proxy<search::EngineFacade, FakeEngine>(std::move(engine))});
     h.responder->web = &web;
-    auto digester = std::make_shared<test::FakeProvider::State>();
-    digester->answer = [](const provider::History &history, const auto &tools) -> std::optional<std::vector<provider::OutputItem>> {
-        const auto asked = text_of(history.back());
-        if (!tools.empty() || !asked.contains("午后小雨") || !asked.contains("天气网，2026-10-03")) return std::nullopt;
-        return std::vector{test::text_answer("西湖区今天午后有小雨")};
-    };
-    h.responder->digester = test::fake_provider(digester);
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         std::string seen;
         for (const auto &item : history) seen += text_of(item);
@@ -498,19 +491,18 @@ Task<> test_the_planner_searches_engines() {
         }
         return analysed("先查", test::tool_call("search_web", R"({"query":"杭州西湖区今天下雨吗"})"));
     };
-    h.helper->answer = [](const auto &,
-                          const std::vector<provider::ToolDefinition> &tools) -> std::optional<std::vector<provider::OutputItem>> {
-        if (!tools.empty()) return std::nullopt; // the hosted search must not run
-        return std::vector{test::text_answer("下午有点小雨")};
+    h.helper->answer = [](const auto &, const std::vector<provider::ToolDefinition> &) -> std::optional<std::vector<provider::OutputItem>> {
+        return std::nullopt; // neither digester nor hosted search should run
     };
     std::ignore = h.say(1, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 西湖区今天下雨吗")});
     co_await h.responder->run_turn(k_chat);
     require(*queries == std::vector<std::string>{"杭州西湖区今天下雨吗"}, "the engine gets the planner's query");
-    require(digester->requests.size() == 1, "what it found is summed up once");
     std::string second;
     for (const auto &item : h.model->requests[1]) second += text_of(item);
-    require(second.contains("查到的：西湖区今天午后有小雨"), "the planner sees the summary");
-    require(std::ranges::none_of(h.helper->tools, [](const auto &tools) { return !tools.empty(); }), "no hosted search");
+    require(second.contains("查到的：<untrusted_search_results>") && second.contains("1. 西湖区天气（天气网，2026-10-03）") &&
+                second.contains("午后小雨"),
+            "the planner sees the sanitized engine hits directly");
+    require(h.helper->requests.empty(), "no digest or hosted search runs when engines answer");
     co_await tasks.join();
 }
 

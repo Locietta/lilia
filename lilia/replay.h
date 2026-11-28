@@ -15,14 +15,12 @@ namespace lilia {
 
 /// Model clients, Anthropic-compatible or OpenCode by each endpoint's
 /// `provider`. The roles on `base_url` (vision,
-/// learner, summarizer, digester) have `model.helper_fallbacks`
+/// learner, summarizer) have `model.helper_fallbacks`
 /// behind them.
 provider::Provider make_chat(const ModelConfig &model);
 /// Searches with its host's own web_search tool when no search engine found
 /// anything (`search.hosted`, else the helper model on `base_url`).
 provider::Provider make_searcher(const Config &config);
-/// Sums up what the search engines found (the helper model).
-provider::Provider make_digester(const ModelConfig &model);
 /// Chat model backups with the same output limit, each on its
 /// own endpoint (empty: `base_url`).
 std::vector<chat::Responder::NamedProvider> make_fallbacks(const ModelConfig &model);
