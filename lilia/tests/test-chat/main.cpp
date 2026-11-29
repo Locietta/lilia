@@ -1014,21 +1014,24 @@ lighter::Task<> test_memory_id_labels() {
                               .rhythm = "最近 10 条里你说了 2 条，节奏适中。",
                               .reminders = "r1 10-21 22:00「喊小明上线」\n",
                               .people_brief = "近期活跃群友已知档案：小明（对芒果过敏）。",
-                              .caller_hint = "你记得 1 条关于小明(#812)的事（look_up_person）。",
-                              .self_hint = "你记得自己的 1 件事（look_up_person self）。",
+                              .caller_hint = "你记得 3 条关于小明(#812)的事（更多用 look_up_person）。",
+                              .self_brief = "你近期记下的关于自己的事：\n- [10-21] 熬夜写代码\n",
+                              .self_hint = "你记得自己的 4 件事（更多用 look_up_person self）。",
                               .jargon = "群里的黑话：T0、xswl（不确定意思用 look_up_term）。",
                               .recall_hint = "可能有关的旧聊天：10-21 晚上「聊到成都」（search_history 可查）。",
                               .now = t};
     const auto history = chat::render_session("PLANNER", group_info(), {}, {}, tail);
     const auto rendered = text_of(history.back());
     require(rendered.contains(tail.rhythm) && rendered.contains(tail.people_brief) && rendered.contains("你定好的提醒") &&
-                rendered.contains(tail.caller_hint) && rendered.contains(tail.self_hint) && rendered.contains(tail.jargon) &&
-                rendered.contains(tail.recall_hint),
-            "the tail shows rhythm, people_brief, reminders, memory hints and jargon term hint: " + rendered);
+                rendered.contains(tail.caller_hint) && rendered.contains(tail.self_brief) && rendered.contains(tail.self_hint) &&
+                rendered.contains(tail.jargon) && rendered.contains(tail.recall_hint),
+            "the tail shows rhythm, people_brief, self_brief, reminders, memory hints and jargon term hint: " + rendered);
     require(rendered.find(tail.presence) < rendered.find(tail.rhythm) && rendered.find(tail.rhythm) < rendered.find("你定好的提醒") &&
                 rendered.find("你定好的提醒") < rendered.find(tail.people_brief) &&
-                rendered.find(tail.people_brief) < rendered.find(tail.caller_hint),
-            "rhythm sits after presence and people_brief sits before caller_hint: " + rendered);
+                rendered.find(tail.people_brief) < rendered.find(tail.caller_hint) &&
+                rendered.find(tail.caller_hint) < rendered.find(tail.self_brief) &&
+                rendered.find(tail.self_brief) < rendered.find(tail.self_hint),
+            "rhythm sits after presence, people_brief before caller_hint, and self_brief before self_hint: " + rendered);
     require(!rendered.contains("以下黑话来自") && !rendered.contains("学来的说法"),
             "the tail does not inject slang meanings or habits: " + rendered);
     require(!rendered.contains("她喜欢写代码") && !rendered.contains("阿紫说周末去成都") &&

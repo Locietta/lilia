@@ -63,8 +63,9 @@ struct TurnTail {
     std::string rhythm;             ///< recent chat cadence and your recent participation
     std::string reminders;          ///< your pending reminders here (render_reminders)
     std::string people_brief;       ///< compact known facts about recent active speakers
-    std::string caller_hint;        ///< count of facts about whoever called you
-    std::string self_hint;          ///< count of your own visible facts
+    std::string caller_hint;        ///< count of facts about whoever called you when more exist beyond people_brief
+    std::string self_brief;         ///< compact recent visible facts about yourself
+    std::string self_hint;          ///< count of your own visible facts when more exist beyond self_brief
     std::string jargon;             ///< slang terms in the recent lines
     std::string recall_hint;        ///< pointer to an older matching window summary
     std::string expressions;        ///< bounded few-shot style references for this turn

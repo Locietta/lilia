@@ -47,6 +47,11 @@ std::string render_tail(const TurnTail &tail, const ChatInfo &info) {
     const auto people_brief = section_size();
     if (!tail.caller_hint.empty()) text += "\n" + tail.caller_hint + "\n";
     const auto caller_hint = section_size();
+    if (!tail.self_brief.empty()) {
+        text += "\n" + tail.self_brief;
+        if (!text.ends_with('\n')) text += '\n';
+    }
+    const auto self_brief = section_size();
     if (!tail.self_hint.empty()) text += "\n" + tail.self_hint + "\n";
     const auto self_hint = section_size();
     if (!tail.jargon.empty()) text += "\n" + tail.jargon + "\n";
@@ -59,9 +64,9 @@ std::string render_tail(const TurnTail &tail, const ChatInfo &info) {
     text += clock_line(tail.now, tail.utc_offset_minutes);
     const auto clock = section_size();
     log::info("{}:{} tail bytes: boundary={} first-new-row={} facts={} presence={} rhythm={} reminders={} people_brief={} "
-              "caller_hint={} self_hint={} jargon={} recall={} expressions={} clock={} total={}",
+              "caller_hint={} self_brief={} self_hint={} jargon={} recall={} expressions={} clock={} total={}",
               info.chat.type, info.chat.id, boundary, first_new_row, facts, presence, rhythm, reminders, people_brief, caller_hint,
-              self_hint, jargon, recall, expressions, clock, text.size());
+              self_brief, self_hint, jargon, recall, expressions, clock, text.size());
     return text;
 }
 

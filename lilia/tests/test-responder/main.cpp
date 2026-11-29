@@ -1824,8 +1824,9 @@ Task<> test_memory_tools() {
     const auto private_self_id = self_private_row->id;
     const auto private_person_id = person_private_row->id;
 
-    // 3. The tail shows counts and visible speaker briefs. Lookups supply
-    // fact IDs and share the same three-lookup limit.
+    // 3. The tail shows dated speaker & self briefs and suppresses redundant
+    // count hints when every visible fact already fits in the brief. Lookups
+    // supply full lists/IDs and share the same three-lookup limit.
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"看看记忆"})", "call_silent_3")};
         const auto target = line_number(history, "你还记得我吗");
@@ -1841,12 +1842,26 @@ Task<> test_memory_tools() {
     const auto &request = h.model->requests[first_lookup_request];
     const auto &tail = std::get<provider::TextPart>(request.back().parts.back()).text;
     const auto caller_row = line_number(request, "你还记得我吗");
-    require(tail.contains(std::format("你记得 2 条关于小明({})的事（look_up_person）。", caller_row)) &&
-                tail.contains("你记得自己的 2 件事（look_up_person self）。"),
-            "hints count only group-visible facts and name the caller's row: " + tail);
-    require(tail.contains("- 小明: 喜欢爬山；10001住在杭州") && !tail.contains("深夜写代码") && !tail.contains("养了一只猫") &&
-                !tail.contains("私聊事实") && !tail.contains("[f"),
-            "the speaker brief contains only visible human facts, without fact IDs: " + tail);
+    const auto today = chat::format_local_time(h.clock, h.config.chat.utc_offset_minutes).substr(5, 5);
+    const auto speaker_block_begin = tail.find("<untrusted_speaker_notes>");
+    const auto speaker_block_end = tail.find("</untrusted_speaker_notes>");
+    require(speaker_block_begin != std::string::npos && speaker_block_end != std::string::npos && speaker_block_end > speaker_block_begin,
+            "tail contains untrusted speaker notes block: " + tail);
+    const auto speaker_block = tail.substr(speaker_block_begin, speaker_block_end - speaker_block_begin);
+    require(speaker_block.contains(std::format("- 小明: [{}] 喜欢爬山；[{}] 10001住在杭州", today, today)) &&
+                !speaker_block.contains("深夜写代码") && !speaker_block.contains("养了一只猫") && !speaker_block.contains("私聊事实") &&
+                !speaker_block.contains("[f"),
+            "the speaker brief contains only dated visible human facts, without fact IDs: " + speaker_block);
+    const auto self_block_begin = tail.find("<untrusted_self_notes>");
+    const auto self_block_end = tail.find("</untrusted_self_notes>");
+    require(self_block_begin != std::string::npos && self_block_end != std::string::npos && self_block_end > self_block_begin,
+            "tail contains untrusted self notes block: " + tail);
+    const auto self_block = tail.substr(self_block_begin, self_block_end - self_block_begin);
+    require(self_block.contains(std::format("[f{}] [{}] 她喜欢深夜写代码", self_fact, today)) &&
+                self_block.contains(std::format("[{}] 她养了一只猫", today)) && !self_block.contains("私聊事实"),
+            "the self brief shows dated group-visible self facts with IDs and hides private facts: " + self_block);
+    require(!tail.contains("条关于小明") && !tail.contains("你记得自己的"),
+            "redundant caller/self count hints stay hidden when all visible facts are already shown: " + tail);
     const auto receipts = text_of(h.model->requests[first_lookup_request + 1].back());
     require(receipts.contains("你记得的关于自己的事：") && receipts.contains(std::format("[f{}]", self_fact)) &&
                 receipts.contains("深夜写代码") && receipts.contains("你记得的关于小明的事：") &&
@@ -1857,6 +1872,7 @@ Task<> test_memory_tools() {
             "lookups exclude private facts and share their turn limit: " + receipts);
     const auto system = text_of(request.front());
     require(system.contains("update_fact") && system.contains("forget_fact"), "system memory rules explain fact correction");
+    (void) caller_row;
 
     // 4. update_fact changes what that record says.
     h.model->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
@@ -1884,7 +1900,7 @@ Task<> test_memory_tools() {
                 std::ranges::none_of(remaining, [](const auto &fact) { return fact.fact.contains("杭州"); }),
             "forget_fact deletes only the record named by fact_id");
 
-    // An uncalled speaker still gets a brief.
+    // An uncalled speaker still gets a brief, and self_brief is shown in place of redundant self_hint.
     h.model->answer = [](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         return std::vector{test::tool_call("stay_silent", R"({"reason":"看看"})")};
     };
@@ -1892,9 +1908,26 @@ Task<> test_memory_tools() {
     co_await h.responder->run_turn(k_chat);
     const auto &uncalled_tail = std::get<provider::TextPart>(h.model->requests.back().back().parts.back()).text;
     require(uncalled_tail.contains("当前节奏：") && uncalled_tail.contains("近期活跃群友印象") &&
-                uncalled_tail.contains("你记得自己的 2 件事（look_up_person self）。") && uncalled_tail.contains("- 小明: 喜欢爬山") &&
-                !uncalled_tail.contains("条关于小明"),
-            "uncalled turns still show rhythm, speaker brief and self hint: " + uncalled_tail);
+                uncalled_tail.contains("你近期记下的关于自己的事") && uncalled_tail.contains("早起写代码") &&
+                uncalled_tail.contains(std::format("- 小明: [{}] 喜欢爬山", today)) && !uncalled_tail.contains("条关于小明") &&
+                !uncalled_tail.contains("你记得自己的"),
+            "uncalled turns show rhythm, dated speaker brief and self brief without redundant hints: " + uncalled_tail);
+
+    // When visible facts exceed the brief limits, overflow caller/self hints appear.
+    require(h.store.add_fact({.person_id = 10001, .fact = "爱喝拿铁", .quote = "q", .chat = k_chat, .time = h.clock}).has_value() &&
+                h.store.add_fact({.person_id = 10001, .fact = "周末骑行", .quote = "q", .chat = k_chat, .time = h.clock}).has_value() &&
+                h.store.add_fact({.person_id = 30003, .fact = "最近在看图形学论文", .quote = "q", .chat = k_chat, .time = h.clock})
+                    .has_value() &&
+                h.store.add_fact({.person_id = 30003, .fact = "喜欢抹茶甜点", .quote = "q", .chat = k_chat, .time = h.clock}).has_value(),
+            "add overflow visible facts for caller and self");
+    std::ignore = h.say(60, 10001, "小明", {onebot::at_segment(30003), onebot::text_segment(" 你还记得多少")}, 30003);
+    co_await h.responder->run_turn(k_chat);
+    const auto &overflow_req = h.model->requests.back();
+    const auto &overflow_tail = std::get<provider::TextPart>(overflow_req.back().parts.back()).text;
+    const auto overflow_row = line_number(overflow_req, "你还记得多少");
+    require(overflow_tail.contains(std::format("你记得 3 条关于小明({})的事（更多用 look_up_person）。", overflow_row)) &&
+                overflow_tail.contains("你记得自己的 4 件事（更多用 look_up_person self）。"),
+            "overflowing visible facts emit caller and self count hints: " + overflow_tail);
 
     // Facts from a private chat alone must not create a group caller hint.
     require(h.store.add_fact({.person_id = 20002, .fact = "只有私聊知道", .quote = "q", .chat = private_chat, .time = h.clock}).has_value(),
