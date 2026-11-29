@@ -14,29 +14,56 @@ namespace lilia::chat {
 using lighter::Task;
 using namespace detail;
 
+namespace {
+
+std::shared_ptr<const Responder::StickerSnapshot> ensure_sticker_cache(Responder *r) {
+    const u64 version = r->store.sticker_version;
+    const i64 data_version = r->store.data_version();
+    if (r->sticker_cache && r->sticker_cache->version == version && data_version > 0 && r->sticker_cache->data_version == data_version) {
+        return r->sticker_cache;
+    }
+    auto pool = r->store.stickers("registered");
+    if (pool.has_error()) return {};
+    auto next = std::make_shared<Responder::StickerSnapshot>();
+    next->version = version;
+    next->data_version = data_version;
+    next->rows = *std::move(pool);
+    next->documents.reserve(next->rows.size());
+    for (const auto &sticker : next->rows) {
+        auto texts = sticker::embedding_inputs(sticker);
+        std::vector<std::string> hashes;
+        hashes.reserve(texts.size());
+        for (const auto &text : texts) hashes.push_back(text.empty() ? std::string() : retrieval::text_hash(text));
+        next->documents.push_back(
+            {.id = sticker.id, .texts = std::move(texts), .lexical = sticker::lexical_text(sticker), .hashes = std::move(hashes)});
+    }
+    r->sticker_cache = next;
+    return next;
+}
+
+} // namespace
+
 namespace detail {
 
 bool stickers_ready(Responder *r) {
     if (!r->stickers) return false;
-    auto pool = r->store.stickers("registered");
-    return pool.has_value() && !pool->empty();
+    auto ready = r->store.has_stickers("registered");
+    return ready.has_value() && *ready;
 }
 
 Task<std::vector<store::Sticker>> find_stickers(Responder *r, std::string feeling) {
-    auto pool = r->stickers ? r->store.stickers("registered") : Result<std::vector<store::Sticker>>(std::vector<store::Sticker>{});
-    if (pool.has_error() || pool->empty()) co_return std::vector<store::Sticker>{};
+    if (!r->stickers) co_return std::vector<store::Sticker>{};
+    auto snapshot = ensure_sticker_cache(r);
+    if (!snapshot || snapshot->rows.empty()) co_return std::vector<store::Sticker>{};
     const usize count = std::max<usize>(r->config.stickers.candidates, 1);
     // Live memory is the normal path: embeddings plus BM25 over tags,
     // description and usage. Uniform sampling is only the no-memory fallback.
-    if (!r->memory) co_return sticker::match(*std::move(pool), feeling, count, r->rng);
-    std::vector<retrieval::Document> documents;
-    for (const auto &sticker : *pool) {
-        documents.push_back({.id = sticker.id, .texts = sticker::embedding_inputs(sticker), .lexical = sticker::lexical_text(sticker)});
-    }
-    const auto matches = co_await r->memory->retriever.search(retrieval::k_sticker_task, std::move(feeling), documents,
+    if (!r->memory) co_return sticker::match(snapshot->rows, feeling, count, r->rng);
+    const auto matches = co_await r->memory->retriever.search(retrieval::k_sticker_task, std::move(feeling), snapshot->documents,
                                                               {.top_k = count, .lexical = true, .embed_missing = false});
     std::vector<store::Sticker> found;
-    for (const auto &match : matches) found.push_back((*pool)[match.index]);
+    found.reserve(matches.size());
+    for (const auto &match : matches) found.push_back(snapshot->rows[match.index]);
     co_return found;
 }
 

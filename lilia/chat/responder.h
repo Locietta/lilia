@@ -30,6 +30,7 @@
 #include <lilia/provider/cooldown.h>
 #include <lilia/provider/decision.h>
 #include <lilia/provider/provider.h>
+#include <lilia/retrieval/retriever.h>
 #include <lilia/search/search.h>
 #include <lilia/store/store.h>
 
@@ -232,8 +233,15 @@ struct Responder {
         std::vector<std::vector<store::ChatKey>> chats;
         std::unordered_map<std::string, usize> by_norm_content;
     };
+    struct StickerSnapshot {
+        u64 version = 0;
+        i64 data_version = 0;
+        std::vector<store::Sticker> rows;
+        std::vector<retrieval::Document> documents;
+    };
     ExpressionCache expression_cache;
     JargonCache jargon_cache;
+    std::shared_ptr<const StickerSnapshot> sticker_cache;
     std::mt19937 rng{std::random_device{}()};
 
     std::shared_ptr<onebot::Session> session;

@@ -9,8 +9,8 @@ experiments are in [conversation-quality.md](conversation-quality.md).
 SnowLuma (Podman, OneBot 11 ws server on 127.0.0.1:3001)
    │  forward websocket, Authorization: Bearer
    ▼
-net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::Client (or opencode::) ── model API
-                                          │
+net::WebSocket ── onebot::Session ── chat::Responder ── google::Client / anthropic::Client (or opencode::) ── model API
+                                          │          └─ google_decision::Client (or opencode SystemOne) ── decisions API
                                      store::Store (SQLite: messages, llm_calls)
 ```
 
@@ -52,8 +52,11 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
   - The worker batches unseen arrivals with cadence-aware pacing targeting a
     decision or reply within ~15 s: by default, 6 s of quiet, 8 messages from
     others, or 15 s since the oldest unseen arrival. An @, quote of her, her
-    name or a private message uses 3 s quiet and a 10 s age cap; an active
-    conversation window (`chat.active_window_seconds`, default 180 s after her
+    name or a private message uses 3 s quiet and a 10 s age cap (adaptive
+    shortening: fired reminders skip debounce, and substantive/punctuated
+    directly addressed human messages shorten quiet to 1 s while bare pings,
+    fragments, URLs, media placeholders and pokes keep 3 s); an active
+    conversation window (`chat.active_window_seconds`, default 300 s after her
     last reply or sticker) uses 4 s quiet and a 12 s cap. When 3 or more
     unseen messages from others arrive within 12 s (a burst), quiet and age
     are capped at 4 s and 12 s so she wakes promptly to reply or `wait` as
@@ -65,9 +68,10 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     recompute limits; replay skips batching (`realtime = false`).
   - In a group turn where nobody @ed, quoted or named her, a reply the
     model itself marks `to_her` "no" (or "unsure" outside an active
-    conversation window) is held back with probability
-    `chat.unaddressed_drop_probability` (default 0.9; 2026-11-07,
-    when she was sending as many lines as the rest of a four-person group).
+    conversation window unless approved by the speaking gate) is held back
+    with probability `chat.unaddressed_drop_probability` (default 0.9;
+    2026-11-07, when she was sending as many lines as the rest of a
+    four-person group).
     The model reads a receipt saying she kept out of it, and the turn ends,
     so it cannot try again under another label. Replay's `must_speak`
     turns are exempt. The group prompt separates addressed/continuing replies,
@@ -79,17 +83,26 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
     calls, then the log refreshes before the next model request. Between
     bubbles, another line from the target's sender stops the remainder;
     only successfully sent bubbles enter the receipt and stored log.
-  - The model (`prompts/chat.md`, `model.model`, thinking off) keeps
-    one history per chat, as MaiBot's does (`chat/session.*`, 2026-10-11).
+  - The model (`prompts/chat.md`, `model.model`, `chat_reasoning_effort` or
+    thinking off) keeps one history per chat, as MaiBot's does
+    (`chat/session.*`, 2026-10-11).
     - It is rendered each round from the stored lines after the window's
       anchor (`#<row id> [HH:MM] name(qq)→addressee: text`) with the model's
       own rounds among them: its analysis, its tool calls and their results.
-      Between window trims, turns stay strictly append-only so consecutive
-      turns share an immutable cached prefix (required for Gemini implicit
-      caching, which misses completely when `contents[0]` changes). When the
-      window anchor advances or on restart, older turns are pruned down to
-      `k_kept_turns = 1` completed turn with its matching tool results. The
-      newest window summaries (below) lead it.
+      Between window trims, turns stay strictly append-only (with per-row
+      rendered text and image snapshots frozen in `ChatState` on first main-model
+      render, `window_earlier` snapshotted per anchor, and `context_images`
+      using `2×`-then-`1×` hysteresis synchronized with `log_anchor` trims past
+      1.3× window size) so consecutive turns share an immutable cached prefix
+      (required for Gemini implicit caching, which misses completely when
+      `contents[0]` changes). When the window anchor advances (triggered by
+      message counts/bytes, accumulated `state.records` + `record.extra`
+      image weight, or synchronized image overflow) or on restart, older turns
+      are pruned down to `k_kept_turns = 1` completed turn with its matching
+      tool results. On `ErrorCode::CONTEXT_EXHAUSTED` (including Anthropic
+      `StopKind::CONTEXT_EXHAUSTED`), the turn force-trims the window and
+      bounded current-cycle records and retries once. The newest window
+      summaries (below) lead it.
     - Its rules depend on the chat (2026-10-12): `chat_group.md` (whom a
       line is said to, when to chip in) or `chat_private.md` (MaiBot's
       private prompt: everything is said to her; mind the other's pace).
@@ -101,7 +114,7 @@ net::WebSocket ── onebot::Session ── chat::Responder ── anthropic::C
       find the addressee of a group-chat line far better with this structure
       than from text (Tan et al. 2023; Penzo et al. 2024): in a four-person
       group, friends say 你 to each other.
-    - Each round it may optionally jot a brief thought, then calls tools
+    - Each round it calls tools directly without redundant pre-tool prose
       (`chat/tools/registry.*`, extracted 2026-10-26). A stable core contains
       `reply`, `stay_silent`, `wait`, `repeat`, `react`, sticker search and
       sending (`find_sticker`, `send_sticker`), web and history search, person
@@ -118,9 +131,13 @@ arguments)` reaches the less common tools; its compact catalog lists the
       group and message queries to the current chat, translating `#<row_id>` to
       message or forward IDs. Dispatcher calls use the inner tool's
       availability, limits and receipts, and log the inner name and arguments.
-      No call means silence. An anti-loop guard stops stalled turns if the
-      exact same non-progress call set repeats across consecutive rounds or
-      three consecutive rounds fail without progress.
+      Tools declare a `ToolEffect` (`ACTION`, `QUERY`, `HOUSEKEEPING`,
+      `CONTROL`): when a round executes one or more successful `ACTION` calls
+      with no `QUERY`, `wait`, or failure, the turn auto-ends without wasting
+      an extra `stay_silent` round. No call means silence. An anti-loop guard
+      stops stalled turns if the exact same non-progress call set repeats
+      across consecutive rounds or three consecutive rounds fail without
+      progress.
     - Reminders (2026-10-24) are her own timer, for what she said she would
       come back to ("十分钟后喊大家"). They are stored (`reminders`), so a
       restart keeps them; the pending ones are listed in the tail. Every 15 s
@@ -244,27 +261,33 @@ arguments)` reaches the less common tools; its compact catalog lists the
     Dialogue examples come from `voice_examples.md` in the data directory,
     beside the persona, appended to `voice.md` and reloaded with it: they are
     real excerpts of the chats, which are private, so the tree carries none.
-    The tail carries matched slang terms and hints to memory. Per-turn expression
-    prefetch was removed; `find_expressions` retrieves learned expressions on demand,
-    and `look_up_term` explains slang terms on demand; expression learning continues (2026-10-31).
-    Delivery cleanup and limits apply to tool text; an empty result gets a
-    receipt asking her to write again. Replay's forced reply uses the same model.
+    The tail carries matched slang terms, hints to memory, and up to four
+    bounded round-0 style/behaviour references (shared with recall's embedding
+    in `"none"` mode; not re-fetched on mid-turn `refresh()`). `find_expressions`
+    retrieves up to eight on demand and `look_up_term` explains slang terms on
+    demand. Delivery cleanup and limits apply to tool text; an empty result
+    gets a receipt asking her to write again. Replay's forced reply uses the
+    same model.
     The two-stage writer and expression selector were removed on 2026-10-30.
     `model.model` names the chat model, `chat_*` optionally overrides its endpoint,
     `fallbacks` supplies backups, and `max_tokens` defaults to 4096.
     Helper settings remain separate. Old planner/writer config keys are rejected.
     Database tables retain their historical names. Schema 21 records each call
     in `llm_calls.purpose`; old rows keep an empty value. `planner` means a
-    chat turn, retained for continuity. Other purposes are `search`, `digest`,
+    chat turn, retained for continuity. Other purposes are `search`,
     `window_summary`, `learning`, `review`, `jargon`,
     `jargon_inference`, `jargon_word_inference`, `jargon_compare`,
-    `sticker_tagging` and `sticker_usage`. Legacy calls may have purpose
-    `rolling_summary` or `hindsight`.
+    `sticker_tagging`, `sticker_usage`, `decision:gate`, `decision:review`,
+    `decision:jargon_compare` and `decision:jargon_scope`. Legacy calls may
+    have purpose `digest`, `rolling_summary` or `hindsight`.
   - `delivery` preserves the model's bubble boundaries in `reply.messages`.
     - Each of the first three entries is one QQ bubble; blank entries and bubbles
       emptied by repair are dropped. Legacy `text` is accepted as one bubble.
-      Short is one casual bubble, normal up to three, long one deliberate long
-      message. For `to_her` group/no/unsure, delivery logs and clamps to short.
+      Short is one casual bubble (`short_reply_chars = 40`), normal up to three
+      (`normal_reply_chars = 100`), long one deliberate long message
+      (`long_reply_chars = 300`). In groups, `to_her` `"no"` (or `"unsure"`
+      outside an active conversation window) clamps to `short`; `"group"` and
+      active-window `"unsure"` clamp to `normal`.
     - Repair applies to each bubble. Casual character and byte budgets apply
       across the bubbles; an oversized casual bubble ends at the last comma,
       space or sentence end within budget, falling back to a UTF-8 boundary.
@@ -322,8 +345,12 @@ arguments)` reaches the less common tools; its compact catalog lists the
   - **Bookkeeping:** content addressing deduplicates files. The extension
     comes from magic bytes, and each segment gets a row in the `media` table,
     including failures and `too_large` (default cap 50 MB).
-  - **Concurrency:** at most two messages are archived at a time; media from
-    other chats is never fetched.
+  - **Concurrency:** dual-lane slots per media segment — up to 4 concurrent
+    fast-lane downloads (`image`, `sticker`, scheduled ahead of bulk segments
+    within mixed-media messages) and 2 concurrent bulk-lane downloads (`voice`,
+    `video`, `file`), with `get_forward_msg` outside both lanes so large files
+    never stall a fresh photo waiting on `image_wait_seconds`. Media from other
+    chats is never fetched.
   - **Pictures (2026-10-19):** the models see them themselves. A stored photo
     is not described in advance: one sentence about a picture seen once says
     little and cost a model call before every turn. Its line reads `[图片]`
@@ -351,10 +378,14 @@ arguments)` reaches the less common tools; its compact catalog lists the
     `40 << 20` (about 42 M); an animated GIF's raw bytes are no longer handed to
     the model.
     A turn waits up to `image_wait_seconds` for the pictures of its new messages
-    to be fetched. Historical `[图片]` also become visible when `search_history`
-    returns hits from allowed chats: the tool step appends every archived
-    picture with short labels (`结果 N 的图片：`, `#row 的图片：`) and a closing
-    note (`（以上是搜索结果里的历史图片，结合上面的文字看。）`).
+    to be fetched. Chat windows cap inline images at `chat.context_images`
+    (default 4, with `2×`-then-`1×` monotonic hysteresis synchronized with
+    `log_anchor` trims past 1.3× window size) and read media in chunks via
+    `Store::messages_media`. Historical `[图片]` also become visible when
+    `search_history` returns hits from allowed chats: the tool step appends up
+    to 4 archived pictures in hit-relevance order with short labels
+    (`结果 N 的图片：`, `#row 的图片：`) and a closing note
+    (`（以上是搜索结果里的历史图片，结合上面的文字看。）`).
     Window summaries receive the same per-image animation notes, so their
     contact sheets keep the frame ordering. Before, a `vision_model` call
     described every picture and sticker in a sentence and the models only ever
@@ -381,16 +412,31 @@ deadline (2026-10-11).
 
 Model calls (2026-10-11):
 
-- A model model that is rate limited, or fails twice in a row, rests for 10
-  minutes; its fallbacks answer meanwhile instead of each call first waiting
-  out the deadline.
-- The summary recall runs before the model loop.
-- `chat.daily_token_budget` counts only calls made for chats.
+- Per-link `provider::FallbackBreaker` (`provider/cooldown.*`, shared across
+  `call_chat`, `provider::Chain` and `provider::DecisionChain`) puts failing
+  endpoints into tiered cooldowns (hard/quota/auth 30–60 min, 429 1–10 min,
+  soft after two consecutive failures 2–10 min) with single-flight probes;
+  `ErrorCode::QUOTA_EXHAUSTED` fails over immediately without retrying, while
+  request-intrinsic errors (`400`/`422`/`CONTEXT_EXHAUSTED`/`INVALID_REQUEST`)
+  never cool down a healthy link.
+- The summary recall runs before the model loop (in parallel with round-0
+  expression retrieval).
+- `provider::Usage::input_tokens` and `llm_calls.input_tokens` universally store
+  **uncached** input tokens across all providers (Google subtracts
+  `cachedContentTokenCount` from `promptTokenCount`). `Store::tokens_since`
+  counts billable-equivalent tokens (`input + output + cache_write + cache_read / 10`).
+  `chat.daily_token_budget` counts only calls made for chats.
   `learning.daily_token_budget` (rolling 24 h) holds back learning batches;
   learning from busy groups can no longer silence her.
 - Each endpoint (`base_url`, the chat model's, each fallback's)
-  names its `provider` (2026-10-22): `anthropic`, any Anthropic-compatible
-  Messages API, or `opencode`, OpenCode Go (`provider/opencode.*`). OpenCode
+  names its `provider` (2026-10-22): `anthropic` (any Anthropic-compatible
+  Messages API), `opencode` (OpenCode Go, `provider/opencode.*`), `google`
+  (AI Studio), or `google-vertex` (Vertex AI). Each endpoint also accepts
+  `vision` (default `true`; `chat_vision` overrides the chat primary): when
+  `false`, inline `ImagePart`s are replaced by a short text placeholder
+  (`"[图片：当前模型不支持看图]"`) so text-only fallbacks never 400 on chat or
+  summary images, while `make_vision` skips non-vision helper fallbacks so
+  sticker tagging never strips the sticker image. OpenCode
   speaks the same Messages API on its `/anthropic` route, DeepSeek included,
   but refuses a call without `x-opencode-session`. Every call carries its
   conversation (`provider::CallContext`): a hash of the chat key
@@ -427,15 +473,18 @@ Model calls (2026-10-11):
 
 Web search (2026-10-22): `search_web` no longer depends on the API host. The
 engines in `search.engines` (`search/`: DeepSeek's `/v1/tools/search`,
-Tavily, Exa; one JSON POST each) are all asked at once, `search.results` of
-each (default 3), and merged: each engine's best first, a page two of them
+Tavily, Exa; one JSON POST each, 10 s timeout) are all asked at once,
+`search.results` of each (default 3), with a 2.5 s hedged grace window once
+any engine returns non-empty hits (slow trailing engines are structurally
+cancelled and drained) and merged: each engine's best first, a page two of them
 found once. They fail differently (2026-10-23, ten Chinese queries:
 DeepSeek's had the fresh Chinese news and posts but duplicates and stale
 pages, Exa's the official pages but less of what was posted this week), so
 one engine answering alone gave worse results on four of ten. Each call is
 recorded in `llm_calls` as `search:<kind>` with no tokens (they are paid per
 call). Since 2026-11-29 the merged hits (title, site, date and each engine's
-summary/highlights, sanitized and wrapped in `<untrusted_search_results>`) go
+summary/highlights, sanitized, capped at ~1,200 B/hit and 4,800 B total body,
+and wrapped in `<untrusted_search_results>`) go
 directly to the chat model without an intermediate helper digest hop. When no
 engine found anything, the old path runs if `search.hosted_fallback`: a model
 with only its host's hosted `web_search` tool, on `search.hosted` (DeepSeek's
@@ -449,12 +498,13 @@ configured engine and prints what each found.
 2. **Memory (in progress).** References: MaiBot's A_Memorix and person
    profiles, and AIRI's #2748 trust labels.
    - Searchable history (done 2026-10-08, `memory/`). Allowed chats are cut
-     into chunks of up to 6 messages, stored in `memory_chunks` with their
+     into chunks of up to `memory.chunk_messages` messages (default 6,
+     configurable), stored in `memory_chunks` with their
      search text; the model's `search_history` tool ranks them and the
-     summaries (below) with `retrieval/`. `search_history` also returns every
-     archived picture of its hits to the model (with labels `结果 N 的图片：` and
-     `#row 的图片：` plus a closing note) alongside the text receipt, making
-     historical `[图片]` visible for allowed chats.
+     summaries (below) with `retrieval/`. `search_history` also returns up to
+     4 archived pictures from its hits in relevance order (with labels
+     `结果 N 的图片：` and `#row 的图片：` plus a closing note) alongside the
+     text receipt, making historical `[图片]` visible for allowed chats.
    - One retrieval layer (2026-10-11, `retrieval/`), after MaiBot, OpenClaw
      and LangChain, for chunks, summaries, facts, expressions and stickers:
      - Embeddings (Qwen3-VL-Embedding-2B through qvl, the sibling OpenVINO
@@ -484,6 +534,11 @@ configured engine and prints what each found.
        memory does not require these environment variables to be set.
      - Dense (brute force) and, for chat search and stickers, BM25 over
        jieba words and Han pairs in memory (FTS5 cannot segment Chinese).
+       Hot-path searches pass `embed_missing = false` (queueing missing texts
+       for debounced background backfill instead of blocking turns),
+       `Retriever::query()` deduplicates concurrent identical fetches
+       (single-flight), and `"none"` instruction mode shares the query vector
+       between recall and expression retrieval.
        Each leg ranks 4x what is wanted; RRF (k 60, 0.7/0.3) fuses them.
        The gate looks at the dense similarity; recency is a small boost;
        expressions use MMR (0.85).
@@ -531,13 +586,22 @@ configured engine and prints what each found.
      MMR retrieval (query-matched, count-weighted fallback without memory). Even a single
      learned expression is eligible. Automatic retrieval has a 750 ms deadline. A bounded, escaped reference section in the changing
      tail encourages adapting the phrasing rather than copying it; empty stores
-     add nothing. `find_expressions` still retrieves up to eight on demand. Jargon
-     is mined from the same batches: each sighting keeps an anonymised ±3-line
-     snippet (at most 10 per term), filtering out common `jieba` dictionary
-     words (`dictionary_frequency >= 500`) and pure numbers
+     add nothing. `find_expressions` still retrieves up to eight on demand.
+     Versioned in-memory `ExpressionCache` and `JargonCache` (plus
+     `StickerSnapshot` keyed by `(sticker_version, PRAGMA data_version)`)
+     avoid per-turn SQLite N+1 reads and redundant hashing. Jargon
+     is mined from the same batches (lurk groups throttled via
+     `lurk_batch_messages` / `lurk_min_interval_seconds`, unconfirmed
+     low-count candidates pruned after `jargon_candidate_ttl_days`): each
+     sighting keeps an anonymised ±3-line snippet (at most 10 per term),
+     filtering out common `jieba` dictionary words
+     (`dictionary_frequency >= 500`) and pure numbers
      (`ordinary_jargon_word`), and the meaning is inferred at 4, 8, 25
      and 100 sightings, with and without context; a term counts as slang
-     only when the two readings differ. Matched terms in the recent chat reach
+     only when the two readings differ. Schema 24 adds `jargon.scope`
+     (`global` vs `group`, with `lilia jargon --classify-scope` for backfill)
+     so cross-group internet slang is visible across chats without leaking
+     private group inside jokes. Matched terms in the recent chat reach
      the model as a term list; `look_up_term` returns a meaning on request.
      Not ported: clustering and MaiBot's separate behaviour-learning subsystem,
      which MaiBot itself removed on 2026-10-10.
@@ -571,9 +635,10 @@ configured engine and prints what each found.
      each insertion, so slow passes do not shorten later failures' lifetimes.
      Expiry permits repaired files to be retried; another path with the same hash
      remains eligible. Viewers ignore chat failures, including after archive waits.
-     The successful viewer and chat previews share a 64 MiB byte budget and 256-entry
-     limit, clearing together when either limit would be exceeded. Unopened
-     archive candidates remain eligible after the wait.
+     The successful viewer and chat previews cache base64 directly under an
+     88 MiB encoded-byte budget (~64 MiB raw) and 256-entry limit, clearing
+     together when either limit would be exceeded. Unopened archive candidates
+     remain eligible after the wait.
      If none is usable, pending archiving gets up to 500 ms before rows are
      reread, including when an earlier sticker row already failed.
      `image::for_model(bytes, max_side, max_bytes, validate_small, max_pixels)`
@@ -669,8 +734,9 @@ configured engine and prints what each found.
      naming a stock phrase as one to avoid made no clear difference either
      way. That writer prompt was removed on 2026-10-30. A/B a
      rule in replay before adding it.
-   - No anti-loop guard: MaiBot replaces an analysis over 90% like the
-     previous one with a reflection prompt.
+   - Anti-loop guard (done 2026-11-20): stalls stop after a repeated
+     non-progress call set or three consecutive failing rounds without
+     progress (reset when a new human message arrives).
    - People and self facts reach the model through `look_up_person` (since
      2026-10-31, the tail hints at counts instead). `Memory::person_notes`
      retrieves older facts semantically when over `facts_per_person`, explicit
@@ -693,7 +759,7 @@ configured engine and prints what each found.
      within a live exchange showed no trend with length.
    - Keep: delivery and typos, the planner history and caching, edges and
      quotes, explicit facts, the jargon and sticker usage cycles, the
-     retriever core, the prior fitting, privacy scrubbing.
+     retriever core, privacy scrubbing.
 
 Not planned now: server-management tools, art feeds.
 
@@ -785,29 +851,38 @@ Vertex generateContent ignores this setting and sends no service-tier field. For
 primary with an AI Studio flex backup, set the backup's provider, base URL,
 API key, model, and `service_tier: "flex"`. A fallback with no tier inherits
 `model.service_tier`. Service availability and billing eligibility are determined
-by Google, not by this setting. For Gemini 3/4, `reasoning_effort` maps to uppercase `thinkingLevel` values
-`LOW`, `MEDIUM`, or `HIGH`; `thinkingBudget` is never sent. Without an effort,
-these models omit `thinkingConfig` and use their model default, including when
-`thinking` is false. Gemini 2.5 and earlier use only `thinkingBudget`: efforts
-low/medium/high map to 1024/8192/24576 tokens, and `thinking: false` without an
-effort maps to zero. Direct clients can provide `ClientOptions::thinking`;
+by Google, not by this setting. For Gemini 3/4, `reasoning_effort` maps to
+uppercase `thinkingLevel` values `MINIMAL`, `LOW`, `MEDIUM`, or `HIGH`;
+`thinkingBudget` is never sent, and explicit `thinking: false`
+(`thinkingBudget: 0` without an effort) maps to `thinkingLevel: "LOW"` so
+models never silently fall back to default high thinking. Gemini 2.5 and
+earlier use only `thinkingBudget`: efforts minimal/low/medium/high map to
+0/1024/8192/24576 tokens, and `thinking: false` without an effort maps to
+zero. Optional `media_resolution` / `chat_media_resolution` (`low`, `medium`,
+`high` or `MEDIA_RESOLUTION_*`) sets `generationConfig.mediaResolution` when
+configured (omitted by default). Direct clients can provide
+`ClientOptions::thinking` and `ClientOptions::media_resolution`;
 the encoder normalizes levels and removes fields incompatible with the model
 generation. Unknown model names follow the older budget convention.
 
-Empty text parts are skipped; a request without conversation contents fails
-with a protocol error before HTTP. Google 400 `INVALID_ARGUMENT` errors reporting
-that the input token count exceeds the limit are classified as
-`CONTEXT_EXHAUSTED`, allowing the existing context recovery path to handle them.
+Empty text parts are skipped; requests whose `contents` are empty or do not
+both start and end with a `user` turn fail pre-HTTP with
+`ErrorCode::INVALID_REQUEST` (request-intrinsic, never tripping
+`FallbackBreaker`). Google 400 `INVALID_ARGUMENT` errors reporting that the
+input token count exceeds the limit are classified as `CONTEXT_EXHAUSTED`,
+triggering `chat/turn.cpp`'s single-retry force-trim context recovery path.
 
 ## Gemini Decisions API (`decision`)
 
 When `decision.enabled` is true, `google_decision::Client` calls Google's
 Decisions API (`POST /v1beta/decisions`, model `gemini-decision-1`, zero output
-tokens) through the `provider::DecisionClient` proxy facade. Every call is
-logged in `llm_calls` with `output_tokens = 0` and fails open to the existing
-generative path on transport/protocol error or timeout.
+tokens) or OpenCode Go's SystemOne route (`/systemone/v1/systemone`,
+`provider: "opencode"`), chained through `provider::DecisionChain` with
+`decision.fallbacks` and a shared `FallbackBreaker` across chat and learning.
+Every call is logged in `llm_calls` with `output_tokens = 0` and fails open
+to the existing generative path on transport/protocol error or timeout.
 
-Three stages are supported (each independently toggleable):
+Four stages are supported (each independently toggleable or invoked by CLI):
 
 1. **`jargon_compare`** (`decision.jargon_compare`, purpose
    `decision:jargon_compare`): scores a single `noul` question (`is_similar`)
@@ -822,8 +897,11 @@ Three stages are supported (each independently toggleable):
    recording structured rejection reasons in `expression_reviews`.
 3. **Unaddressed group speaking gate** (`decision.speaking_gate`, purpose
    `decision:gate`, `chat/gate.*`): runs before embedding pre-flight and the
-   generative chat loop **only** on unaddressed, non-active-window group turns
-   (`!called && !in_active_chat && !must_speak`). Sends up to 18 recent lines
+   generative chat loop **only** on unaddressed group turns outside the
+   gate-bypass window (`!called && !in_gate_bypass && !must_speak`, where
+   `decision.gate_bypass_window_seconds` defaults to `120` s to match Gemini
+   implicit cache warmth, decoupled from `chat.active_window_seconds = 300` s
+   for pacing/`unsure` handling; `0` never bypasses). Sends up to 18 recent lines
    (marking new lines `[NEW]`, plus up to 2 archived images of new lines when
    `decision.gate_images` is true) with parallel questions `should_engage`
    (`noul`), `addressee` (`choice`: `to_lilia`, `group`, `others`, `closing`),
@@ -838,5 +916,8 @@ Three stages are supported (each independently toggleable):
      `p(should_engage) < decision.gate_silent_threshold` (default `0.22`) or
      (`addressee` in `{others, closing}` and
      `p(should_engage) < decision.gate_non_target_threshold`, default `0.45`).
-   - All called (`@`, reply, alias), private, active-window, and `must_speak`
-     turns bypass the gate with zero added latency.
+   - All called (`@`, reply, alias), private, gate-bypass-window, and
+     `must_speak` turns bypass the gate with zero added latency.
+4. **Historical jargon scope classification** (`lilia jargon --classify-scope`,
+   purpose `decision:jargon_scope`): classifies unclassified single-group slang
+   into `global` vs `group` in parallel batches of 20.

@@ -28,6 +28,7 @@
 #include <lilia/memory/memory.h>
 #include <lilia/net/codec.h>
 #include <lilia/onebot/message.h>
+#include <lilia/provider/detail/anthropic_protocol.h>
 #include <lilia/retrieval/retriever.h>
 #include <lilia/tests/support/fake_ws_peer.h>
 
@@ -1098,6 +1099,68 @@ void test_expression_reference() {
             "untrusted expressions cannot close the wrapper or introduce newlines, XML tags or Unicode lines");
 }
 
+void test_session_tool_outcome_cache() {
+    const std::vector<store::StoredMessage> rows{
+        {.chat = group_info().chat,
+         .message_id = 10,
+         .sender_id = 20002,
+         .sender_name = "小明",
+         .time = 1000,
+         .text = "查一下",
+         .row_id = 1},
+    };
+    const chat::TurnTail tail{.first_new_row = 0, .now = 1010};
+
+    // Round > 0 with ToolOutcome and no new chat rows marks ToolOutcome::cache = true
+    // so Anthropic caches up to tool_result and never caches the ephemeral TurnTail.
+    {
+        std::deque<chat::TurnRecord> records;
+        records.push_back({
+            .after_row = 1,
+            .cycle = 1,
+            .output = {provider::ToolCallItem{.id = {"tc1"},
+                                              .call = {.id = "call_1", .name = "search_web", .input = glz::generic::object_t{}}}},
+            .outcomes = {ToolOutcome{.call_id = "call_1", .receipt = "查到的：结果"}},
+        });
+        const auto history = chat::render_session("SYSTEM", group_info(), rows, records, tail);
+        require(history.back().parts.size() == 2, "round > 0 user item has tool outcome + tail");
+        const auto *outcome = std::get_if<ToolOutcome>(&history.back().parts[0]);
+        const auto *tail_part = std::get_if<provider::TextPart>(&history.back().parts[1]);
+        require(outcome && outcome->cache && tail_part && !tail_part->cache,
+                "render_session marks trailing ToolOutcome cache=true and leaves TurnTail uncached");
+
+        const auto encoded = anthropic::protocol::encode_complete_request(history, {}, {.model = "claude-test", .prompt_cache = true});
+        require(encoded.has_value(), "anthropic encoding succeeds for round > 0 ToolOutcome cache");
+        glz::generic body;
+        require(!glz::read_json(body, *encoded), "parse encoded anthropic request");
+        const auto &root = body.get_object();
+        require(!root.contains("cache_control"), "explicit ToolOutcome breakpoint suppresses top-level cache_control on TurnTail");
+        const auto &last_msg = root.at("messages").get_array().back().get_object();
+        const auto &blocks = last_msg.at("content").get_array();
+        require(blocks.size() == 2 && blocks[0].get_object().at("type").get_string() == "tool_result" &&
+                    blocks[0].get_object().contains("cache_control") && !blocks[1].get_object().contains("cache_control"),
+                "Anthropic places cache_control on tool_result block and omits it on TurnTail");
+    }
+
+    // Trailing ImagePart or whitespace-only TextPart in record.extra is skipped in favor of the preceding cacheable part.
+    {
+        std::deque<chat::TurnRecord> records;
+        records.push_back({
+            .after_row = 1,
+            .cycle = 1,
+            .output = {provider::ToolCallItem{.id = {"tc2"},
+                                              .call = {.id = "call_2", .name = "view_sticker", .input = glz::generic::object_t{}}}},
+            .outcomes = {ToolOutcome{.call_id = "call_2", .receipt = "s1 当前：标签：笑死"}},
+            .extra = {provider::ImagePart{.media_type = "image/png", .data = "AA=="}, provider::TextPart{.text = "   \n"}},
+        });
+        const auto history = chat::render_session("SYSTEM", group_info(), rows, records, tail);
+        const auto *outcome = std::get_if<ToolOutcome>(&history.back().parts[0]);
+        const auto *ws_text = std::get_if<provider::TextPart>(&history.back().parts[2]);
+        require(outcome && outcome->cache && ws_text && !ws_text->cache,
+                "reverse scan skips trailing whitespace TextPart and ImagePart to mark ToolOutcome cache=true");
+    }
+}
+
 lighter::Task<> test_scripts() {
     const auto workspace = std::filesystem::temp_directory_path() /
                            ("lilia-script-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -1185,6 +1248,7 @@ except OSError:
 int main() {
     try {
         test_expression_reference();
+        test_session_tool_outcome_cache();
         test_picture_cache();
         test_picture_failures();
         test_picture_failure_timing();

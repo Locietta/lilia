@@ -4282,6 +4282,84 @@ Task<> test_sender_names_cache_and_send_sticker_by_id() {
     std::filesystem::remove_all(dir, ec);
 }
 
+Task<> test_sticker_cache_and_invalidation() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("lilia-test-sticker-cache-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir);
+    const auto db_path = dir / "lilia.db";
+
+    {
+        auto opened = store::Store::open(db_path);
+        require(opened.has_value(), "open file-backed store for sticker cache test");
+        auto store = *std::move(opened);
+        Config config;
+        config.data_dir = dir.string();
+        config.stickers.enabled = true;
+        config.memory.enabled = true;
+        auto model_state = std::make_shared<test::FakeProvider::State>();
+        auto searcher_state = std::make_shared<test::FakeProvider::State>();
+        chat::Responder responder(config, store, test::fake_provider(model_state), test::fake_provider(searcher_state), dir / "persona.md",
+                                  [&](Task<> task) { tasks.spawn(std::move(task)); });
+        sticker::Collector collector(config.stickers, dir, store, [&](Task<> task) { tasks.spawn(std::move(task)); });
+        responder.stickers = &collector;
+
+        retrieval::Retriever retriever(config.memory, store);
+        retriever.backend = [](std::vector<std::string> inputs, std::string) -> Task<Result<std::vector<retrieval::Vector>>> {
+            std::vector<retrieval::Vector> out(inputs.size(), {1.0f, 0.0f});
+            co_return out;
+        };
+        memory::Memory memory(config.memory, "莉莉娅", 480, store, retriever);
+        responder.memory = &memory;
+
+        // 1. stickers_ready reflects registered state without materializing rows.
+        require(!chat::detail::stickers_ready(&responder), "empty pool is not ready");
+        const auto id1 = *store.add_sticker({.sha1 = "sc1", .path = "stickers/1.png", .media_type = "image/png", .first_seen = 1});
+        require(!chat::detail::stickers_ready(&responder), "pending sticker is not ready");
+        require(store.describe_sticker(id1, "笑死猫猫", "笑死", "registered").has_value(), "register sticker");
+        require(chat::detail::stickers_ready(&responder), "registered sticker makes stickers_ready true");
+
+        // 2. find_stickers builds StickerSnapshot with precomputed hashes and reuses it across calls.
+        const auto first = co_await chat::detail::find_stickers(&responder, "笑死");
+        require(first.size() == 1 && first.front().id == id1, "first find_stickers hit");
+        const auto snap1 = responder.sticker_cache;
+        require(snap1 && snap1->rows.size() == 1 && snap1->documents.size() == 1 &&
+                    snap1->documents.front().hashes.size() == snap1->documents.front().texts.size() &&
+                    !snap1->documents.front().hashes.front().empty(),
+                "StickerSnapshot precomputes document hashes");
+
+        const auto second = co_await chat::detail::find_stickers(&responder, "笑死");
+        require(second.size() == 1 && responder.sticker_cache.get() == snap1.get(), "repeated find_stickers reuses cached StickerSnapshot");
+
+        // 3. sticker_seen does NOT thrash sticker_cache.
+        require(store.sticker_seen(id1, 100).has_value(), "sticker_seen succeeds");
+        std::ignore = co_await chat::detail::find_stickers(&responder, "笑死");
+        require(responder.sticker_cache.get() == snap1.get(), "sticker_seen does not invalidate sticker_cache");
+
+        // 4. sticker_used DOES invalidate sticker_cache so last_used stays accurate.
+        require(store.sticker_used(id1, 200).has_value(), "sticker_used succeeds");
+        const auto after_use = co_await chat::detail::find_stickers(&responder, "笑死");
+        const auto snap2 = responder.sticker_cache;
+        require(snap2 && snap2.get() != snap1.get() && after_use.size() == 1 && after_use.front().last_used == 200,
+                "sticker_used invalidates sticker_cache and refreshes last_used");
+
+        // 5. External connection write (simulating apply_sticker_edits/cull) bumps PRAGMA data_version and invalidates cache.
+        {
+            auto external = store::Store::open(db_path);
+            require(external.has_value(), "open external store connection");
+            require(external->describe_sticker(id1, "外部更新猫猫", "大笑", "registered").has_value(), "external describe_sticker");
+        }
+        const auto after_ext = co_await chat::detail::find_stickers(&responder, "大笑");
+        const auto snap3 = responder.sticker_cache;
+        require(snap3 && snap3.get() != snap2.get() && after_ext.size() == 1 && after_ext.front().description == "外部更新猫猫",
+                "external DB commit bumps PRAGMA data_version and reloads sticker_cache");
+
+        co_await tasks.join();
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -4349,7 +4427,8 @@ int main() {
                            &test_synchronized_image_and_log_trim,
                            &test_frozen_rows_and_gate_unfrozen,
                            &test_gate_bypass_window_and_refresh_no_embed,
-                           &test_sender_names_cache_and_send_sticker_by_id}) {
+                           &test_sender_names_cache_and_send_sticker_by_id,
+                           &test_sticker_cache_and_invalidation}) {
             lighter::EventLoop loop;
             auto task = test();
             loop.schedule(task);

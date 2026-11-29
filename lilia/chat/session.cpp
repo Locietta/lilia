@@ -9,6 +9,7 @@
 
 #include <lilia/json.h>
 #include <lilia/log.h>
+#include <lilia/text.h>
 
 namespace lilia::chat {
 
@@ -136,8 +137,16 @@ provider::History render_session(std::string_view prompt, const ChatInfo &info, 
     while (next < rows.size()) add_row();
     flush_lines();
     // Everything so far is the stable part; the tail changes every round.
-    if (!user.parts.empty()) {
-        if (auto *text = std::get_if<provider::TextPart>(&user.parts.back())) text->cache = true;
+    for (auto it = user.parts.rbegin(); it != user.parts.rend(); ++it) {
+        if (auto *text = std::get_if<provider::TextPart>(&*it)) {
+            if (!trim(text->text).empty()) {
+                text->cache = true;
+                break;
+            }
+        } else if (auto *outcome = std::get_if<ToolOutcome>(&*it)) {
+            outcome->cache = true;
+            break;
+        }
     }
     user.parts.push_back(provider::TextPart{.text = render_tail(tail, info)});
     history.push_back(std::move(user));
