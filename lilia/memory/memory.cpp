@@ -174,8 +174,9 @@ Task<std::vector<Hit>> Memory::search(store::ChatKey chat, std::string query) {
             {.id = -summary.id, .texts = std::move(texts), .lexical = std::move(lexical), .boost = recency(summary.end_time)});
         chunks->push_back(summary_chunk(summary, utc_offset_minutes));
     }
-    const auto matches = co_await retriever.search(config.query_instruction, query, documents,
-                                                   {.top_k = config.search_results, .min_similarity = config.min_score, .lexical = true});
+    const auto matches = co_await retriever.search(
+        config.query_instruction, query, documents,
+        {.top_k = config.search_results, .min_similarity = config.min_score, .lexical = true, .embed_missing = false});
     std::vector<Hit> hits;
     for (const auto &match : matches) {
         const auto &chunk = (*chunks)[match.index];

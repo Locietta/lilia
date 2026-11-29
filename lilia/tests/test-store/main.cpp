@@ -157,9 +157,10 @@ void test_migration() {
     {
         auto db = store::Store::open(path);
         require(db.has_value(), "create");
-        require(count(db->database, "PRAGMA user_version") == 23 &&
-                    count(db->database, "SELECT COUNT(*) FROM pragma_table_info('stickers') WHERE name = 'heat'") == 0,
-                "a new database is schema 23 without heat columns");
+        require(count(db->database, "PRAGMA user_version") == 24 &&
+                    count(db->database, "SELECT COUNT(*) FROM pragma_table_info('stickers') WHERE name = 'heat'") == 0 &&
+                    count(db->database, "SELECT COUNT(*) FROM pragma_table_info('jargon') WHERE name = 'scope'") == 1,
+                "a new database is schema 24 without heat columns and with jargon.scope");
         require(db->add_sticker({.sha1 = "s", .path = "stickers/s.gif", .media_type = "image/gif", .status = "registered"}).has_value(),
                 "add a sticker");
     }
@@ -169,6 +170,13 @@ void test_migration() {
         require(db->database
                     .execute("ALTER TABLE stickers ADD COLUMN heat REAL NOT NULL DEFAULT 0; "
                              "ALTER TABLE stickers ADD COLUMN heat_time INTEGER NOT NULL DEFAULT 0; "
+                             "ALTER TABLE jargon DROP COLUMN scope; "
+                             "INSERT INTO jargon (id, content, meaning, is_jargon, count, created_by, first_seen, last_seen) VALUES "
+                             "(1, 'MANUAL_TERM', '人工', 1, 1, 'MANUAL', 1, 1), "
+                             "(2, 'MULTI_TERM', '多群', 1, 4, 'AI', 1, 1), "
+                             "(3, 'SINGLE_TERM', '单群', 1, 4, 'AI', 1, 1); "
+                             "INSERT INTO jargon_chats (jargon_id, chat_type, chat_id, count) VALUES "
+                             "(2, 'group', 100, 2), (2, 'group', 200, 2), (3, 'group', 100, 4); "
                              "PRAGMA user_version = 22;")
                     .has_value(),
                 "back to schema 22 with the legacy columns");
@@ -176,10 +184,14 @@ void test_migration() {
     {
         auto db = store::Store::open(path);
         require(db.has_value(), db ? std::string() : db.error().message());
-        require(count(db->database, "PRAGMA user_version") == 23 &&
+        require(count(db->database, "PRAGMA user_version") == 24 &&
                     count(db->database, "SELECT COUNT(*) FROM pragma_table_info('stickers') WHERE name IN ('heat', 'heat_time')") == 0 &&
+                    count(db->database, "SELECT COUNT(*) FROM pragma_table_info('jargon') WHERE name = 'scope'") == 1 &&
                     *db->sticker_by_hash("s"),
-                "schema 23 drops the legacy heat columns and keeps the rows");
+                "schema 24 drops legacy heat columns, adds jargon.scope, and keeps rows");
+        require((*db->jargon_by_content("MANUAL_TERM"))->scope == "global" && (*db->jargon_by_content("MULTI_TERM"))->scope == "global" &&
+                    (*db->jargon_by_content("SINGLE_TERM"))->scope.empty(),
+                "migration promotes MANUAL and multi-group terms to global and leaves single-group legacy terms unclassified");
         require(db->database.execute("PRAGMA user_version = 21").has_value(), "pretend schema 21");
     }
     auto old = store::Store::open(path);
@@ -358,6 +370,49 @@ void test_config() {
     std::filesystem::remove_all(dir, ec);
 }
 
+void test_jargon_store_and_versions() {
+    auto db = store::Store::open_memory();
+    require(db.has_value(), "open jargon store");
+    const u64 expr_v0 = db->expression_version;
+    const auto expr_id = *db->learn_expression({.type = "group", .id = 1}, "s", "用\"a\"", 10);
+    require(db->expression_version > expr_v0, "learn_expression bumps expression_version");
+    const u64 expr_v1 = db->expression_version;
+    require(db->set_expression_checked(expr_id, true).has_value() && db->expression_version > expr_v1,
+            "set_expression_checked bumps expression_version");
+
+    // 1. Ordinary words purge evidence & mark complete; unconfirmed stale candidates prune cleanly.
+    const u64 jv0 = db->jargon_version;
+    auto ord = *db->add_jargon_hit("普通词", {.type = "group", .id = 1}, "snippet", 100, 5);
+    require(db->jargon_version == jv0, "unconfirmed jargon hit does not churn active jargon_version");
+    require(db->set_jargon_inference(ord.id, "", 0, 4, false).has_value(), "mark ordinary");
+    require(db->jargon_version > jv0 && db->jargon_evidence(ord.id, 10)->empty() && (*db->jargon_by_content("普通词"))->complete,
+            "ordinary verdict purges evidence, marks complete, and bumps jargon_version");
+
+    std::ignore = *db->add_jargon_hit("STALE", {.type = "group", .id = 1}, "old", 100, 5);
+    std::ignore = *db->add_jargon_hit("FRESH", {.type = "group", .id = 1}, "new", 500, 5);
+    require(*db->prune_jargon_candidates(200) == 1 && !*db->jargon_by_content("STALE") && *db->jargon_by_content("FRESH"),
+            "prune_jargon_candidates deletes stale low-count candidates only");
+
+    // 2. Group-scoped term checks once on 2nd group, auto-promotes on 3rd multi-hit group.
+    bool check = false;
+    auto scoped = *db->add_jargon_hit("内部梗", {.type = "group", .id = 1}, "g1", 100, 5, &check);
+    require(!check, "no check before confirmation");
+    require(db->set_jargon_inference(scoped.id, "群内梗", 1, 4, false, "group").has_value(), "infer group scope");
+    std::ignore = *db->add_jargon_hit("内部梗", {.type = "group", .id = 2}, "g2", 101, 5, &check);
+    require(check, "reaching 2nd group triggers one cross-group check");
+    std::ignore = *db->add_jargon_hit("内部梗", {.type = "group", .id = 2}, "g2-2", 102, 5, &check);
+    require(!check, "repeat hit in 2nd group does not re-trigger cross-group check");
+    // Bump group 1 to >= 2 hits too, then add 2 hits in group 3 -> promotes to global.
+    std::ignore = *db->add_jargon_hit("内部梗", {.type = "group", .id = 1}, "g1-2", 103, 5, &check);
+    std::ignore = *db->add_jargon_hit("内部梗", {.type = "group", .id = 3}, "g3-1", 104, 5, &check);
+    auto promoted = *db->add_jargon_hit("内部梗", {.type = "group", .id = 3}, "g3-2", 105, 5, &check);
+    require(promoted.scope == "global", "3+ multi-hit groups auto-promote to global");
+
+    const auto active = *db->active_jargon();
+    require(active.terms.size() == 1 && active.terms[0].content == "内部梗" && active.chats[0].size() == 3,
+            "active_jargon returns confirmed terms and ChatKey lists in bulk");
+}
+
 } // namespace
 
 int main() {
@@ -369,6 +424,7 @@ int main() {
         test_migration();
         test_fact_mutation_scope();
         test_config();
+        test_jargon_store_and_versions();
         return 0;
     } catch (const std::exception &e) {
         std::fputs(e.what(), stderr);

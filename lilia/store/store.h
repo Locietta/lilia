@@ -99,24 +99,51 @@ struct Store {
     /// All slang terms, most seen first.
     Result<std::vector<Jargon>> jargon_terms();
 
+    /// Active slang terms (`is_jargon = 1`, non-empty meaning) with their
+    /// observed chats in two bulk queries (zero N+1).
+    Result<ActiveJargonData> active_jargon();
+
+    /// Distinct contents of non-rejected terms (`is_jargon != 0`) for learner
+    /// `known_hits` matching without loading meanings/evidence.
+    Result<std::vector<std::string>> active_jargon_contents();
+
+    /// Confirmed AI slang (`is_jargon = 1`, non-empty meaning) whose `scope`
+    /// is still unclassified (`''`), most seen first.
+    Result<std::vector<Jargon>> jargon_for_scope_classification(usize limit = 0);
+
     Result<std::optional<Jargon>> jargon_by_content(std::string_view content);
 
     /// Counts a sighting of `content` in `chat` with its evidence (the newest
     /// `keep_evidence` are kept per term); creates the term. Returns it.
-    Result<Jargon> add_jargon_hit(std::string_view content, const ChatKey &chat, std::string_view snippet, i64 now, usize keep_evidence);
+    /// Sets `*cross_group_check = true` once when a `'group'`-scoped AI slang
+    /// term first appears in a second distinct group chat.
+    Result<Jargon> add_jargon_hit(std::string_view content, const ChatKey &chat, std::string_view snippet, i64 now, usize keep_evidence,
+                                  bool *cross_group_check = nullptr);
 
     Result<std::vector<JargonEvidence>> jargon_evidence(i64 jargon_id, usize limit);
 
     /// Chats (ids) a term has been seen in.
     Result<std::vector<i64>> jargon_chats(i64 jargon_id);
 
-    /// Records an inference: meaning, verdict and the count it was made at.
-    Result<void> set_jargon_inference(i64 id, std::string_view meaning, i64 is_jargon, i64 at_count, bool complete);
+    /// Chats (type and id) a term has been seen in.
+    Result<std::vector<ChatKey>> jargon_chat_keys(i64 jargon_id);
+
+    /// Records an inference: meaning, verdict, scope and the count it was made
+    /// at. Ordinary words (`is_jargon == 0`) purge their stored evidence.
+    Result<void> set_jargon_inference(i64 id, std::string_view meaning, i64 is_jargon, i64 at_count, bool complete,
+                                      std::string_view scope = "");
+
+    /// Updates `scope` ("global" or "group") for an AI-managed term.
+    Result<void> set_jargon_scope(i64 id, std::string_view scope);
 
     /// A person defines (or redefines) a term; inference leaves it alone.
     Result<void> set_jargon_manual(std::string_view content, std::string_view meaning, i64 now);
 
     Result<void> delete_jargon(std::string_view content);
+
+    /// Deletes stale unconfirmed candidates (`is_jargon = -1`, `count < 4`,
+    /// `last_seen < older_than`, `created_by = 'AI'`) and their evidence/chats.
+    Result<usize> prune_jargon_candidates(i64 older_than);
 
     /// Adds a batch's tallies to `chat`'s high-frequency terms, keeps the top
     /// `max_terms` (by occurrences, then messages, longer first, then text)
@@ -231,6 +258,8 @@ struct Store {
     Result<void> prune_expressions(usize keep);
 
     Database database;
+    u64 expression_version = 1;
+    u64 jargon_version = 1;
 };
 
 } // namespace lilia::store

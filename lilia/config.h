@@ -172,6 +172,14 @@ struct LearningConfig {
     bool jargon = true;
     /// Sharing groups for slang, as for expressions.
     std::vector<std::vector<i64>> jargon_groups;
+    /// Throttle lurk-only groups (groups not in `chat.groups`): `lurk_batch_messages`
+    /// overrides `batch_messages` when > 0, and `lurk_min_interval_seconds` enforces
+    /// a longer cooldown so read-only groups do not dominate background LLM calls.
+    usize lurk_batch_messages = 0;
+    i64 lurk_min_interval_seconds = 300;
+    /// Prune unconfirmed low-count jargon candidates (`is_jargon = -1 && count < 4`)
+    /// unseen for this many days; 0 keeps all.
+    i64 jargon_candidate_ttl_days = 30;
     /// Evidence snippets kept per term (speakers anonymised).
     usize jargon_evidence = 10;
     /// Terms shown to the model per turn.

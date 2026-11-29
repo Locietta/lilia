@@ -54,7 +54,7 @@ void print_usage(FILE *output) {
                "       lilia expressions [--config <path>] [--limit <n>]\n"
                "       lilia expressions --review [--apply] [--keep <text>]... [--config <path>]\n"
                "       lilia expressions --rejected | --rescue <review id> | --check <id> | --uncheck <id>\n"
-               "       lilia jargon [--limit <n>] | --set <term> <meaning> | --delete <term>\n"
+               "       lilia jargon [--limit <n>] | --set <term> <meaning> | --delete <term> | --classify-scope [--limit <n>]\n"
                "       lilia retrieval [--query <text>]... [--labels <labels.json>] [--db <lilia.db>] [--config <path>]\n"
                "       lilia web-search <query> [--config <path>]\n"
                "       lilia stickers --db <copy.db> [--retag [--gifs] [--max-pixels <n>] [--prompt <sticker.md>] [--limit <n>]]\n"
@@ -490,6 +490,7 @@ Task<int> run_app(const Config &config) {
     learner.decision_config = config.decision;
     if (config.learning.enabled) responder.learner = &learner;
     learner.frequency_chats = config.chat.groups;
+    learner.active_chats = config.chat.groups;
     sticker::Collector collector(config.stickers, data_dir, *store, [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
     if (config.stickers.enabled) {
         if (!config.model.vision_model.empty()) {
@@ -504,6 +505,7 @@ Task<int> run_app(const Config &config) {
         responder.stickers = &collector;
     }
     retrieval::Retriever retriever(config.memory, *store);
+    retriever.spawn = [&tasks](Task<> task) { tasks.spawn(std::move(task)); };
     memory::Memory memory(config.memory, config.chat.name, config.chat.utc_offset_minutes, *store, retriever);
     if (config.memory.enabled) {
         responder.memory = &memory;
@@ -684,6 +686,8 @@ int main(int argc, char **argv) {
         } else if (arg == "--delete" && jargon && i + 1 < argc) {
             manage.action = "delete";
             manage.term = argv[++i];
+        } else if (arg == "--classify-scope" && jargon) {
+            manage.action = "classify-scope";
         } else {
             print_usage(stderr);
             return 2;
@@ -699,8 +703,10 @@ int main(int argc, char **argv) {
     }
 
     const auto path = config_path.value_or(default_config_path());
-    // Listing learned expressions reads the database only; no keys needed.
-    auto config = load_config(path, !(list_expressions || jargon || (sticker_tool && !stickers.retag && !stickers.learn_usage)) || review);
+    const bool classify_scope = jargon && manage.action == "classify-scope";
+    // Listing learned expressions/jargon reads the database only; no keys needed.
+    auto config = load_config(
+        path, !(list_expressions || (jargon && !classify_scope) || (sticker_tool && !stickers.retag && !stickers.learn_usage)) || review);
     if (config.has_error()) {
         log::error("{}: {}", path.string(), config.error().message());
         return 1;
@@ -715,7 +721,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     const auto database = std::filesystem::path(config->data_dir) / "lilia.db";
-    if (jargon) return manage_jargon(database, manage);
+    if (jargon && !classify_scope) return manage_jargon(database, manage);
     if (list_expressions && !manage.action.empty()) return manage_expressions(database, manage);
     if (list_expressions && !review) return print_expressions(database, limit);
 
@@ -723,7 +729,7 @@ int main(int argc, char **argv) {
     // fall through to it (a tool run with the live config would join the
     // groups and migrate the live database).
     const bool subcommand = argc > 1 && !std::string_view(argv[1]).starts_with('-');
-    const bool tool = replay || learn_log || learn_history || review || retrieval_check || web_query || sticker_tool;
+    const bool tool = replay || learn_log || learn_history || review || retrieval_check || web_query || sticker_tool || classify_scope;
     if (subcommand && !tool) {
         log::error("unhandled subcommand {}", argv[1]);
         return 2;
@@ -741,6 +747,7 @@ int main(int argc, char **argv) {
         replay_log          ? run_replay(*config, *replay_log, persona_path, habits_db, stickers_db, continue_at, !free_turn) :
         learn_log           ? run_learn(*config, *learn_log) :
         learn_history       ? run_learn_history(*config, history_groups, history_count) :
+        classify_scope      ? classify_jargon_scope(*config, manage.limit) :
         review              ? review_expressions(*config, apply, keep) :
         retrieval_check     ? run_retrieval(*config, database_path.value_or(database), queries, labels_path) :
         web_query           ? run_web_search(*config, *web_query) :

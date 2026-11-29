@@ -26,7 +26,8 @@ namespace {
 // 21: llm_calls.purpose. 22: hindsight feedback dropped (addressee_labels,
 // reply_effects, addressee_models, feedback_progress, planner_turns.hint).
 // 23: the unused stickers.heat and heat_time columns are dropped.
-constexpr int k_schema_version = 23;
+// 24: jargon.scope and active jargon / chat indexes.
+constexpr int k_schema_version = 24;
 /// Only the last released schema is migrated; older databases are rejected.
 constexpr int k_oldest_schema_version = 22;
 
@@ -120,8 +121,10 @@ CREATE TABLE IF NOT EXISTS jargon (
     complete INTEGER NOT NULL DEFAULT 0,
     created_by TEXT NOT NULL DEFAULT 'AI',
     first_seen INTEGER NOT NULL,
-    last_seen INTEGER NOT NULL
+    last_seen INTEGER NOT NULL,
+    scope TEXT NOT NULL DEFAULT ''
 );
+CREATE INDEX IF NOT EXISTS jargon_active ON jargon (is_jargon, count DESC, last_seen DESC);
 
 CREATE TABLE IF NOT EXISTS jargon_chats (
     jargon_id INTEGER NOT NULL,
@@ -130,6 +133,7 @@ CREATE TABLE IF NOT EXISTS jargon_chats (
     count INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (jargon_id, chat_type, chat_id)
 );
+CREATE INDEX IF NOT EXISTS jargon_chats_by_chat ON jargon_chats (chat_type, chat_id, jargon_id);
 
 CREATE TABLE IF NOT EXISTS jargon_evidence (
     id INTEGER PRIMARY KEY,
@@ -299,15 +303,28 @@ Result<Store> initialize(Result<Database> opened, bool file_backed) {
     }
     if (current > 0 && current < k_oldest_schema_version) {
         return lighter::outcome_error(Error::storage("database schema version " + std::to_string(current) +
-                                                     " is too old: this build reads schema 22 and migrates it to 23"));
+                                                     " is too old: this build reads schema 22+ and migrates it to 24"));
     }
 
     auto created = store.database.execute(k_schema);
     if (created.has_error()) return lighter::outcome_error(std::move(created).error());
     if (current == 22) {
-        // The only migration kept: 22 -> 23 removes the unused heat columns.
         auto altered = store.database.execute("ALTER TABLE stickers DROP COLUMN heat; ALTER TABLE stickers DROP COLUMN heat_time;");
         if (altered.has_error()) return lighter::outcome_error(std::move(altered).error());
+    }
+    if (current > 0 && current <= 23) {
+        auto has_scope = store.database.prepare("SELECT COUNT(*) FROM pragma_table_info('jargon') WHERE name = 'scope'");
+        if (has_scope.has_error()) return lighter::outcome_error(std::move(has_scope).error());
+        auto has_row = has_scope->step();
+        if (has_row.has_error()) return lighter::outcome_error(std::move(has_row).error());
+        if (*has_row && has_scope->column_int(0) == 0) {
+            auto migrated = store.database.execute(
+                "ALTER TABLE jargon ADD COLUMN scope TEXT NOT NULL DEFAULT ''; "
+                "UPDATE jargon SET scope = 'global' WHERE created_by = 'MANUAL'; "
+                "UPDATE jargon SET scope = 'global' WHERE is_jargon = 1 AND id IN "
+                "(SELECT jargon_id FROM jargon_chats WHERE chat_type = 'group' GROUP BY jargon_id HAVING COUNT(DISTINCT chat_id) >= 2);");
+            if (migrated.has_error()) return lighter::outcome_error(std::move(migrated).error());
+        }
     }
     // Backfill evidence boundaries for pre-existing corrected stickers (e.g. from an upgrade).
     auto backfill = store.database.execute("INSERT OR IGNORE INTO sticker_evidence_boundaries (sticker_id, evidence_id) "

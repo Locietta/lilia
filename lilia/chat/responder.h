@@ -8,6 +8,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -199,6 +200,21 @@ struct Responder {
     learn::Learner *learner = nullptr;
     /// The chats' pictures as the models are shown them, by content.
     PictureCache picture_cache;
+    struct ExpressionCache {
+        u64 version = 0;
+        std::vector<store::Expression> rows;
+        std::vector<std::string> texts;
+        std::vector<std::string> hashes;
+        std::vector<char32_t> kept_emoji;
+    };
+    struct JargonCache {
+        u64 version = 0;
+        std::vector<store::Jargon> terms;
+        std::vector<std::vector<store::ChatKey>> chats;
+        std::unordered_map<std::string, usize> by_norm_content;
+    };
+    ExpressionCache expression_cache;
+    JargonCache jargon_cache;
     std::mt19937 rng{std::random_device{}()};
 
     std::shared_ptr<onebot::Session> session;

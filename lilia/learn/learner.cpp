@@ -580,15 +580,46 @@ std::vector<Candidate> parse_jargon(const std::vector<provider::OutputItem> &ite
 }
 
 std::vector<Candidate> known_hits(const std::vector<Line> &lines, const std::vector<std::string> &terms) {
-    std::vector<Candidate> hits;
-    for (const auto &term : terms) {
+    if (lines.empty() || terms.empty()) return {};
+    std::unordered_map<char32_t, std::vector<usize>> by_first_cp;
+    std::vector<bool> ascii_term(terms.size(), false);
+    for (usize t = 0; t < terms.size(); ++t) {
+        const auto &term = terms[t];
         if (chat::count_code_points(term) < k_min_jargon_code_points || ordinary_jargon_word(term)) continue;
-        for (usize i = 0; i < lines.size(); ++i) {
-            if (!lines[i].self && occurs(lines[i].text, term)) {
-                hits.push_back({.content = term, .source = i});
-                break;
+        ascii_term[t] = is_ascii_word(term);
+        usize at = 0;
+        const auto first = next_char(term, at);
+        by_first_cp[first].push_back(t);
+    }
+    if (by_first_cp.empty()) return {};
+
+    std::vector<usize> first_line(terms.size(), lines.size());
+    for (usize i = 0; i < lines.size(); ++i) {
+        if (lines[i].self || lines[i].text.empty()) continue;
+        const std::string_view text = lines[i].text;
+        for (usize pos = 0; pos < text.size();) {
+            const usize start = pos;
+            const auto cp = next_char(text, pos);
+            const auto bucket = by_first_cp.find(cp);
+            if (bucket == by_first_cp.end()) continue;
+            const auto tail = text.substr(start);
+            for (const usize t : bucket->second) {
+                if (first_line[t] < lines.size()) continue;
+                const std::string_view term = terms[t];
+                if (!tail.starts_with(term)) continue;
+                if (ascii_term[t]) {
+                    const bool left = start == 0 || !is_alnum(text[start - 1]);
+                    const bool right = start + term.size() >= text.size() || !is_alnum(text[start + term.size()]);
+                    if (!left || !right) continue;
+                }
+                first_line[t] = i;
             }
         }
+    }
+
+    std::vector<Candidate> hits;
+    for (usize t = 0; t < terms.size(); ++t) {
+        if (first_line[t] < lines.size()) hits.push_back({.content = terms[t], .source = first_line[t]});
     }
     return hits;
 }
@@ -609,16 +640,23 @@ bool inference_due(i64 count, i64 last_inference_count) {
 
 namespace {
 
-provider::ToolDefinition meaning_tool() {
-    glz::generic schema;
-    std::ignore = glz::read_json(schema, R"({"type": "boolean"})");
+provider::ToolDefinition meaning_tool(bool with_scope) {
     provider::SchemaProperty no_info{.type = "boolean", .description = "信息不足、无法推断时为 true"};
+    std::map<std::string, provider::SchemaProperty> properties{
+        {"meaning", {.type = "string", .description = "详细含义说明；无法推断时可以为空"}},
+        {"no_info", std::move(no_info)},
+    };
+    if (with_scope) {
+        properties.emplace(
+            "scope",
+            provider::SchemaProperty{
+                .type = "string",
+                .description = R"(适用范围："global"（跨群通用网络梗、流行语、缩写或圈内术语）或 "group"（仅限本群或少数熟人的内部梗）)"});
+    }
     return {
         .name = "record_meaning",
         .description = "提交推断出的含义",
-        .input_schema = {.properties = {{"meaning", {.type = "string", .description = "详细含义说明；无法推断时可以为空"}},
-                                        {"no_info", std::move(no_info)}},
-                         .required = {"meaning", "no_info"}},
+        .input_schema = {.properties = std::move(properties), .required = {"meaning", "no_info"}},
     };
 }
 
@@ -638,21 +676,24 @@ LearnerRequest build_inference_request(std::string_view prompt, const store::Jar
                                      {"previous", previous ? "\n**上一次推断的含义（仅供参考）**\n" + term.meaning : ""},
                                      {"previous_instruction",
                                       previous ? "- 请参考上一次推断的含义，结合新的上下文信息，给出更准确或更新的推断结果。" : ""}}));
-    request.tools.push_back(meaning_tool());
+    request.tools.push_back(meaning_tool(true));
     return request;
 }
 
 LearnerRequest build_word_inference_request(std::string_view prompt, std::string_view content) {
     LearnerRequest request;
     provider::append_user(request.history, chat::fill_template(prompt, {{"content", content}}));
-    request.tools.push_back(meaning_tool());
+    request.tools.push_back(meaning_tool(false));
     return request;
 }
 
 std::optional<Meaning> parse_meaning(const std::vector<provider::OutputItem> &items) {
     const auto *input = tool_input(items, "record_meaning");
     if (!input) return std::nullopt;
-    Meaning meaning{.meaning = text_field(*input, "meaning"), .no_info = bool_field(*input, "no_info")};
+    const auto raw_scope = text_field(*input, "scope");
+    Meaning meaning{.meaning = text_field(*input, "meaning"),
+                    .no_info = bool_field(*input, "no_info"),
+                    .scope = raw_scope == "global" ? "global" : "group"};
     if (meaning.meaning.empty()) meaning.no_info = true;
     return meaning;
 }
@@ -694,13 +735,17 @@ std::string_view first_sentence(std::string_view meaning) {
 }
 
 std::vector<const store::Jargon *> jargon_matches(const std::vector<store::Jargon> &terms, const std::vector<store::StoredMessage> &log,
-                                                  const std::vector<store::FrequentTerm> &frequent, usize limit) {
-    // MaiBot's maisaka/jargon_context_matcher.py: each slang term is placed
-    // at the first of the others' messages it occurs in; slang that is also
-    // one of the chat's frequent terms ranks above all the rest.
+                                                  const std::vector<store::FrequentTerm> &frequent, usize limit, i64 first_new_row) {
+    // MaiBot's maisaka/jargon_context_matcher.py: each slang term is matched
+    // against others' messages, prioritizing newest / unseen messages and
+    // boosting terms that are also frequent in this chat.
     std::vector<std::string> texts;
+    std::vector<i64> row_ids;
     for (const auto &message : log) {
-        if (auto text = normalize_match_text(message.text); !message.from_self && !text.empty()) texts.push_back(std::move(text));
+        if (auto text = normalize_match_text(message.text); !message.from_self && !text.empty()) {
+            texts.push_back(std::move(text));
+            row_ids.push_back(message.row_id);
+        }
     }
     std::vector<std::pair<const store::Jargon *, std::string>> candidates;
     for (const auto &term : terms) {
@@ -713,11 +758,12 @@ std::vector<const store::Jargon *> jargon_matches(const std::vector<store::Jargo
     struct Match {
         const store::Jargon *term;
         double score;
-        usize first;
+        usize recent_index;
     };
     std::vector<Match> matches;
     std::unordered_set<std::string> matched;
-    for (usize index = 0; index < texts.size(); ++index) {
+    for (usize index = texts.size(); index-- > 0;) {
+        const double new_bonus = (first_new_row > 0 && row_ids[index] >= first_new_row) ? 100.0 : 0.0;
         for (const auto &[candidate, key] : candidates) {
             const auto &term = *candidate;
             if (matched.contains(key) || !occurs(texts[index], key)) continue;
@@ -727,15 +773,16 @@ std::vector<const store::Jargon *> jargon_matches(const std::vector<store::Jargo
                 bonus = 1000.0 + static_cast<double>(hit->second->occurrence_count) * 2.0;
                 if (hit->second->rank > 0) bonus += std::max(0.0, 100.0 - static_cast<double>(hit->second->rank));
             }
-            matches.push_back(
-                {.term = &term, .score = static_cast<double>(term.count) + bonus - static_cast<double>(index) * 0.01, .first = index});
+            matches.push_back({.term = &term,
+                               .score = static_cast<double>(term.count) + bonus + new_bonus + static_cast<double>(index) * 0.5,
+                               .recent_index = index});
             matched.insert(key);
         }
     }
     if (matches.empty()) return {};
     std::ranges::sort(matches, [](const Match &a, const Match &b) {
         if (a.score != b.score) return a.score > b.score;
-        if (a.first != b.first) return a.first < b.first;
+        if (a.recent_index != b.recent_index) return a.recent_index > b.recent_index;
         const auto la = chat::count_code_points(a.term->content);
         const auto lb = chat::count_code_points(b.term->content);
         if (la != lb) return la > lb;
@@ -783,13 +830,17 @@ void Learner::observe(const onebot::MessageEvent &message, i64 self_id) {
     if (text.empty()) return;
     auto &buffer = buffers[group];
     buffer.push_back({.sender = message.user_id, .text = std::move(text), .time = message.time});
+    const bool is_active = active_chats.empty() || std::ranges::contains(active_chats, group);
+    const usize batch_target =
+        std::max<usize>((is_active || config.lurk_batch_messages == 0) ? config.batch_messages : config.lurk_batch_messages, 2);
+    const i64 min_interval = is_active ? config.min_interval_seconds : config.lurk_min_interval_seconds;
     // A busy group waiting on the interval or a free slot: keep the newest lines.
-    const usize cap = std::max<usize>(config.batch_messages, 2) * 3;
+    const usize cap = batch_target * 3;
     if (buffer.size() > cap) buffer.erase(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(buffer.size() - cap));
     const auto others =
         static_cast<usize>(std::ranges::count_if(buffer, [](const Line &line) { return !line.self && has_text(line.text); }));
-    if (others < std::max<usize>(config.batch_messages, 2)) return;
-    if (now() - last_batch[group] < config.min_interval_seconds || running >= std::max<usize>(config.max_concurrent, 1)) return;
+    if (others < batch_target) return;
+    if (now() - last_batch[group] < min_interval || running >= std::max<usize>(config.max_concurrent, 1)) return;
     last_batch[group] = now();
     if (config.daily_token_budget > 0) {
         // Background work has its own budget, so busy groups cannot eat the chats'.
@@ -899,7 +950,11 @@ Task<std::vector<Learned>> Learner::learn(i64 group, std::vector<Line> lines) {
     }
     if (std::ranges::contains(frequency_chats, group)) count_frequent_terms(chat, lines);
     std::vector<Learned> stored;
-    const auto items = co_await run_call(this, group, build_learner_request(prompt, lines, name), "learning");
+    const bool expressions_visible =
+        active_chats.empty() || std::ranges::contains(active_chats, group) ||
+        std::ranges::any_of(active_chats, [&](i64 active) { return shares(config.expression_groups, active, group); });
+    const auto items =
+        expressions_visible ? co_await run_call(this, group, build_learner_request(prompt, lines, name), "learning") : std::nullopt;
     if (items) {
         usize ungrounded = 0;
         const auto extracted = parse_learned(*items, lines, names, &ungrounded);
@@ -952,27 +1007,38 @@ Task<> Learner::learn_jargon(i64 group, std::vector<Line> lines) {
     if (items) found = parse_jargon(*items, lines, names);
     // Known terms count even when the model misses them (MaiBot's cache hits);
     // confirmed ordinary words stop being counted.
-    std::vector<std::string> known;
-    if (auto terms = store.jargon_terms(); terms.has_value()) {
-        for (const auto &term : *terms) {
-            if (term.is_jargon != 0) known.push_back(term.content);
+    if (known_jargon_version != store.jargon_version) {
+        if (auto contents = store.active_jargon_contents(); contents.has_value()) {
+            known_jargon_cache = *std::move(contents);
+            known_jargon_version = store.jargon_version;
         }
     }
-    for (auto &hit : known_hits(lines, known)) {
+    for (auto &hit : known_hits(lines, known_jargon_cache)) {
         if (!std::ranges::contains(found, hit.content, &Candidate::content)) found.push_back(std::move(hit));
     }
     std::vector<store::Jargon> due;
     for (const auto &candidate : found) {
-        auto term =
-            store.add_jargon_hit(candidate.content, chat, evidence_snippet(lines, candidate.source, name), now(), config.jargon_evidence);
+        bool cross_group_check = false;
+        auto term = store.add_jargon_hit(candidate.content, chat, evidence_snippet(lines, candidate.source, name), now(),
+                                         config.jargon_evidence, &cross_group_check);
         if (term.has_error()) {
             log::error("cannot store jargon: {}", term.error().message());
             continue;
         }
-        if (term->created_by == "AI" && !term->complete && inference_due(term->count, term->last_inference_count)) due.push_back(*term);
+        if (term->created_by == "AI" && term->is_jargon != 0 &&
+            ((!term->complete && inference_due(term->count, term->last_inference_count)) || cross_group_check)) {
+            due.push_back(*term);
+        }
     }
     if (!found.empty()) log::info("jargon: {} term(s) seen in group {}, {} due for inference", found.size(), group, due.size());
     for (auto &term : due) co_await infer(std::move(term));
+    if (config.jargon_candidate_ttl_days > 0 && now() - last_jargon_prune >= 3600) {
+        last_jargon_prune = now();
+        const i64 cutoff = now() - config.jargon_candidate_ttl_days * 86'400;
+        if (auto pruned = store.prune_jargon_candidates(cutoff); pruned.has_value() && *pruned > 0) {
+            log::info("jargon: pruned {} stale low-count candidate(s)", *pruned);
+        }
+    }
 }
 
 Task<> Learner::infer(store::Jargon term) {
@@ -987,6 +1053,13 @@ Task<> Learner::infer(store::Jargon term) {
         // Not enough to go on yet; wait for the next threshold.
         std::ignore = store.set_jargon_inference(term.id, term.meaning, term.is_jargon, term.count, complete);
         log::info("jargon: not enough context for \"{}\" yet", term.content);
+        co_return;
+    }
+    // Already confirmed slang (e.g. refining at 8/25/100 or cross-group scope check):
+    // update meaning and scope directly without repeating word/compare calls.
+    if (term.is_jargon == 1) {
+        std::ignore = store.set_jargon_inference(term.id, first->meaning, 1, term.count, complete, first->scope);
+        log::info("jargon: \"{}\" updated ({} sightings, {}): {}", term.content, term.count, first->scope, first->meaning);
         co_return;
     }
     const auto word_items = co_await run_call(this, 0, build_word_inference_request(word_prompt, term.content), "jargon_word_inference");
@@ -1010,9 +1083,10 @@ Task<> Learner::infer(store::Jargon term) {
     }
     // Meaning the same without context means it is an ordinary word.
     const bool jargon = !*similar;
-    std::ignore = store.set_jargon_inference(term.id, jargon ? first->meaning : term.meaning, jargon ? 1 : 0, term.count, complete);
-    log::info("jargon: \"{}\" is {} ({} sightings){}", term.content, jargon ? "slang" : "an ordinary word", term.count,
-              jargon ? ": " + first->meaning : "");
+    std::ignore = store.set_jargon_inference(term.id, jargon ? first->meaning : term.meaning, jargon ? 1 : 0, term.count, complete,
+                                             jargon ? first->scope : std::string_view());
+    log::info("jargon: \"{}\" is {} ({} sightings{}){}", term.content, jargon ? "slang" : "an ordinary word", term.count,
+              jargon ? ", " + first->scope : "", jargon ? ": " + first->meaning : "");
 }
 
 } // namespace lilia::learn

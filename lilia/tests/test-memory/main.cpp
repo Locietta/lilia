@@ -330,7 +330,12 @@ Task<> test_fact_privacy() {
         {.person_id = self_id, .fact = "TA喜欢打MC", .quote = "q", .chat = self_group, .time = 490},
         {.person_id = self_id, .fact = "TA养了一只猫", .quote = "q", .chat = self_group, .time = 480},
     };
-    for (const auto &fact : self_facts) require(db->add_fact(fact).has_value(), "add a self fact");
+    std::vector<std::string> self_fact_texts;
+    for (const auto &fact : self_facts) {
+        require(db->add_fact(fact).has_value(), "add a self fact");
+        self_fact_texts.push_back(fact.fact);
+    }
+    require(co_await retriever.backfill(std::move(self_fact_texts)) == 0, "backfill seeded self facts");
 
     require(memory.visible_fact_count(self_id, self_group) == 6 && memory.visible_fact_count(self_id, self_private_a) == 7 &&
                 memory.visible_fact_count(self_id, self_private_b) == 7 && memory.visible_fact_count(9999, self_group) == 0,
@@ -466,6 +471,9 @@ Task<> test_memory() {
                                      .kind = std::string(store::k_window_summary)})
                         .has_value(),
                     "add a newer window summary");
+        require(co_await retriever.backfill({has_cue ? "芒果的完整摘要不会放进提示" : prefix + "后面的摘要",
+                                             has_cue ? prefix + "后面的线索" : "", "第二条", "闲聊"}) == 0,
+                "backfill seeded cue summaries");
         const std::vector<store::StoredMessage> cue_recent{{.chat = cue_chat, .sender_name = "甲", .text = "芒果", .row_id = 5}};
         const auto cue = co_await memory.recall(cue_chat, cue_recent);
         require(cue && cue->cue == prefix, "recall truncates the first cue or summary at 20 code points");
@@ -518,6 +526,8 @@ Task<> test_memory() {
     require(db->add_fact({.person_id = 8, .fact = "TA是程序员", .quote = "程序员", .chat = group_chat, .time = 30}).has_value(), "fact 3");
     require(db->add_fact({.person_id = 8, .fact = "TA经常熬夜", .quote = "熬夜", .chat = group_chat, .time = 40}).has_value(), "fact 4");
     require(db->add_fact({.person_id = 8, .fact = "TA爱喝可乐", .quote = "可乐", .chat = group_chat, .time = 50}).has_value(), "fact 5");
+    require(co_await retriever.backfill({"TA喜欢玩MC", "TA养了一只猫", "TA是程序员", "TA经常熬夜", "TA爱喝可乐"}) == 0,
+            "backfill seeded person facts");
 
     const auto notes_mc = co_await memory.person_notes(8, group_chat, "MC", 4);
     require(notes_mc.contains("喜欢玩MC") && notes_mc.contains("爱喝可乐") && notes_mc.contains("经常熬夜") &&

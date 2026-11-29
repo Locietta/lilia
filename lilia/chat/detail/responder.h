@@ -93,12 +93,17 @@ struct Delivered {
     bool held_back = false;
 };
 
-/// Jargon terms visible to `chat`, filtered by sharing groups and frequent terms.
-std::vector<store::Jargon> visible_jargon_terms(Responder *r, const store::ChatKey &chat);
+/// Jargon terms visible to `chat`, filtered by scope, sharing groups and frequent terms.
+std::vector<store::Jargon> visible_jargon_terms(Responder *r, const store::ChatKey &chat,
+                                                const std::vector<store::FrequentTerm> *frequent = nullptr);
 
-/// Finds learned expressions fitting `situation` and marks them touched;
-/// empty when none found or learning is off.
-lighter::Task<std::vector<std::string>> find_expressions_for(Responder *r, store::ChatKey chat, std::string situation, usize count = 8);
+/// Looks up one active slang term visible to `chat` in O(1) via the cached index.
+std::optional<store::Jargon> lookup_jargon_term(Responder *r, const store::ChatKey &chat, std::string_view term_query);
+
+/// Finds learned expressions fitting `situation` (`dense_query` overrides the
+/// embedding query when given, e.g. for "none"-mode sharing); empty when none found or learning is off.
+lighter::Task<std::vector<std::string>> find_expressions_for(Responder *r, store::ChatKey chat, std::string situation, usize count = 8,
+                                                             std::string dense_query = {});
 
 std::string_view voice_rules();
 

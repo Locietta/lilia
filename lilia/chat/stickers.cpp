@@ -33,8 +33,8 @@ Task<std::vector<store::Sticker>> find_stickers(Responder *r, std::string feelin
     for (const auto &sticker : *pool) {
         documents.push_back({.id = sticker.id, .texts = sticker::embedding_inputs(sticker), .lexical = sticker::lexical_text(sticker)});
     }
-    const auto matches =
-        co_await r->memory->retriever.search(retrieval::k_sticker_task, std::move(feeling), documents, {.top_k = count, .lexical = true});
+    const auto matches = co_await r->memory->retriever.search(retrieval::k_sticker_task, std::move(feeling), documents,
+                                                              {.top_k = count, .lexical = true, .embed_missing = false});
     std::vector<store::Sticker> found;
     for (const auto &match : matches) found.push_back((*pool)[match.index]);
     co_return found;

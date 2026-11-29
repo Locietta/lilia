@@ -129,7 +129,8 @@ Task<std::string> Memory::self_notes(i64 self_id, store::ChatKey chat, std::stri
     if (facts->size() > picked.size()) {
         std::vector<retrieval::Document> documents;
         for (const auto &fact : *facts) documents.push_back({.id = fact.id, .texts = {fact.fact}});
-        const auto matches = co_await retriever.search(retrieval::k_self_task, std::move(context), documents, {.top_k = limit});
+        const auto matches =
+            co_await retriever.search(retrieval::k_self_task, std::move(context), documents, {.top_k = limit, .embed_missing = false});
         for (const auto &match : matches) {
             if (!std::ranges::contains(picked, match.index)) picked.push_back(match.index);
         }
@@ -169,7 +170,8 @@ Task<std::string> Memory::person_notes(i64 person_id, store::ChatKey chat, std::
     std::vector<retrieval::Document> documents;
     documents.reserve(facts->size());
     for (const auto &fact : *facts) documents.push_back({.id = fact.id, .texts = {fact.fact}});
-    const auto matches = co_await retriever.search(retrieval::k_self_task, std::move(context), documents, {.top_k = limit});
+    const auto matches =
+        co_await retriever.search(retrieval::k_self_task, std::move(context), documents, {.top_k = limit, .embed_missing = false});
     for (const auto &match : matches) {
         if (picked.size() >= limit) break;
         if (!std::ranges::contains(picked, match.index)) picked.push_back(match.index);

@@ -13,4 +13,4 @@
 
 {previous_instruction}
 
-调用 record_meaning 提交。meaning 用一两句话说清它在这个群里是什么意思、什么时候用，五十字以内。
+调用 record_meaning 提交。meaning 用一两句话说清它在这个群里是什么意思、什么时候用，五十字以内；scope 标明适用范围：通用网络梗、流行语、缩写或圈内跨群术语填 "global"，仅限本群或少数熟人的内部梗、特定群友外号或群内事件代称填 "group"。

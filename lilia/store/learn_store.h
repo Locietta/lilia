@@ -38,8 +38,9 @@ struct ExpressionReview {
 };
 
 /// A slang term (MaiBot's jargon). `is_jargon`: -1 unknown yet, 0 ordinary
-/// word, 1 jargon. Meanings are inferred at count thresholds; MANUAL entries
-/// are never touched by inference.
+/// word, 1 jargon. `scope`: "" legacy unclassified, "global" cross-group
+/// slang, "group" local inside joke. Meanings are inferred at count
+/// thresholds; MANUAL entries are never touched by inference.
 struct Jargon {
     i64 id = 0;
     std::string content;
@@ -51,6 +52,14 @@ struct Jargon {
     std::string created_by = "AI";
     i64 first_seen = 0;
     i64 last_seen = 0;
+    std::string scope;
+};
+
+/// Active slang terms (`is_jargon = 1` with non-empty meaning) and the chats
+/// each was observed in, loaded in two bulk queries.
+struct ActiveJargonData {
+    std::vector<Jargon> terms;
+    std::vector<std::vector<ChatKey>> chats;
 };
 
 /// Context where a slang term was seen: the line and three on each side,

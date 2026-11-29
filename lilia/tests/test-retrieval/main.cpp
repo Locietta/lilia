@@ -14,6 +14,7 @@
 #include <lighter/async/io/loop.h>
 #include <lighter/async/runtime/task_group.h>
 #include <lighter/async/runtime/timeout.h>
+#include <lighter/async/runtime/when.h>
 
 #include <lilia/retrieval/lexical.h>
 #include <lilia/retrieval/retriever.h>
@@ -384,6 +385,56 @@ Task<> test_instruction_none() {
     require(service.requests == 1, "different tasks with the same query text share the cached vector in none mode");
 }
 
+Task<> test_embed_missing_and_singleflight() {
+    auto db = store::Store::open_memory();
+    require(db.has_value(), "open");
+    FakeService service;
+    const MemoryConfig config{.embedding_model = "fake", .instruction_mode = "none"};
+    retrieval::Retriever retriever(config, *db);
+    retriever.backend = service.backend();
+
+    // 1. embed_missing = false never calls backend for uncached docs, but uses cached docs.
+    require(co_await retriever.backfill({"芒果很甜"}) == 0, "backfill one doc");
+    const usize req_after_backfill = service.requests;
+    const std::vector<retrieval::Document> docs{
+        {.id = 1, .texts = {"芒果很甜"}, .hashes = {retrieval::text_hash("芒果很甜")}},
+        {.id = 2, .texts = {"未缓存文档"}, .hashes = {retrieval::text_hash("未缓存文档")}},
+    };
+    auto matches = co_await retriever.search("task", "芒果", docs, {.top_k = 2, .min_similarity = 0.5, .embed_missing = false});
+    require(matches.size() == 1 && docs[matches[0].index].id == 1 && service.requests == req_after_backfill + 1,
+            "embed_missing=false embeds query only and never backfills missing docs");
+
+    // 2. Concurrent identical queries coalesce into 1 backend request; timeout of leader wakes waiter cleanly.
+    lighter::Event gate;
+    usize gate_calls = 0;
+    retriever.backend = [&](std::vector<std::string> texts, std::string) -> Task<Result<std::vector<retrieval::Vector>>> {
+        ++gate_calls;
+        co_await gate.wait();
+        co_return std::vector<retrieval::Vector>(texts.size(), retrieval::Vector{1, 0});
+    };
+    const auto q1 = [&]() -> Task<std::optional<retrieval::Vector>> { co_return co_await retriever.query("t1", "并发查询"); };
+    const auto q2 = [&]() -> Task<std::optional<retrieval::Vector>> {
+        gate.set();
+        co_return co_await retriever.query("t2", "并发查询");
+    };
+    auto [r1, r2] = co_await lighter::when_all(q1(), q2());
+    require(gate_calls == 1 && r1.has_value() && r2.has_value(),
+            "concurrent identical none-mode queries coalesce into one backend request");
+
+    lighter::Event never_set;
+    retriever.backend = [&](std::vector<std::string>, std::string) -> Task<Result<std::vector<retrieval::Vector>>> {
+        co_await never_set.wait();
+        co_return std::vector<retrieval::Vector>{};
+    };
+    const auto leader = [&]() -> Task<std::optional<retrieval::Vector>> {
+        auto timed = co_await lighter::with_timeout(retriever.query("t", "超时查询"), std::chrono::milliseconds(10));
+        co_return timed ? *timed : std::nullopt;
+    };
+    const auto waiter = [&]() -> Task<std::optional<retrieval::Vector>> { co_return co_await retriever.query("t", "超时查询"); };
+    auto [tl, tw] = co_await lighter::when_all(leader(), waiter());
+    require(!tl.has_value() && !tw.has_value(), "cancelling the leader via timeout wakes waiting coroutine cleanly");
+}
+
 } // namespace
 
 int main() {
@@ -391,7 +442,8 @@ int main() {
         test_vectors_and_text();
         test_lexical();
         test_fusion();
-        for (auto *test : {&test_cache, &test_search, &test_instruction_field, &test_instruction_none, &test_http_embeddings}) {
+        for (auto *test : {&test_cache, &test_search, &test_instruction_field, &test_instruction_none, &test_http_embeddings,
+                           &test_embed_missing_and_singleflight}) {
             lighter::EventLoop loop;
             auto task = test();
             loop.schedule(task);

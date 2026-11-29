@@ -234,6 +234,13 @@ std::string Memory::earlier(const store::ChatKey &chat, usize count) {
     return text;
 }
 
+std::string recent_recall_query(const std::vector<store::StoredMessage> &log, std::string_view self_name, usize recall_messages) {
+    if (log.empty() || recall_messages == 0) return {};
+    const std::vector<store::StoredMessage> recent(log.end() - static_cast<std::ptrdiff_t>(std::min(log.size(), recall_messages)),
+                                                   log.end());
+    return embed_text(recent, self_name);
+}
+
 Task<std::optional<RecallCue>> Memory::recall(store::ChatKey chat, std::vector<store::StoredMessage> log) {
     if (log.empty() || config.recall_messages == 0) co_return std::nullopt;
     // MaiBot's mid-term recall: among the window summaries that scrolled out
@@ -244,13 +251,11 @@ Task<std::optional<RecallCue>> Memory::recall(store::ChatKey chat, std::vector<s
     summaries.resize(summaries.size() > k_earlier_summaries ? summaries.size() - k_earlier_summaries : 0);
     if (summaries.empty()) co_return std::nullopt;
 
-    const std::vector<store::StoredMessage> recent(log.end() - static_cast<std::ptrdiff_t>(std::min(log.size(), config.recall_messages)),
-                                                   log.end());
     std::vector<retrieval::Document> documents;
     for (const auto &summary : summaries) documents.push_back({.id = summary.id, .texts = summary_texts(summary)});
     // The summary whose best cue matches the chat.
-    const auto matches = co_await retriever.search(retrieval::k_recall_task, embed_text(recent, self_name), documents,
-                                                   {.top_k = 1, .min_similarity = config.recall_score});
+    const auto matches = co_await retriever.search(retrieval::k_recall_task, recent_recall_query(log, self_name, config.recall_messages),
+                                                   documents, {.top_k = 1, .min_similarity = config.recall_score, .embed_missing = false});
     if (matches.empty()) co_return std::nullopt;
     const auto &best = summaries[matches.front().index];
     log::info("memory: recalled a summary of {}:{} ({:.2f})", chat.type, chat.id, matches.front().similarity.value_or(0));

@@ -59,6 +59,7 @@ struct Candidate {
 struct Meaning {
     std::string meaning;
     bool no_info = false;
+    std::string scope = "group"; ///< "global" or "group"
 };
 
 struct LearnerRequest {
@@ -168,9 +169,10 @@ std::vector<std::string> embedded_texts(store::Store &store);
 std::string_view first_sentence(std::string_view meaning);
 
 /// Slang (is_jargon, with a meaning) that occurs in others' messages of `log`,
-/// ranked as MaiBot does: by count and frequent-term boost, at most `limit`.
+/// ranked as MaiBot does: by count and frequent-term boost, prioritising
+/// recent and newly arrived messages (`row_id >= first_new_row`), at most `limit`.
 std::vector<const store::Jargon *> jargon_matches(const std::vector<store::Jargon> &terms, const std::vector<store::StoredMessage> &log,
-                                                  const std::vector<store::FrequentTerm> &frequent, usize limit);
+                                                  const std::vector<store::FrequentTerm> &frequent, usize limit, i64 first_new_row = 0);
 
 /// Text and fixed image/face placeholders, trimmed; mentions and replies omitted.
 /// Empty for commands, overlong messages or messages without supported segments.
@@ -228,9 +230,16 @@ struct Learner {
     /// Chats whose high-frequency terms are kept: the ones she talks in, the
     /// only place they are used (the jargon reference).
     std::vector<i64> frequency_chats;
+    /// Active chats Lilia replies in; empty treats all groups uniformly.
+    /// Groups outside `active_chats` skip unshared expression extraction and
+    /// use `lurk_batch_messages` / `lurk_min_interval_seconds`.
+    std::vector<i64> active_chats;
     std::map<i64, std::vector<Line>> buffers;
     std::map<i64, i64> last_batch;
     usize running = 0;
+    u64 known_jargon_version = 0;
+    std::vector<std::string> known_jargon_cache;
+    i64 last_jargon_prune = 0;
 };
 
 } // namespace lilia::learn

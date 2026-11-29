@@ -280,10 +280,10 @@ void test_jargon() {
     require(infer_text.find("T0|【对话片段 1】\n群友1: 这卡太T0了") == 0 && infer_text.find("上一次推断的含义") != std::string::npos &&
                 infer_text.find("|莉莉娅") != std::string::npos,
             "inference sees the evidence and the previous meaning");
-    auto meaning = learn::parse_meaning({tool_call("record_meaning", R"({"meaning": "强度第一档", "no_info": false})")});
-    require(meaning && meaning->meaning == "强度第一档" && !meaning->no_info, "meaning");
+    auto meaning = learn::parse_meaning({tool_call("record_meaning", R"({"meaning": "强度第一档", "no_info": false, "scope": "global"})")});
+    require(meaning && meaning->meaning == "强度第一档" && !meaning->no_info && meaning->scope == "global", "meaning with global scope");
     meaning = learn::parse_meaning({tool_call("record_meaning", R"({"meaning": "", "no_info": false})")});
-    require(meaning && meaning->no_info, "an empty meaning is no information");
+    require(meaning && meaning->no_info && meaning->scope == "group", "an empty meaning is no information and defaults scope to group");
     require(learn::parse_similar({tool_call("record_comparison", R"({"is_similar": true, "reason": "一样"})")}) == true &&
                 !learn::parse_similar({}),
             "comparison");
@@ -302,6 +302,19 @@ void test_jargon() {
     const auto matched_boosted = learn::jargon_matches(terms, log, {{.term = "t0", .occurrence_count = 3, .rank = 1}}, 10);
     require(matched_boosted.size() == 2 && matched_boosted[0]->content == "T0" && matched_boosted[1]->content == "xswl",
             "frequent term boost in jargon_matches");
+
+    // Recent / newly arrived messages win over stale higher-count messages at window top.
+    const std::vector<store::Jargon> recency_terms{
+        {.content = "OLD", .meaning = "旧词", .is_jargon = 1, .count = 20},
+        {.content = "NEW", .meaning = "新词", .is_jargon = 1, .count = 5},
+    };
+    const std::vector<store::StoredMessage> recency_log{
+        {.text = "OLD", .row_id = 1},
+        {.text = "NEW", .row_id = 2},
+    };
+    const auto recency_matched = learn::jargon_matches(recency_terms, recency_log, {}, 1, 2);
+    require(recency_matched.size() == 1 && recency_matched[0]->content == "NEW",
+            "jargon_matches prioritizes terms in newly arrived messages (first_new_row)");
 
     // ordinary_jargon_word: dictionary frequency >= 500 or all digits/punct/spaces
     require(learn::ordinary_jargon_word("系统"), "系统 is ordinary word");
@@ -589,6 +602,40 @@ lighter::Task<> test_decision_review_and_jargon() {
     const auto fallback_rev = co_await learner.review(1, items, ctx);
     require(fallback_rev && fallback_rev->empty() && gen_state->requests.size() == 3,
             "review falls back to generative on decision failure");
+
+    // 3. Re-inferring confirmed slang (is_jargon == 1) skips word_inference + compare (1 call, not 3),
+    // and unshared lurk groups skip expression extraction while throttling batches.
+    gen_state->requests.clear();
+    dec_state->requests.clear();
+    gen_calls = 0;
+    gen_state->answer = [&](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        ++gen_calls;
+        if (gen_calls == 1) return std::vector{tool_call("record_meaning", R"({"meaning":"更新含义","no_info":false,"scope":"global"})")};
+        return std::vector{tool_call("record_jargon", R"({"items":[]})")};
+    };
+    auto confirmed = *db->jargon_by_content("黑话词");
+    co_await learner.infer(*confirmed);
+    auto updated_term = *db->jargon_by_content("黑话词");
+    require(gen_calls == 1 && dec_state->requests.empty() && updated_term->scope == "global" && updated_term->meaning == "更新含义",
+            "re-inference of confirmed slang uses 1 call and updates scope");
+
+    LearningConfig lurk_cfg{.enabled = true,
+                            .batch_messages = 2,
+                            .min_interval_seconds = 0,
+                            .expression_groups = {{100}},
+                            .jargon = true,
+                            .lurk_batch_messages = 4,
+                            .lurk_min_interval_seconds = 300};
+    usize spawned = 0;
+    learn::Learner lurk_learner(lurk_cfg, "莉莉娅", {"lilia"}, *db, test::fake_provider(gen_state), [&](lighter::Task<>) { ++spawned; });
+    lurk_learner.active_chats = {100};
+    for (int i = 1; i <= 3; ++i) {
+        lurk_learner.observe({.message_id = i, .user_id = 7, .group_id = 999, .message = {onebot::text_segment("msg")}}, 1);
+    }
+    require(spawned == 0, "lurk group throttled at lurk_batch_messages=4");
+    gen_state->requests.clear();
+    co_await lurk_learner.learn(999, {{.sender = 7, .text = "测试"}});
+    require(gen_state->requests.size() == 1, "unshared lurk group skips expression learning and runs jargon only");
 }
 
 } // namespace

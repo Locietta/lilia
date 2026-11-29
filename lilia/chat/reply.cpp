@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <limits>
+#include <unordered_set>
 #include <utility>
 
 #include <lighter/async/io/watcher.h>
@@ -30,32 +31,95 @@ constexpr usize k_fallback_draw = 5;
 constexpr usize k_min_repeated = 10;
 constexpr double k_mmr_lambda = 0.85;
 
+void ensure_expression_cache(Responder *r) {
+    if (r->expression_cache.version == r->store.expression_version) return;
+    auto rows = r->store.expressions(0);
+    if (rows.has_error()) return;
+    Responder::ExpressionCache next;
+    next.version = r->store.expression_version;
+    next.rows = *std::move(rows);
+    next.texts.reserve(next.rows.size());
+    next.hashes.reserve(next.rows.size());
+    std::vector<std::string> styles;
+    styles.reserve(next.rows.size());
+    for (const auto &row : next.rows) {
+        auto text = learn::expression_text(row.situation, row.style);
+        next.hashes.push_back(retrieval::text_hash(text));
+        next.texts.push_back(std::move(text));
+        styles.push_back(row.style);
+    }
+    next.kept_emoji = emoji_in(styles);
+    r->expression_cache = std::move(next);
+}
+
+void ensure_jargon_cache(Responder *r) {
+    if (r->jargon_cache.version == r->store.jargon_version) return;
+    auto active = r->store.active_jargon();
+    if (active.has_error()) return;
+    Responder::JargonCache next;
+    next.version = r->store.jargon_version;
+    next.terms = std::move(active->terms);
+    next.chats = std::move(active->chats);
+    next.by_norm_content.reserve(next.terms.size());
+    for (usize i = 0; i < next.terms.size(); ++i) {
+        if (auto norm = learn::normalize_match_text(next.terms[i].content); !norm.empty())
+            next.by_norm_content.try_emplace(std::move(norm), i);
+    }
+    r->jargon_cache = std::move(next);
+}
+
+bool jargon_visible_in(const Responder *r, const store::ChatKey &chat, usize index, const std::unordered_set<std::string> *frequent_norms) {
+    const auto &term = r->jargon_cache.terms[index];
+    if (term.created_by == "MANUAL" || term.scope == "global") return true;
+    if (frequent_norms) {
+        if (const auto norm = learn::normalize_match_text(term.content); !norm.empty() && frequent_norms->contains(norm)) return true;
+    }
+    const auto &chats = r->jargon_cache.chats[index];
+    const auto &groups = r->config.learning.jargon_groups;
+    return std::ranges::any_of(chats, [&](const store::ChatKey &jc) {
+        if (jc == chat) return true;
+        return !groups.empty() && chat.type == "group" && jc.type == "group" && learn::shares(groups, chat.id, jc.id);
+    });
+}
+
 /// The learned expressions `chat` may use, retrieved against `query` by
 /// embedding (MMR for variety, at most `top_k`), or a relevance-filtered weighted sample without
 /// embeddings; empty when no visible patterns match.
-Task<std::vector<store::Expression>> expression_candidates(Responder *r, store::ChatKey chat, std::string query, usize top_k) {
+Task<std::vector<store::Expression>> expression_candidates(Responder *r, store::ChatKey chat, std::string query, usize top_k,
+                                                           std::string dense_query) {
     const auto &learning = r->config.learning;
     if (!learning.enabled) co_return std::vector<store::Expression>{};
-    auto rows = r->store.expressions(0);
-    if (rows.has_error()) co_return std::vector<store::Expression>{};
-    std::erase_if(*rows, [&](const store::Expression &row) {
-        if (learning.checked_only && !row.checked) return true;
-        return !learn::shares(learning.expression_groups, chat.id, row.chat.id);
-    });
-    if (rows->empty()) co_return std::vector<store::Expression>{};
+    ensure_expression_cache(r);
+    std::vector<usize> visible;
+    visible.reserve(r->expression_cache.rows.size());
+    for (usize i = 0; i < r->expression_cache.rows.size(); ++i) {
+        const auto &row = r->expression_cache.rows[i];
+        if (learning.checked_only && !row.checked) continue;
+        if (learn::shares(learning.expression_groups, chat.id, row.chat.id)) visible.push_back(i);
+    }
+    if (visible.empty()) co_return std::vector<store::Expression>{};
 
     std::vector<store::Expression> candidates;
     if (r->memory) {
         // MaiBot's expression retrieval: by meaning, MMR for variety.
         std::vector<retrieval::Document> documents;
-        for (const auto &row : *rows) documents.push_back({.id = row.id, .texts = {learn::expression_text(row.situation, row.style)}});
-        const auto matches = co_await r->memory->retriever.search(retrieval::k_expression_task, query, documents,
-                                                                  {.top_k = top_k, .min_similarity = 0.35, .mmr_lambda = k_mmr_lambda});
-        for (const auto &match : matches) candidates.push_back((*rows)[match.index]);
+        documents.reserve(visible.size());
+        for (const usize idx : visible) {
+            documents.push_back({.id = r->expression_cache.rows[idx].id,
+                                 .texts = {r->expression_cache.texts[idx]},
+                                 .hashes = {r->expression_cache.hashes[idx]}});
+        }
+        const auto matches = co_await r->memory->retriever.search(
+            retrieval::k_expression_task, dense_query.empty() ? query : std::move(dense_query), documents,
+            {.top_k = top_k, .min_similarity = 0.35, .mmr_lambda = k_mmr_lambda, .embed_missing = false});
+        for (const auto &match : matches) candidates.push_back(r->expression_cache.rows[visible[match.index]]);
     }
     if (candidates.empty()) {
+        std::vector<store::Expression> rows;
+        rows.reserve(visible.size());
+        for (const usize idx : visible) rows.push_back(r->expression_cache.rows[idx]);
         const auto query_terms = learn::meaningful_terms(query);
-        std::erase_if(*rows, [&](const store::Expression &row) {
+        std::erase_if(rows, [&](const store::Expression &row) {
             // Media placeholders are stop words for term counting, but remain
             // meaningful scene cues when no embedding match is available.
             if ((query.contains("[图片") || query.contains("[表情")) && (row.situation.contains("图片") || row.situation.contains("发图") ||
@@ -69,7 +133,7 @@ Task<std::vector<store::Expression>> expression_candidates(Responder *r, store::
                 return std::ranges::any_of(row_terms, [&](const auto &r) { return norm_q == learn::normalize_match_text(r); });
             });
         });
-        candidates = sample_fallback(*std::move(rows), r->rng);
+        candidates = sample_fallback(std::move(rows), r->rng);
     }
     if (candidates.size() > top_k) candidates.resize(top_k);
     co_return candidates;
@@ -79,31 +143,51 @@ Task<std::vector<store::Expression>> expression_candidates(Responder *r, store::
 
 namespace detail {
 
-std::vector<store::Jargon> visible_jargon_terms(Responder *r, const store::ChatKey &chat) {
+std::vector<store::Jargon> visible_jargon_terms(Responder *r, const store::ChatKey &chat,
+                                                const std::vector<store::FrequentTerm> *frequent) {
     if (!r->config.learning.enabled || !r->config.learning.jargon) return {};
-    auto terms = r->store.jargon_terms();
-    if (terms.has_error()) return {};
-    auto frequent = r->store.frequent_terms(chat);
-    if (!r->config.learning.jargon_groups.empty()) {
-        std::erase_if(*terms, [&](const store::Jargon &term) {
-            if (term.created_by == "MANUAL") return false;
-            if (frequent.has_value()) {
-                const auto norm_term = learn::normalize_match_text(term.content);
-                if (std::ranges::any_of(*frequent,
-                                        [&](const store::FrequentTerm &ft) { return learn::normalize_match_text(ft.term) == norm_term; })) {
-                    return false;
-                }
-            }
-            auto chats = r->store.jargon_chats(term.id);
-            return chats.has_value() &&
-                   std::ranges::none_of(*chats, [&](i64 id) { return learn::shares(r->config.learning.jargon_groups, chat.id, id); });
-        });
+    ensure_jargon_cache(r);
+    if (r->jargon_cache.terms.empty()) return {};
+    std::optional<std::vector<store::FrequentTerm>> loaded_frequent;
+    if (!frequent) {
+        if (auto ft = r->store.frequent_terms(chat); ft.has_value()) loaded_frequent = *std::move(ft);
+        frequent = loaded_frequent ? &*loaded_frequent : nullptr;
     }
-    return std::move(*terms);
+    std::unordered_set<std::string> frequent_norms;
+    if (frequent) {
+        frequent_norms.reserve(frequent->size());
+        for (const auto &ft : *frequent) frequent_norms.insert(learn::normalize_match_text(ft.term));
+    }
+    std::vector<store::Jargon> out;
+    out.reserve(r->jargon_cache.terms.size());
+    for (usize i = 0; i < r->jargon_cache.terms.size(); ++i) {
+        if (jargon_visible_in(r, chat, i, frequent ? &frequent_norms : nullptr)) out.push_back(r->jargon_cache.terms[i]);
+    }
+    return out;
 }
 
-Task<std::vector<std::string>> find_expressions_for(Responder *r, store::ChatKey chat, std::string situation, usize count) {
-    const auto candidates = co_await expression_candidates(r, chat, std::move(situation), count);
+std::optional<store::Jargon> lookup_jargon_term(Responder *r, const store::ChatKey &chat, std::string_view term_query) {
+    if (!r->config.learning.enabled || !r->config.learning.jargon) return std::nullopt;
+    ensure_jargon_cache(r);
+    const auto key = learn::normalize_match_text(term_query);
+    if (key.empty()) return std::nullopt;
+    const auto found = r->jargon_cache.by_norm_content.find(key);
+    if (found == r->jargon_cache.by_norm_content.end()) return std::nullopt;
+    const usize idx = found->second;
+    const auto &term = r->jargon_cache.terms[idx];
+    if (term.created_by != "MANUAL" && learn::ordinary_jargon_word(term.content)) return std::nullopt;
+    if (jargon_visible_in(r, chat, idx, nullptr)) return term;
+    if (auto frequent = r->store.frequent_terms(chat); frequent.has_value()) {
+        const bool is_freq =
+            std::ranges::any_of(*frequent, [&](const store::FrequentTerm &ft) { return learn::normalize_match_text(ft.term) == key; });
+        if (is_freq) return term;
+    }
+    return std::nullopt;
+}
+
+Task<std::vector<std::string>> find_expressions_for(Responder *r, store::ChatKey chat, std::string situation, usize count,
+                                                    std::string dense_query) {
+    const auto candidates = co_await expression_candidates(r, chat, std::move(situation), count, std::move(dense_query));
     std::vector<std::string> out;
     out.reserve(candidates.size());
     bool has_behaviour = false;
@@ -132,13 +216,13 @@ Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vecto
         plan.style = ReplyStyle::SHORT;
     }
     // Emoji go unless people use them (they show up in learned expressions).
-    auto styles = r->store.expression_styles();
+    ensure_expression_cache(r);
     const ReplyLimits limits{
         .max_bytes = settings.max_reply_bytes,
         .max_code_points = plan.style == ReplyStyle::SHORT  ? settings.short_reply_chars :
                            plan.style == ReplyStyle::NORMAL ? settings.normal_reply_chars :
                                                               settings.long_reply_chars,
-        .kept_emoji = emoji_in(styles.has_value() ? *styles : std::vector<std::string>{}),
+        .kept_emoji = r->expression_cache.kept_emoji,
         .keep_asides = plan.style == ReplyStyle::LONG,
     };
     // Every repair is logged by kind (never the text) so their rates can be read.

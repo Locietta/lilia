@@ -1,13 +1,16 @@
 #pragma once
 
+#include <chrono>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
+#include <lighter/async/runtime/sync.h>
 #include <lighter/async/runtime/task.h>
 #include <lighter/http/client.h>
 
@@ -73,12 +76,14 @@ std::string query_text(std::string_view task, std::string_view text);
 
 /// One candidate. Its similarity is the best of its `texts` (a summary and
 /// its recall cues); `lexical` is what the keyword leg reads (empty: none).
+/// `hashes`, when sized like `texts`, avoids recomputing text_hash().
 struct Document {
     i64 id = 0;
     std::vector<std::string> texts;
     std::string lexical;
     /// Added to the similarity when ranking, never when gating (recency).
     double boost = 0;
+    std::vector<std::string> hashes;
 };
 
 struct Options {
@@ -89,6 +94,9 @@ struct Options {
     bool lexical = false;
     /// MMR's weight on relevance against variety; 0 turns MMR off.
     double mmr_lambda = 0;
+    /// When false, read memory and SQLite caches only; never call the remote
+    /// embedding backend for uncached document vectors on the hot path.
+    bool embed_missing = true;
 };
 
 struct Match {
@@ -118,11 +126,13 @@ struct Retriever {
     Retriever(const MemoryConfig &config, store::Store &store);
 
     /// A vector for each text, null where it could not be embedded; from
-    /// memory, then the store, then the service (in batches, then stored).
+    /// memory, then the store, and (when `embed_missing` is true) the service.
     /// The pointers stay valid for the retriever's life.
-    lighter::Task<std::vector<const Vector *>> vectors(std::vector<std::string> texts);
+    lighter::Task<std::vector<const Vector *>> vectors(std::vector<std::string> texts, bool embed_missing = true,
+                                                       std::vector<std::string> precomputed_hashes = {});
 
-    /// `text` as a query for `task`; recent queries are kept.
+    /// `text` as a query for `task`; recent queries are kept and concurrent
+    /// identical queries share one backend request.
     lighter::Task<std::optional<Vector>> query(std::string_view task, std::string text);
 
     /// Embeds whichever of `texts` are not cached yet. Returns how many
@@ -140,9 +150,17 @@ struct Retriever {
     /// Index terms of `text` (lexical.h), cached.
     const std::vector<std::string> &terms_of(const std::string &text);
 
+    struct InflightQuery {
+        lighter::Event done;
+        std::optional<Vector> result;
+    };
+
     const MemoryConfig &config;
     store::Store &store;
     Backend backend;
+    /// Optional task spawner for debounced background backfill when hot-path
+    /// `search(..., {.embed_missing = false})` sees uncached document texts.
+    std::move_only_function<void(lighter::Task<>)> spawn;
     /// The cache's profile: the model and the input format version.
     std::string profile;
     lighter::http::Client http;
@@ -150,7 +168,11 @@ struct Retriever {
     std::unordered_map<std::string, std::vector<std::string>> lexicon; ///< terms by text hash
     std::unordered_map<std::string, Vector> queries;                   ///< recent queries
     std::deque<std::string> query_order;                               ///< oldest first
-    bool failing = false;                                              ///< the last request failed (logged once)
+    std::unordered_map<std::string, std::shared_ptr<InflightQuery>> inflight_queries;
+    std::unordered_map<std::string, std::string> pending_backfill; ///< hash -> text
+    bool backfilling = false;
+    std::chrono::steady_clock::time_point last_backfill_attempt{};
+    bool failing = false; ///< the last request failed (logged once)
 };
 
 } // namespace lilia::retrieval

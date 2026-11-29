@@ -42,6 +42,9 @@ std::string display_text(const std::vector<store::StoredMessage> &messages, std:
 /// "名字: 内容" lines without times, the embedded form.
 std::string embed_text(const std::vector<store::StoredMessage> &messages, std::string_view self_name);
 
+/// Recent chat context formatted for recall and "none"-mode shared queries.
+std::string recent_recall_query(const std::vector<store::StoredMessage> &log, std::string_view self_name, usize recall_messages);
+
 /// Search results as the model see them.
 std::string render_hits(const std::vector<Hit> &hits);
 

@@ -2030,6 +2030,9 @@ Task<> test_recall_hint() {
                 "store a window summary");
     }
     h.responder->chats[k_chat].log_anchor = last_row;
+    require(co_await retriever.backfill({learn::expression_text("聊水果", "聊到果干"), "芒果完整摘要包含具体细节", "聊到芒果", "另一条线索",
+                                         "其他闲聊", "闲聊"}) == 0,
+            "backfill seeded fixtures for hot-path embed_missing=false");
     h.model->answer = [](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         return std::vector{test::tool_call("stay_silent", R"({"reason":"看过了"})")};
     };
@@ -3370,6 +3373,79 @@ Task<> test_speaking_gate() {
     co_await tasks.join();
 }
 
+Task<> test_jargon_scoping_and_none_sharing() {
+    // 1. Scoping: global terms learned in lurk groups appear everywhere; group-scoped
+    // terms stay isolated to their group/sharing cluster and respect ChatKey::type.
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    h.config.learning.enabled = true;
+    h.config.learning.jargon = true;
+    h.config.learning.jargon_groups = {{k_group, 102}};
+    h.restart(tasks);
+
+    const store::ChatKey lurk_group{.type = "group", .id = 999};
+    const store::ChatKey private_colliding{.type = "private", .id = k_group};
+    auto g_term = *h.store.add_jargon_hit("LURK_GLOBAL", lurk_group, "snippet", h.clock, 0);
+    require(h.store.set_jargon_inference(g_term.id, "跨群黑话", 1, 4, false, "global").has_value(), "set global jargon");
+    auto l_term = *h.store.add_jargon_hit("LURK_LOCAL", lurk_group, "snippet", h.clock, 0);
+    require(h.store.set_jargon_inference(l_term.id, "群内黑话", 1, 4, false, "group").has_value(), "set local jargon");
+    auto p_term = *h.store.add_jargon_hit("PRIV_TERM", private_colliding, "snippet", h.clock, 0);
+    require(h.store.set_jargon_inference(p_term.id, "私聊梗", 1, 4, false, "group").has_value(), "set private jargon");
+
+    const auto visible_in_group = chat::detail::visible_jargon_terms(h.responder.get(), k_chat);
+    require(std::ranges::contains(visible_in_group, std::string_view("LURK_GLOBAL"), &store::Jargon::content) &&
+                !std::ranges::contains(visible_in_group, std::string_view("LURK_LOCAL"), &store::Jargon::content) &&
+                !std::ranges::contains(visible_in_group, std::string_view("PRIV_TERM"), &store::Jargon::content),
+            "global lurk jargon is visible while unshared group and colliding private-chat terms stay hidden");
+    require(chat::detail::lookup_jargon_term(h.responder.get(), k_chat, "lurk_global").has_value() &&
+                !chat::detail::lookup_jargon_term(h.responder.get(), k_chat, "LURK_LOCAL").has_value(),
+            "lookup_jargon_term enforces scope and normalized case matching");
+
+    // 2. Instruction mode "none": expression_notes() and recall_note() share 1 backend query call.
+    h.config.memory.enabled = true;
+    h.config.memory.instruction_mode = "none";
+    require(h.store.learn_expression(k_chat, "聊水果", "聊到果干", 10).has_value(), "seed expression");
+    usize query_calls = 0;
+    retrieval::Retriever retriever(h.config.memory, h.store);
+    retriever.backend = [&](std::vector<std::string> texts, std::string) -> Task<Result<std::vector<retrieval::Vector>>> {
+        ++query_calls;
+        co_return std::vector<retrieval::Vector>(texts.size(), retrieval::Vector{1, 0});
+    };
+    require(co_await retriever.backfill({learn::expression_text("聊水果", "聊到果干"), "芒果摘要", "聊到芒果"}) == 0, "backfill fixtures");
+    query_calls = 0;
+
+    memory::Memory memory(h.config.memory, "莉莉娅", 480, h.store, retriever);
+    memory.now = [&h] { return h.clock; };
+    h.responder->memory = &memory;
+    h.responder->spawn = [](Task<>) {};
+
+    require(
+        h.store.add_message({.chat = k_chat, .message_id = 1, .sender_id = 20001, .sender_name = "小明", .time = h.clock, .text = "旧消息"})
+            .has_value(),
+        "add old message");
+    const auto saved = h.store.message(k_chat, 1);
+    const i64 last_row = (*saved)->row_id;
+    require(h.store
+                .add_summary({.chat = k_chat,
+                              .first_row = last_row,
+                              .last_row = last_row,
+                              .start_time = 1'791'032'700,
+                              .summary = "芒果摘要",
+                              .cues = "聊到芒果",
+                              .kind = std::string(store::k_window_summary)})
+                .has_value(),
+            "add summary");
+    h.responder->chats[k_chat].log_anchor = last_row;
+    h.model->answer = [](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        return std::vector{test::tool_call("stay_silent", R"({"reason":"ok"})")};
+    };
+    std::ignore = h.say(2, 20001, "小明", {onebot::text_segment("聊聊芒果")});
+    co_await h.responder->run_turn(k_chat);
+    require(query_calls == 1, std::format("none-mode shares 1 query embedding across recall & expressions (got {})", query_calls));
+
+    co_await tasks.join();
+}
+
 } // namespace
 
 int main() {
@@ -3427,6 +3503,7 @@ int main() {
                            &test_unallowed_and_ignored_group_persistence,
                            &test_extended_tools,
                            &test_look_up_term,
+                           &test_jargon_scoping_and_none_sharing,
                            &test_speaking_gate}) {
             lighter::EventLoop loop;
             auto task = test();

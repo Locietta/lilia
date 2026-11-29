@@ -28,6 +28,9 @@ namespace {
 constexpr usize k_batch = 32;
 constexpr usize k_kept_queries = 64;
 constexpr usize k_backfill_step = 256;
+constexpr usize k_max_pending_backfill = 2048;
+constexpr usize k_background_backfill_batch = 64;
+constexpr auto k_backfill_cooldown = std::chrono::seconds(30);
 constexpr usize k_multimodal_concurrency = 8;
 /// Bumped when what is embedded for a corpus changes shape.
 constexpr std::string_view k_format_version = "v1";
@@ -261,12 +264,17 @@ Retriever::Retriever(const MemoryConfig &config, store::Store &store) : config(c
     };
 }
 
-Task<std::vector<const Vector *>> Retriever::vectors(std::vector<std::string> texts) {
+Task<std::vector<const Vector *>> Retriever::vectors(std::vector<std::string> texts, bool embed_missing,
+                                                     std::vector<std::string> precomputed_hashes) {
     std::vector<std::string> hashes;
-    hashes.reserve(texts.size());
-    for (const auto &text : texts) hashes.push_back(text.empty() ? std::string() : text_hash(text));
+    if (precomputed_hashes.size() == texts.size()) {
+        hashes = std::move(precomputed_hashes);
+    } else {
+        hashes.reserve(texts.size());
+        for (const auto &text : texts) hashes.push_back(text.empty() ? std::string() : text_hash(text));
+    }
 
-    // Not in memory: look in the store, then ask the service.
+    // Not in memory: look in the store, then (if allowed) ask the service.
     std::vector<std::string> unknown;
     std::vector<usize> unknown_text;
     std::unordered_set<std::string_view> listed;
@@ -286,28 +294,57 @@ Task<std::vector<const Vector *>> Retriever::vectors(std::vector<std::string> te
     for (usize k = 0; k < unknown.size(); ++k) {
         if (!cache.contains(unknown[k])) missing.push_back(unknown_text[k]);
     }
-    for (usize start = 0; start < missing.size(); start += k_batch) {
-        const usize end = std::min(missing.size(), start + k_batch);
-        std::vector<std::string> batch;
-        for (usize k = start; k < end; ++k) batch.push_back(texts[missing[k]]);
-        auto embedded = co_await backend(std::move(batch), {});
-        if (embedded.has_error() || embedded->size() != end - start) {
-            if (!failing) {
-                log::warn("retrieval: embedding failed: {}", embedded.has_error() ? embedded.error().message() : "wrong number of vectors");
+    if (embed_missing) {
+        for (usize start = 0; start < missing.size(); start += k_batch) {
+            const usize end = std::min(missing.size(), start + k_batch);
+            std::vector<std::string> batch;
+            for (usize k = start; k < end; ++k) batch.push_back(texts[missing[k]]);
+            auto embedded = co_await backend(std::move(batch), {});
+            if (embedded.has_error() || embedded->size() != end - start) {
+                if (!failing) {
+                    log::warn("retrieval: embedding failed: {}",
+                              embedded.has_error() ? embedded.error().message() : "wrong number of vectors");
+                }
+                failing = true;
+                break;
             }
-            failing = true;
-            break;
+            if (failing) log::info("retrieval: the embedding service answers again");
+            failing = false;
+            std::vector<std::pair<std::string, std::string>> rows;
+            for (usize k = start; k < end; ++k) {
+                auto &vector = (*embedded)[k - start];
+                normalize(vector);
+                rows.emplace_back(hashes[missing[k]], encode(vector));
+                pending_backfill.erase(hashes[missing[k]]);
+                cache.insert_or_assign(hashes[missing[k]], std::move(vector));
+            }
+            if (auto added = store.add_embeddings(profile, rows); added.has_error()) log::error("retrieval: {}", added.error().message());
         }
-        if (failing) log::info("retrieval: the embedding service answers again");
-        failing = false;
-        std::vector<std::pair<std::string, std::string>> rows;
-        for (usize k = start; k < end; ++k) {
-            auto &vector = (*embedded)[k - start];
-            normalize(vector);
-            rows.emplace_back(hashes[missing[k]], encode(vector));
-            cache.insert_or_assign(hashes[missing[k]], std::move(vector));
+    } else if (!missing.empty() && spawn) {
+        for (const usize idx : missing) {
+            if (pending_backfill.size() >= k_max_pending_backfill) break;
+            if (!hashes[idx].empty() && !texts[idx].empty()) pending_backfill.try_emplace(hashes[idx], texts[idx]);
         }
-        if (auto added = store.add_embeddings(profile, rows); added.has_error()) log::error("retrieval: {}", added.error().message());
+        const auto now = std::chrono::steady_clock::now();
+        if (!failing && !backfilling && !pending_backfill.empty() &&
+            (last_backfill_attempt == std::chrono::steady_clock::time_point{} || now - last_backfill_attempt >= k_backfill_cooldown)) {
+            backfilling = true;
+            last_backfill_attempt = now;
+            std::vector<std::string> sweep;
+            sweep.reserve(std::min(pending_backfill.size(), k_background_backfill_batch));
+            for (const auto &[hash, text] : pending_backfill) {
+                sweep.push_back(text);
+                if (sweep.size() >= k_background_backfill_batch) break;
+            }
+            spawn([this](std::vector<std::string> batch) -> Task<> {
+                struct Reset {
+                    bool &flag;
+                    ~Reset() { flag = false; }
+                } reset{backfilling};
+                for (const auto &text : batch) pending_backfill.erase(text_hash(text));
+                std::ignore = co_await backfill(std::move(batch));
+            }(std::move(sweep)));
+        }
     }
 
     std::vector<const Vector *> out;
@@ -322,23 +359,49 @@ Task<std::vector<const Vector *>> Retriever::vectors(std::vector<std::string> te
 Task<std::optional<Vector>> Retriever::query(std::string_view task, std::string text) {
     auto key = query_key(config, task, text);
     if (const auto found = queries.find(key); found != queries.end()) co_return found->second;
+    if (const auto active = inflight_queries.find(key); active != inflight_queries.end()) {
+        auto state = active->second;
+        co_await state->done.wait();
+        co_return state->result;
+    }
+
+    auto state = std::make_shared<InflightQuery>();
+    inflight_queries.emplace(key, state);
+    struct Guard {
+        Retriever *self;
+        std::string key;
+        std::shared_ptr<InflightQuery> state;
+        bool settled = false;
+        ~Guard() {
+            if (!settled) {
+                if (const auto it = self->inflight_queries.find(key); it != self->inflight_queries.end() && it->second == state)
+                    self->inflight_queries.erase(it);
+                state->done.set();
+            }
+        }
+    } guard{this, key, state};
+
     auto embedded =
         config.instruction_mode == "field" ? co_await backend({std::move(text)}, std::string(task)) : co_await backend({key}, {});
     if (embedded.has_error() || embedded->size() != 1) {
         if (!failing) log::warn("retrieval: cannot embed a query: {}", embedded.has_error() ? embedded.error().message() : "no vector");
         failing = true;
-        co_return std::nullopt;
+    } else {
+        failing = false;
+        auto vector = std::move(embedded->front());
+        normalize(vector);
+        queries.insert_or_assign(key, vector);
+        query_order.push_back(key);
+        if (query_order.size() > k_kept_queries) {
+            queries.erase(query_order.front());
+            query_order.pop_front();
+        }
+        state->result = std::move(vector);
     }
-    failing = false;
-    auto vector = std::move(embedded->front());
-    normalize(vector);
-    queries.insert_or_assign(key, vector);
-    query_order.push_back(std::move(key));
-    if (query_order.size() > k_kept_queries) {
-        queries.erase(query_order.front());
-        query_order.pop_front();
-    }
-    co_return vector;
+    if (const auto it = inflight_queries.find(key); it != inflight_queries.end() && it->second == state) inflight_queries.erase(it);
+    guard.settled = true;
+    state->done.set();
+    co_return state->result;
 }
 
 Task<usize> Retriever::backfill(std::vector<std::string> texts) {
@@ -360,12 +423,23 @@ const std::vector<std::string> &Retriever::terms_of(const std::string &text) {
 
 Task<std::vector<Match>> Retriever::search(std::string_view task, std::string query, const std::vector<Document> &documents,
                                            Options options) {
+    if (documents.empty()) co_return std::vector<Match>{};
     std::vector<std::optional<double>> dense(documents.size());
     std::vector<const Vector *> firsts(documents.size(), nullptr);
     if (const auto asked = co_await this->query(task, query)) {
         std::vector<std::string> texts;
-        for (const auto &document : documents) texts.insert(texts.end(), document.texts.begin(), document.texts.end());
-        const auto found = co_await vectors(std::move(texts));
+        std::vector<std::string> hashes;
+        bool all_hashed = true;
+        for (const auto &document : documents) {
+            texts.insert(texts.end(), document.texts.begin(), document.texts.end());
+            if (all_hashed && document.hashes.size() == document.texts.size()) {
+                hashes.insert(hashes.end(), document.hashes.begin(), document.hashes.end());
+            } else {
+                all_hashed = false;
+            }
+        }
+        const auto found =
+            co_await vectors(std::move(texts), options.embed_missing, all_hashed ? std::move(hashes) : std::vector<std::string>{});
         usize at = 0;
         for (usize i = 0; i < documents.size(); ++i) {
             for (usize k = 0; k < documents[i].texts.size(); ++k, ++at) {

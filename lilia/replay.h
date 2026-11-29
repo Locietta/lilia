@@ -139,4 +139,8 @@ int manage_jargon(const std::filesystem::path &database, const Manage &request);
 /// containing any `keep` text are never rejected.
 lighter::Task<int> review_expressions(Config config, bool apply, std::vector<std::string> keep = {});
 
+/// Classifies `scope` ("global" vs "group") for up to `limit` legacy
+/// (`scope == ''`) confirmed jargon entries using stored evidence.
+lighter::Task<int> classify_jargon_scope(Config config, usize limit = 100);
+
 } // namespace lilia

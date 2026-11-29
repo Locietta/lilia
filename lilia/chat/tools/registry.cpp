@@ -1116,19 +1116,13 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
             const auto raw_term = string_field(call.input, "term");
             const auto term_query = trim(raw_term);
             if (term_query.empty()) co_return Step{.receipt = "你还没记下「」的意思。"};
-            const auto key = learn::normalize_match_text(term_query);
-            const auto terms = detail::visible_jargon_terms(ctx.responder, ctx.chat);
-            const auto it = std::ranges::find_if(terms, [&](const store::Jargon &term) {
-                if (term.is_jargon != 1 || term.meaning.empty()) return false;
-                if (term.created_by != "MANUAL" && learn::ordinary_jargon_word(term.content)) return false;
-                return learn::normalize_match_text(term.content) == key;
-            });
-            if (it == terms.end()) {
+            const auto found = detail::lookup_jargon_term(ctx.responder, ctx.chat, term_query);
+            if (!found) {
                 co_return Step{.receipt = bounded(std::format("你还没记下「{}」的意思。", term_query)), .ok = true};
             }
-            log::info("{} looks up slang term f{}: {} bytes", detail::describe(ctx.chat), it->id, it->meaning.size());
-            co_return Step{.receipt =
-                               bounded(std::format("「{}」见过 {} 次：{}", it->content, it->count, learn::first_sentence(it->meaning))),
+            log::info("{} looks up slang term f{}: {} bytes", detail::describe(ctx.chat), found->id, found->meaning.size());
+            co_return Step{.receipt = bounded(
+                               std::format("「{}」见过 {} 次：{}", found->content, found->count, learn::first_sentence(found->meaning))),
                            .ok = true};
         },
     });

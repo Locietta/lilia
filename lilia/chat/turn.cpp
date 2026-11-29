@@ -70,12 +70,14 @@ std::string_view style_name(ReplyStyle style) {
 
 /// Matched slang terms in others' messages of `log`; empty when slang
 /// learning is off or nothing matches.
-std::string jargon_notes(Responder *r, const store::ChatKey &chat, const std::vector<store::StoredMessage> &log) {
-    auto terms = detail::visible_jargon_terms(r, chat);
+std::string jargon_notes(Responder *r, const store::ChatKey &chat, const std::vector<store::StoredMessage> &log, i64 first_new_row = 0) {
+    if (!r->config.learning.enabled || !r->config.learning.jargon) return {};
+    auto frequent_res = r->store.frequent_terms(chat);
+    const std::vector<store::FrequentTerm> frequent =
+        frequent_res.has_value() ? *std::move(frequent_res) : std::vector<store::FrequentTerm>{};
+    auto terms = detail::visible_jargon_terms(r, chat, &frequent);
     if (terms.empty()) return {};
-    auto frequent = r->store.frequent_terms(chat);
-    auto matches = learn::jargon_matches(terms, log, frequent.has_value() ? *frequent : std::vector<store::FrequentTerm>{},
-                                         r->config.learning.jargon_matches);
+    auto matches = learn::jargon_matches(terms, log, frequent, r->config.learning.jargon_matches, first_new_row);
     if (matches.empty()) return {};
     std::string text = "群里的黑话：";
     for (usize i = 0; i < matches.size(); ++i) {
@@ -419,7 +421,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
 
     // Notes for this turn: in the tail of every round, never in the history.
     TurnTail notes{.presence = std::exchange(state.presence_note, {}), .utc_offset_minutes = settings.utc_offset_minutes};
-    notes.jargon = jargon_notes(this, chat, rows);
+    notes.jargon = jargon_notes(this, chat, rows, first_new_row);
     const auto expression_notes = [&]() -> Task<std::string> {
         std::string query;
         usize lines = 0;
@@ -429,7 +431,12 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             ++lines;
         }
         if (query.empty()) co_return std::string();
-        auto found = co_await lighter::with_timeout(find_expressions_for(this, chat, std::move(query), 4), std::chrono::milliseconds(750));
+        std::string dense_query;
+        if (memory && config.memory.instruction_mode == "none") {
+            dense_query = memory::recent_recall_query(rows, self_name(chat), config.memory.recall_messages);
+        }
+        auto found = co_await lighter::with_timeout(find_expressions_for(this, chat, std::move(query), 4, std::move(dense_query)),
+                                                    std::chrono::milliseconds(750));
         co_return found ? expression_reference(*found) : std::string();
     };
     const auto recall_note = [&]() -> Task<std::string> {
@@ -440,7 +447,8 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         }
         co_return std::string();
     };
-    std::tie(notes.expressions, notes.recall_hint) = co_await lighter::when_all(expression_notes(), recall_note());
+    // recall_note() starts first so in "none" mode its 1000ms timeout owns any singleflight query fetch.
+    std::tie(notes.recall_hint, notes.expressions) = co_await lighter::when_all(recall_note(), expression_notes());
     if (knows_people) {
         if (const auto count = memory->visible_fact_count(self.user_id, chat); count > 0)
             notes.self_hint = std::format("你记得自己的 {} 件事（look_up_person self）。", count);
@@ -471,8 +479,10 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         co_await settle_images(arrived);
         if (auto latest = log_window(chat); !latest.empty()) {
             rows = std::move(latest);
-            notes.jargon = jargon_notes(this, chat, rows);
-            if (!arrived.empty()) notes.expressions = co_await expression_notes();
+            if (has_human) {
+                notes.jargon = jargon_notes(this, chat, rows, first_new_row);
+                notes.expressions = co_await expression_notes();
+            }
         }
         if (!arrived.empty()) newest = arrived.back().message_id;
         co_return has_human;

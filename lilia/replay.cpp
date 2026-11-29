@@ -381,7 +381,8 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
                         id = copy->id;
                     }
                 }
-                if (id != 0 && store->set_jargon_inference(id, term.meaning, term.is_jargon, term.count, true).has_value()) ++slang;
+                if (id != 0 && store->set_jargon_inference(id, term.meaning, term.is_jargon, term.count, true, term.scope).has_value())
+                    ++slang;
             }
         }
         print(std::format("(载入 {} 条黑话)", slang));
@@ -1229,6 +1230,33 @@ Task<int> review_expressions(Config config, bool apply, std::vector<std::string>
         }
         print(std::format("已删除 {} 条", rejected.size()));
     }
+    co_await tasks.join();
+    co_return 0;
+}
+
+Task<int> classify_jargon_scope(Config config, usize limit) {
+    const auto path = std::filesystem::path(config.data_dir) / "lilia.db";
+    auto store = store::Store::open(path);
+    if (store.has_error()) {
+        std::fprintf(stderr, "%s\n", store.error().message().c_str());
+        co_return 1;
+    }
+    auto terms = store->jargon_for_scope_classification(limit);
+    if (terms.has_error()) {
+        std::fprintf(stderr, "%s\n", terms.error().message().c_str());
+        co_return 1;
+    }
+    lighter::TaskGroup tasks(lighter::EventLoop::current());
+    learn::Learner learner(config.learning, config.chat.name, config.chat.aliases, *store, make_learner(config.model),
+                           [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
+    learner.decision = make_decision(config);
+    learner.decision_config = config.decision;
+    usize updated = 0;
+    for (const auto &term : *terms) {
+        co_await learner.infer(term);
+        if (auto after = store->jargon_by_content(term.content); after.has_value() && *after && !(*after)->scope.empty()) ++updated;
+    }
+    print(std::format("已分类 {}/{} 条历史黑话范围", updated, terms->size()));
     co_await tasks.join();
     co_return 0;
 }
