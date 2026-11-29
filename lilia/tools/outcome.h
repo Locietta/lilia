@@ -18,6 +18,9 @@ struct ToolOutcome {
     std::string receipt;
     std::string payload;
     bool payload_truncated = false;
+    /// Ends a stable prefix: providers with prompt caching put a breakpoint
+    /// after this tool result block (e.g. round > 0 before the per-call tail).
+    bool cache = false;
 };
 
 inline constexpr std::string_view k_tool_outcome_payload_framing = "\n\noutput:\n";

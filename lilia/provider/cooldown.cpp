@@ -20,7 +20,7 @@ constexpr std::array<i64, 3> k_rate_limit_cooldowns{60, 300, 600};
 constexpr std::array<i64, 3> k_soft_cooldowns{120, 300, 600};
 
 bool is_request_intrinsic(const Error &error) {
-    if (error.code == ErrorCode::CONTEXT_EXHAUSTED) return true;
+    if (error.code == ErrorCode::CONTEXT_EXHAUSTED || error.code == ErrorCode::INVALID_REQUEST) return true;
     return error.kind == ErrorKind::HTTP_STATUS && (error.status == 400 || error.status == 422);
 }
 

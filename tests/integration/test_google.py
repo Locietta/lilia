@@ -15,7 +15,9 @@ from test_lilia import find_binary
     "model_name,effort,expected_thinking",
     [
         ("gemini-2.5-flash", None, {"thinkingBudget": 0}),
+        ("gemini-2.5-flash", "minimal", {"thinkingBudget": 0}),
         ("gemini-2.5-flash", "medium", {"thinkingBudget": 8192}),
+        ("gemini-3-flash", "minimal", {"thinkingLevel": "MINIMAL"}),
         ("gemini-3-pro", None, {"thinkingLevel": "LOW"}),
         ("gemini-3-pro", "low", {"thinkingLevel": "LOW"}),
         ("gemini-4-argon", None, {"thinkingLevel": "LOW"}),
@@ -90,6 +92,7 @@ def test_vertex_fallback_to_google_flex(
                     "model": model_name,
                     "reasoning_effort": effort,
                     "service_tier": "flex",
+                    "media_resolution": "medium",
                     "api_key": "$LILIA_VERTEX_TEST",
                     "bearer": True,
                     "fallbacks": [
@@ -154,6 +157,7 @@ def test_vertex_fallback_to_google_flex(
             generation = body["generationConfig"]
             assert "serviceTier" not in generation and "service_tier" not in generation
             assert generation.get("thinkingConfig") == expected_thinking
+            assert generation.get("mediaResolution") == "MEDIA_RESOLUTION_MEDIUM"
             assert body["contents"]
             for content in body["contents"]:
                 for part in content["parts"]:

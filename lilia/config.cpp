@@ -14,6 +14,8 @@
 
 #include <lighter/codec/json/json.h>
 
+#include <lilia/provider/google.h>
+
 namespace lilia {
 
 namespace {
@@ -128,6 +130,17 @@ Result<Config> parse_config(std::string_view text) {
     if (!known_provider(model.provider) || (!model.chat_provider.empty() && !known_provider(model.chat_provider)) ||
         !known_fallbacks(model.fallbacks) || !known_fallbacks(model.helper_fallbacks) || !known_provider(config.search.hosted.provider)) {
         return lighter::outcome_error(Error::config("unknown model provider"));
+    }
+    const auto valid_media_resolution = [](const std::optional<std::string> &value) {
+        return !value || google::normalize_media_resolution(*value).has_value();
+    };
+    const auto valid_fallback_media = [&](const std::vector<ModelFallback> &fallbacks) {
+        return std::ranges::all_of(fallbacks, [&](const ModelFallback &f) { return valid_media_resolution(f.media_resolution); });
+    };
+    if (!valid_media_resolution(model.media_resolution) || !valid_media_resolution(model.chat_media_resolution) ||
+        !valid_fallback_media(model.fallbacks) || !valid_fallback_media(model.helper_fallbacks) ||
+        !valid_media_resolution(config.search.hosted.media_resolution)) {
+        return lighter::outcome_error(Error::config("model media_resolution must be \"low\", \"medium\" or \"high\""));
     }
     for (const auto &engine : config.search.engines) {
         if (engine.kind != "deepseek" && engine.kind != "tavily" && engine.kind != "exa")

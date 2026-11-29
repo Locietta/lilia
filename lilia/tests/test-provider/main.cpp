@@ -1,7 +1,9 @@
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -9,6 +11,8 @@
 #include <glaze/json.hpp>
 
 #include <lighter/async/io/loop.h>
+#include <lighter/async/runtime/timeout.h>
+#include <lighter/async/runtime/when.h>
 
 #include <lilia/calls.h>
 #include <lilia/config.h>
@@ -20,6 +24,7 @@
 #include <lilia/provider/fallback.h>
 #include <lilia/provider/google_decision.h>
 #include <lilia/provider/opencode.h>
+#include <lilia/replay.h>
 #include <lilia/tests/support/fake_decision.h>
 #include <lilia/tests/support/fake_provider.h>
 #include <lilia/tests/support/fake_ws_peer.h>
@@ -102,6 +107,35 @@ void test_part_cache() {
     const auto json = encode(history, true);
     const auto &content = field(field(json, "messages")->get_array()[0], "content")->get_array();
     require(content.size() == 2 && cached(content[0]) && !cached(content[1]), "a breakpoint after the log part only");
+    require(!cached(json), "top-level automatic caching omitted when a message block carries an explicit breakpoint");
+
+    // A whitespace-only TextPart marked cache=true is skipped in to_wire, so
+    // message_cached stays false and top-level automatic caching still fires.
+    provider::History skipped_marker;
+    provider::append_system(skipped_marker, "PERSONA");
+    skipped_marker.push_back(
+        {.role = provider::Role::USER, .parts = {provider::TextPart{.text = "  \n", .cache = true}, provider::TextPart{.text = "NOW"}}});
+    const auto skipped_json = encode(skipped_marker, true);
+    const auto &skipped_content = field(field(skipped_json, "messages")->get_array()[0], "content")->get_array();
+    require(skipped_content.size() == 1 && !cached(skipped_content[0]) && cached(skipped_json),
+            "skipped whitespace-only part does not suppress top-level automatic caching");
+
+    // Round > 0 with no new chat lines: ToolOutcome carries the cache breakpoint
+    // before the ephemeral tail, and top-level cache_control stays omitted.
+    provider::History tool_round;
+    provider::append_system(tool_round, "PERSONA");
+    provider::append_user(tool_round, "LOG");
+    provider::append_output_item(tool_round, provider::ToolCallItem{.id = {"t1"}, .call = {.id = "t1", .name = "first"}});
+    tool_round.push_back({.role = provider::Role::USER,
+                          .parts = {ToolOutcome{.call_id = "t1", .receipt = "done", .cache = true}, provider::TextPart{.text = "TAIL"}}});
+    const auto tool_json = encode(tool_round, true);
+    const auto &tool_content = field(field(tool_json, "messages")->get_array().back(), "content")->get_array();
+    require(tool_content.size() == 2 && field(tool_content[0], "type")->get_string() == "tool_result" && cached(tool_content[0]) &&
+                !cached(tool_content[1]) && !cached(tool_json),
+            "ToolOutcome cache breakpoint lands on tool_result and suppresses top-level caching of tail");
+    const auto tool_plain = encode(tool_round, false);
+    const auto &tool_plain_content = field(field(tool_plain, "messages")->get_array().back(), "content")->get_array();
+    require(!cached(tool_plain_content[0]) && !cached(tool_plain), "no ToolOutcome breakpoint when prompt_cache is false");
 
     // A block's bytes must not depend on whether it ends its message: trailing
     // whitespace would be dropped there and the cached prefix would differ.
@@ -115,6 +149,50 @@ void test_part_cache() {
     for (const auto &block : field(field(plain, "messages")->get_array()[0], "content")->get_array()) {
         require(!cached(block), "no part markers without caching");
     }
+}
+
+void test_vision_stripping() {
+    provider::History mixed;
+    provider::append_system(mixed, "PERSONA");
+    mixed.push_back({.role = provider::Role::USER,
+                     .parts = {provider::TextPart{.text = "look:"}, provider::ImagePart{.media_type = "image/png", .data = "AAAA"},
+                               provider::TextPart{.text = "done"}}});
+
+    // Anthropic: vision=false replaces ImagePart with deterministic text placeholder.
+    const auto anth_no_vision = anthropic::protocol::encode_complete_request(mixed, {}, {.model = "deepseek-flash", .vision = false});
+    glz::generic wire;
+    require(anth_no_vision && !glz::read_json(wire, *anth_no_vision), "anthropic vision=false encodes");
+    const auto &anth_blocks = field(field(wire, "messages")->get_array()[0], "content")->get_array();
+    require(anth_blocks.size() == 3 && field(anth_blocks[1], "type")->get_string() == "text" &&
+                field(anth_blocks[1], "text")->get_string() == provider::k_vision_omitted_placeholder,
+            "anthropic vision=false replaces image with placeholder");
+
+    // Anthropic: image-only USER message stays non-empty (preserves role alternation).
+    provider::History image_only;
+    image_only.push_back({.role = provider::Role::USER, .parts = {provider::ImagePart{.media_type = "image/png", .data = "AAAA"}}});
+    const auto anth_img_only = anthropic::protocol::encode_complete_request(image_only, {}, {.model = "deepseek-flash", .vision = false});
+    wire = glz::generic{};
+    require(anth_img_only && !glz::read_json(wire, *anth_img_only), "anthropic image-only vision=false encodes");
+    const auto &img_only_msgs = field(wire, "messages")->get_array();
+    require(img_only_msgs.size() == 1 && field(img_only_msgs[0], "role")->get_string() == "user" &&
+                field(field(img_only_msgs[0], "content")->get_array()[0], "text")->get_string() == provider::k_vision_omitted_placeholder,
+            "image-only user message stays non-empty under anthropic vision=false");
+
+    // Google: vision=false replaces ImagePart with placeholder text, even on a trailing image-only user turn.
+    provider::History google_trail;
+    provider::append_user(google_trail, "hi");
+    google_trail.push_back({.role = provider::Role::ASSISTANT, .parts = {provider::TextPart{.text = "ok"}}});
+    google_trail.push_back({.role = provider::Role::USER, .parts = {provider::ImagePart{.media_type = "image/png", .data = "AAAA"}}});
+    const auto goog_no_vision = google::protocol::encode_complete_request(google_trail, {}, {.model = "gemini-test", .vision = false});
+    wire = glz::generic{};
+    require(goog_no_vision && !glz::read_json(wire, *goog_no_vision), "google vision=false encodes trailing image-only user turn");
+    const auto &goog_contents = field(wire, "contents")->get_array();
+    require(goog_contents.size() == 3 && field(goog_contents.back(), "role")->get_string() == "user",
+            "trailing user turn preserved under google vision=false");
+    const auto &goog_last_parts = field(goog_contents.back(), "parts")->get_array();
+    require(goog_last_parts.size() == 1 && !field(goog_last_parts[0], "inlineData") &&
+                field(goog_last_parts[0], "text")->get_string() == provider::k_vision_omitted_placeholder,
+            "google vision=false emits placeholder instead of inlineData");
 }
 
 void test_google() {
@@ -194,31 +272,72 @@ void test_google() {
                                          {.on_item_completed = [&](const auto &) { ++published; }}, "m");
     require(invalid.has_error() && published == 0, "validate all parts before publishing");
     const auto config_result = parse_config(R"({"model":{"provider":"google-vertex","bearer":true,"service_tier":"flex",
-        "fallbacks":[{"provider":"google","service_tier":"flex"}]}})");
-    require(config_result && config_result->model.bearer && config_result->model.fallbacks[0].service_tier == "flex",
-            "Google config accepted");
+        "media_resolution":"medium","chat_media_resolution":"HIGH","vision":true,"chat_vision":false,
+        "fallbacks":[{"provider":"google","service_tier":"flex","media_resolution":"MEDIA_RESOLUTION_LOW","vision":false}],
+        "helper_fallbacks":[{"provider":"anthropic","model":"deepseek-flash","vision":false}]}})");
+    require(config_result && config_result->model.bearer && config_result->model.media_resolution == "medium" &&
+                config_result->model.chat_media_resolution == "HIGH" && config_result->model.chat_vision == false &&
+                config_result->model.fallbacks[0].service_tier == "flex" &&
+                config_result->model.fallbacks[0].media_resolution == "MEDIA_RESOLUTION_LOW" && !config_result->model.fallbacks[0].vision &&
+                !config_result->model.helper_fallbacks[0].vision,
+            "Google config with media_resolution and vision accepted");
+    require(parse_config(R"({"model":{"media_resolution":"ultra"}})").has_error(), "invalid model media_resolution rejected");
+    require(parse_config(R"({"model":{"chat_media_resolution":""}})").has_error(), "empty chat_media_resolution rejected");
+    require(parse_config(R"({"model":{"fallbacks":[{"media_resolution":"bad"}]}})").has_error(),
+            "invalid fallback media_resolution rejected");
+    require(parse_config(R"({"model":{"helper_fallbacks":[{"media_resolution":"bad"}]}})").has_error(),
+            "invalid helper_fallback media_resolution rejected");
+    require(parse_config(R"({"search":{"hosted":{"media_resolution":"bad"}}})").has_error(), "invalid hosted media_resolution rejected");
+
+    require(google::normalize_media_resolution("low") == "MEDIA_RESOLUTION_LOW" &&
+                google::normalize_media_resolution("MeDiUm") == "MEDIA_RESOLUTION_MEDIUM" &&
+                google::normalize_media_resolution("MEDIA_RESOLUTION_HIGH") == "MEDIA_RESOLUTION_HIGH" &&
+                !google::normalize_media_resolution("ultra").has_value() && !google::normalize_media_resolution("").has_value(),
+            "media_resolution normalization");
+
+    // Usage normalization: input_tokens is uncached input tokens (prompt - cached).
+    const std::string cached_response = R"({"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"hi"}]}}],
+        "usageMetadata":{"promptTokenCount":20000,"cachedContentTokenCount":18000,"candidatesTokenCount":200,"thoughtsTokenCount":100,"totalTokenCount":20300}})";
+    const auto cached_decoded = decode_response(cached_response, {}, "gemini-4-neon");
+    require(cached_decoded && cached_decoded->usage.input_tokens == 2000 && cached_decoded->usage.cache_read_tokens == 18000 &&
+                cached_decoded->usage.output_tokens == 300 && cached_decoded->usage.total_tokens == 20300,
+            "Google usage normalizes input_tokens to uncached prompt tokens");
+    const std::string clamped_response = R"({"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"hi"}]}}],
+        "usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":150,"candidatesTokenCount":5,"totalTokenCount":105}})";
+    const auto clamped_decoded = decode_response(clamped_response, {}, "gemini-4-neon");
+    require(clamped_decoded && clamped_decoded->usage.input_tokens == 0 && clamped_decoded->usage.cache_read_tokens == 100,
+            "Google usage clamps cached tokens to promptTokenCount without underflow");
 
     for (const auto kind : {"google", "google-vertex"}) {
         for (const auto model : {"gemini-2.5-flash", "gemini-3-pro", "projects/p/publishers/google/models/gemini-4-argon"}) {
             const bool budget_model = std::string_view(model).starts_with("gemini-2.5");
-            for (const auto level : {"low", "MeDiUm", "HIGH"}) {
-                const auto body = encode_complete_request(
-                    history, {},
-                    {.model = model, .service_tier = "flex", .thinking = glz::generic::object_t{{"thinkingLevel", level}}, .kind = kind});
+            for (const auto level : {"minimal", "low", "MeDiUm", "HIGH"}) {
+                const auto body = encode_complete_request(history, {},
+                                                          {.model = model,
+                                                           .service_tier = "flex",
+                                                           .thinking = glz::generic::object_t{{"thinkingLevel", level}},
+                                                           .media_resolution = "medium",
+                                                           .kind = kind});
                 wire = glz::generic{};
                 require(body && !glz::read_json(wire, *body), "thinking request encodes");
                 require((field(wire, "serviceTier") != nullptr) == (std::string_view(kind) == "google"), "tier is AI Studio only");
                 const auto &generation = *field(wire, "generationConfig");
                 require(!field(generation, "serviceTier") && !field(generation, "service_tier"), "tier never in generationConfig");
+                require(field(generation, "mediaResolution")->get_string() == "MEDIA_RESOLUTION_MEDIUM",
+                        "mediaResolution encoded on both AI Studio and Vertex");
                 const auto &thinking = *field(generation, "thinkingConfig");
                 if (budget_model) {
-                    const int budget = std::string_view(level) == "low" ? 1024 : std::string_view(level) == "MeDiUm" ? 8192 : 24576;
+                    const int budget = std::string_view(level) == "minimal" ? 0 :
+                                       std::string_view(level) == "low"     ? 1024 :
+                                       std::string_view(level) == "MeDiUm"  ? 8192 :
+                                                                              24576;
                     require(!field(thinking, "thinkingLevel") && field(thinking, "thinkingBudget")->get_number() == budget,
                             "older Gemini uses budgets only");
                 } else {
-                    const auto expected = std::string_view(level) == "low"    ? "LOW" :
-                                          std::string_view(level) == "MeDiUm" ? "MEDIUM" :
-                                                                                "HIGH";
+                    const auto expected = std::string_view(level) == "minimal" ? "MINIMAL" :
+                                          std::string_view(level) == "low"     ? "LOW" :
+                                          std::string_view(level) == "MeDiUm"  ? "MEDIUM" :
+                                                                                 "HIGH";
                     require(!field(thinking, "thinkingBudget") && field(thinking, "thinkingLevel")->get_string() == expected,
                             "new Gemini uses uppercase levels only");
                 }
@@ -229,7 +348,9 @@ void test_google() {
                 const auto body = encode_complete_request(history, {}, options);
                 wire = glz::generic{};
                 require(body && !glz::read_json(wire, *body), "default thinking request encodes");
-                const auto thinking = field(*field(wire, "generationConfig"), "thinkingConfig");
+                const auto &generation = *field(wire, "generationConfig");
+                require(!field(generation, "mediaResolution"), "mediaResolution omitted by default");
+                const auto thinking = field(generation, "thinkingConfig");
                 if (!disabled) {
                     require(thinking == nullptr, "default thinking omits thinkingConfig");
                 } else if (budget_model) {
@@ -244,15 +365,43 @@ void test_google() {
             }
         }
     }
+    const auto bad_level =
+        encode_complete_request(history, {}, {.model = "gemini-3-flash", .thinking = glz::generic::object_t{{"thinkingLevel", "turbo"}}});
+    require(bad_level.has_error() && bad_level.error().kind == ErrorKind::CONFIG, "invalid thinkingLevel rejected");
+    const auto bad_res = encode_complete_request(history, {}, {.model = "gemini-4-neon", .media_resolution = "ultra"});
+    require(bad_res.has_error() && bad_res.error().kind == ErrorKind::CONFIG, "invalid media_resolution rejected in encoder");
+
     provider::History empty;
     provider::append_system(empty, "persona");
     provider::append_user(empty, "");
     const auto no_contents = encode_complete_request(empty, {}, {});
-    require(no_contents.has_error() && no_contents.error().kind == ErrorKind::PROTOCOL, "empty contents rejected");
+    require(no_contents.has_error() && no_contents.error().kind == ErrorKind::PROTOCOL &&
+                no_contents.error().code == ErrorCode::INVALID_REQUEST,
+            "empty contents rejected as INVALID_REQUEST");
     provider::append_user(empty, "hello");
     const auto filtered = encode_complete_request(empty, {}, {});
     require(filtered && !glz::read_json(wire, *filtered), "empty text filtered");
     require(field(field(wire, "contents")->get_array().front(), "parts")->get_array().size() == 1, "no empty text part");
+
+    // Leading and trailing role invariants: Gemini requires conversation to start and end with a user turn.
+    provider::History trailing_model;
+    provider::append_user(trailing_model, "hello");
+    trailing_model.push_back({.role = provider::Role::ASSISTANT, .parts = {provider::TextPart{.text = "hi"}}});
+    const auto ends_model = encode_complete_request(trailing_model, {}, {});
+    require(ends_model.has_error() && ends_model.error().kind == ErrorKind::PROTOCOL &&
+                ends_model.error().code == ErrorCode::INVALID_REQUEST,
+            "trailing model turn rejected as INVALID_REQUEST");
+    provider::append_user(trailing_model, ""); // empty trailing user turn must not bypass trailing-model guard
+    const auto ends_empty_user = encode_complete_request(trailing_model, {}, {});
+    require(ends_empty_user.has_error() && ends_empty_user.error().code == ErrorCode::INVALID_REQUEST,
+            "empty trailing user turn after model turn rejected");
+    provider::History leading_model;
+    leading_model.push_back({.role = provider::Role::ASSISTANT, .parts = {provider::TextPart{.text = "hi"}}});
+    provider::append_user(leading_model, "hello");
+    const auto starts_model = encode_complete_request(leading_model, {}, {});
+    require(starts_model.has_error() && starts_model.error().code == ErrorCode::INVALID_REQUEST,
+            "leading model turn rejected as INVALID_REQUEST");
+
     for (const auto thought : {"false", "true", "\"false\""}) {
         provider::History signed_history;
         provider::append_user(signed_history, "hello");
@@ -262,10 +411,11 @@ void test_google() {
                                             .payload = std::string("{\"text\":\"signed\",\"thoughtSignature\":\"sig\",\"thought\":") +
                                                        thought + "}"}}});
         signed_history.push_back({.role = provider::Role::ASSISTANT, .parts = {provider::TextPart{.text = "signed"}}});
+        provider::append_user(signed_history, "next");
         const auto body = encode_complete_request(signed_history, {}, {});
         wire = glz::generic{};
         require(body && !glz::read_json(wire, *body), "signed text encodes");
-        const auto count = field(field(wire, "contents")->get_array().back(), "parts")->get_array().size();
+        const auto count = field(field(wire, "contents")->get_array()[1], "parts")->get_array().size();
         require(count == (std::string_view(thought) == "true" ? 2 : 1), "only boolean true marks thought text");
     }
     const auto exhausted = decode_status_error(
@@ -660,14 +810,23 @@ void test_fallback_breaker() {
     i64 clock = 1000;
     provider::FallbackBreaker breaker(2, [&] { return clock; });
 
-    // Request-intrinsic errors (400 / 422 / CONTEXT_EXHAUSTED) never cool down a link.
+    // Request-intrinsic errors (400 / 422 / CONTEXT_EXHAUSTED / INVALID_REQUEST) never cool down a link.
     auto ctx_err = Error::http_status(400, "INVALID_ARGUMENT", "too long", "");
     ctx_err.code = ErrorCode::CONTEXT_EXHAUSTED;
     require(breaker.record_failure(0, ctx_err) == 0 && breaker.down_until(0) == 0, "CONTEXT_EXHAUSTED does not cool down");
+    const auto invalid_req = Error::protocol("Google request must end with a user turn", ErrorCode::INVALID_REQUEST);
+    require(breaker.record_failure(0, invalid_req) == 0 && breaker.record_failure(0, invalid_req) == 0 && breaker.down_until(0) == 0,
+            "local INVALID_REQUEST encode error never cools down a link");
     require(breaker.record_failure(0, Error::http_status(400, "invalid_request", "bad", "")) == 0 && breaker.down_until(0) == 0,
             "HTTP 400 does not cool down");
     require(breaker.record_failure(0, Error::http_status(422, "unprocessable", "bad", "")) == 0 && breaker.down_until(0) == 0,
             "HTTP 422 does not cool down");
+
+    // Malformed upstream responses (PROTOCOL with ErrorCode::NONE) still cool down after 2 consecutive failures.
+    const auto bad_resp = Error::protocol("Google response has no candidates");
+    require(breaker.record_failure(1, bad_resp) == 0 && breaker.record_failure(1, bad_resp) == 120 && breaker.down_until(1) == 1120,
+            "malformed upstream protocol error still cools down after 2 failures");
+    breaker.record_success(1);
 
     // Soft 5xx/timeout: 2 consecutive failures -> 120s -> 300s -> 600s.
     const auto timeout_err = Error::api("timeout", "exceeded 30s deadline", "", true);
@@ -783,12 +942,228 @@ lighter::Task<> test_chain_cooldown_and_shared_decision() {
             "chain skips resting link 0 directly");
 }
 
+struct CapturedHttp {
+    std::string head;
+    glz::generic body;
+};
+
+lighter::Task<std::vector<CapturedHttp>> serve_http_sequence(lighter::Tcp::Acceptor &listener,
+                                                             std::vector<std::pair<int, std::string>> responses) {
+    std::vector<CapturedHttp> captured;
+    captured.reserve(responses.size());
+    for (const auto &[status, payload] : responses) {
+        auto accepted = co_await lighter::with_timeout(listener.accept(), std::chrono::seconds(5));
+        require(accepted.has_value(), "accept factory test HTTP request");
+        auto conn = *std::move(accepted);
+        std::string raw;
+        while (!raw.contains("\r\n\r\n")) {
+            auto chunk = co_await conn.read();
+            require(chunk.has_value() && !chunk->empty(), "read HTTP headers");
+            raw += *chunk;
+        }
+        const auto head_end = raw.find("\r\n\r\n");
+        const auto head = raw.substr(0, head_end);
+        std::string lower_head = head;
+        for (char &c : lower_head) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        const auto len_pos = lower_head.find("content-length:");
+        require(len_pos != std::string::npos, "HTTP Content-Length header");
+        usize pos = len_pos + 15;
+        while (pos < lower_head.size() && lower_head[pos] == ' ') ++pos;
+        const usize content_length = std::stoull(lower_head.substr(pos));
+        while (raw.size() < head_end + 4 + content_length) {
+            auto chunk = co_await conn.read();
+            require(chunk.has_value() && !chunk->empty(), "read HTTP body");
+            raw += *chunk;
+        }
+        glz::generic json;
+        require(!glz::read_json(json, raw.substr(head_end + 4, content_length)), "parse factory request JSON");
+        captured.push_back({.head = std::move(lower_head), .body = std::move(json)});
+
+        const bool sse = status == 200 && payload.starts_with("event:");
+        const std::string reply = "HTTP/1.1 " + std::to_string(status) + (status == 200 ? " OK" : " Forbidden") +
+                                  "\r\nContent-Type: " + (sse ? "text/event-stream" : "application/json") +
+                                  "\r\nContent-Length: " + std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload;
+        auto written = co_await conn.write(std::span<const char>(reply.data(), reply.size()));
+        require(static_cast<bool>(written), "write HTTP reply");
+    }
+    co_return captured;
+}
+
+std::string minimal_anthropic_sse() {
+    return "event: message_start\ndata: "
+           "{\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"m\",\"usage\":{\"input_tokens\":1}}}\n\n"
+           "event: content_block_start\ndata: "
+           "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+           "event: content_block_delta\ndata: "
+           "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n"
+           "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+           "event: message_delta\ndata: "
+           "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n"
+           "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+}
+
+lighter::Task<std::optional<provider::ProviderCallCompletion>> complete_settled(provider::Provider &provider,
+                                                                                const provider::History &history) {
+    auto outcome = co_await provider->complete(history, {}, {}, {});
+    if (outcome.has_error()) co_return std::nullopt;
+    co_return *std::move(outcome);
+}
+
+lighter::Task<bool> complete_both(provider::Provider &first, provider::Provider &second, const provider::History &history) {
+    auto r1 = co_await first->complete(history, {}, {}, {});
+    auto r2 = co_await second->complete(history, {}, {}, {});
+    co_return r1.has_value() && r2.has_value();
+}
+
+/// Deterministic loopback tests for replay.cpp factories: vendor-prefixed Claude
+/// prompt caching, cache=false on one-shot helpers/searcher, chat_bearer
+/// inheritance, vision=false stripping in summarizer, excluding text-only
+/// helper_fallbacks from make_vision, and chat_media_resolution / chat_vision.
+lighter::Task<> test_provider_factories() {
+    auto listener = lighter::Tcp::listen("127.0.0.1", 0, {}, lighter::EventLoop::current());
+    require(listener.has_value(), "factory test listener");
+    auto port = lighter::Tcp::local_port(*listener);
+    require(port.has_value(), "factory test port");
+    const std::string base = "http://127.0.0.1:" + std::to_string(*port);
+
+    provider::History text_history;
+    provider::append_system(text_history, "SYS");
+    provider::append_user(text_history, "hello");
+
+    provider::History image_history;
+    provider::append_system(image_history, "SYS");
+    image_history.push_back(
+        {.role = provider::Role::USER,
+         .parts = {provider::TextPart{.text = "see:"}, provider::ImagePart{.media_type = "image/png", .data = "AAAA"}}});
+
+    const std::string err403 = R"({"type":"error","error":{"type":"permission_error","message":"denied"}})";
+    const std::string sse_ok = minimal_anthropic_sse();
+
+    // 1. make_chat: vendor-prefixed Claude enables prompt_cache, and chat_bearer follows chat_api_key.
+    {
+        ModelConfig cfg{
+            .bearer = false,
+            .base_url = base,
+            .provider = "anthropic",
+            .api_key = "base-key",
+            .model = "anthropic/claude-sonnet-4-5",
+            .chat_api_key = "chat-token",
+            .chat_bearer = true,
+        };
+        auto chat = make_chat(cfg);
+        auto [server_res, call_res] =
+            co_await lighter::when_all(serve_http_sequence(*listener, {{200, sse_ok}}), complete_settled(chat, text_history));
+        require(!server_res.empty() && call_res.has_value(), "make_chat call succeeds");
+        const auto &req = server_res.front();
+        require(req.head.contains("authorization: bearer chat-token") && !req.head.contains("x-api-key"),
+                "make_chat honors chat_bearer when chat_api_key is set: " + req.head);
+        require(cached(req.body) && field(req.body, "system")->is_array(),
+                "make_chat enables prompt_cache for vendor-prefixed anthropic/claude-*");
+    }
+
+    // 2. make_learner & make_searcher: one-shot Claude calls must NOT set prompt_cache.
+    {
+        Config cfg;
+        cfg.model.provider = "anthropic";
+        cfg.model.base_url = base;
+        cfg.model.api_key = "k";
+        cfg.model.model = "anthropic/claude-sonnet-4-5";
+        cfg.model.helper_fallbacks.push_back({.model = "us.anthropic.claude-3-7-sonnet", .provider = "anthropic"});
+        cfg.search.hosted.model = "claude-sonnet-4-5";
+        auto learner = make_learner(cfg.model);
+        auto searcher = make_searcher(cfg);
+        auto [server_res, call_res] = co_await lighter::when_all(
+            serve_http_sequence(*listener, {{403, err403}, {200, sse_ok}, {200, sse_ok}}), complete_both(learner, searcher, text_history));
+        require(server_res.size() == 3 && call_res, "learner fallback and searcher succeed");
+        for (const auto &req : server_res) {
+            require(!cached(req.body) && field(req.body, "system")->is_string(),
+                    "one-shot helper primary, helper fallback, and searcher disable prompt_cache");
+        }
+    }
+
+    // 3. make_vision excludes vision=false helper_fallbacks and preserves raw ImagePart on vision backup.
+    {
+        ModelConfig cfg{
+            .base_url = base,
+            .provider = "anthropic",
+            .api_key = "k",
+            .model = "primary-model",
+            .vision_model = "primary-vision",
+        };
+        cfg.helper_fallbacks.push_back({.model = "deepseek-flash", .provider = "anthropic", .vision = false});
+        cfg.helper_fallbacks.push_back({.model = "backup-vision", .provider = "anthropic", .vision = true});
+        auto vision = make_vision(cfg);
+        auto [server_res, call_res] = co_await lighter::when_all(serve_http_sequence(*listener, {{403, err403}, {200, sse_ok}}),
+                                                                 complete_settled(vision, image_history));
+        require(call_res.has_value() && server_res.size() == 2,
+                "make_vision tries primary then skips text-only fallback directly to vision backup");
+        require(field(server_res[0].body, "model")->get_string() == "primary-vision" &&
+                    field(server_res[1].body, "model")->get_string() == "backup-vision",
+                "deepseek-flash (vision=false) excluded from make_vision chain");
+        const auto &backup_blocks = field(field(server_res[1].body, "messages")->get_array()[0], "content")->get_array();
+        require(backup_blocks.size() == 2 && field(backup_blocks[1], "type")->get_string() == "image",
+                "make_vision backup receives raw image block intact");
+    }
+
+    // 4. make_summarizer DOES fail over to vision=false helper_fallback and substitutes placeholder text.
+    {
+        ModelConfig cfg{
+            .base_url = base,
+            .provider = "anthropic",
+            .api_key = "k",
+            .model = "primary-helper",
+        };
+        cfg.helper_fallbacks.push_back({.model = "deepseek-flash", .provider = "anthropic", .vision = false});
+        auto summarizer = make_summarizer(cfg);
+        auto [server_res, call_res] = co_await lighter::when_all(serve_http_sequence(*listener, {{403, err403}, {200, sse_ok}}),
+                                                                 complete_settled(summarizer, image_history));
+        require(call_res.has_value() && server_res.size() == 2, "make_summarizer fails over to text-only deepseek-flash");
+        require(field(server_res[1].body, "model")->get_string() == "deepseek-flash", "fallback model is deepseek-flash");
+        const auto &fb_blocks = field(field(server_res[1].body, "messages")->get_array()[0], "content")->get_array();
+        require(fb_blocks.size() == 2 && field(fb_blocks[1], "type")->get_string() == "text" &&
+                    field(fb_blocks[1], "text")->get_string() == provider::k_vision_omitted_placeholder,
+                "summarizer text-only fallback strips ImagePart cleanly");
+    }
+
+    // 5. make_chat (Google): chat_media_resolution overrides media_resolution and chat_vision overrides vision.
+    {
+        ModelConfig cfg{
+            .base_url = base,
+            .provider = "google",
+            .api_key = "gkey",
+            .model = "gemini-4-neon",
+            .media_resolution = "high",
+            .vision = true,
+            .chat_media_resolution = "medium",
+            .chat_vision = false,
+        };
+        const std::string google_ok =
+            R"({"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":50,"cachedContentTokenCount":40,"candidatesTokenCount":5,"totalTokenCount":55}})";
+        auto chat = make_chat(cfg);
+        auto [server_res, call_res] =
+            co_await lighter::when_all(serve_http_sequence(*listener, {{200, google_ok}}), complete_settled(chat, image_history));
+        require(!server_res.empty() && call_res.has_value(), "make_chat google call succeeds");
+        const auto &req = server_res.front();
+        require(field(*field(req.body, "generationConfig"), "mediaResolution")->get_string() == "MEDIA_RESOLUTION_MEDIUM",
+                "chat_media_resolution overrides media_resolution");
+        const auto &parts = field(field(req.body, "contents")->get_array()[0], "parts")->get_array();
+        require(parts.size() == 2 && !field(parts[1], "inlineData") &&
+                    field(parts[1], "text")->get_string() == provider::k_vision_omitted_placeholder,
+                "chat_vision=false overrides model.vision=true");
+        require(call_res->usage.input_tokens == 10 && call_res->usage.cache_read_tokens == 40,
+                "Google live response normalizes input_tokens to uncached prompt tokens");
+    }
+}
+
 } // namespace
 
 int main() {
     try {
         test_system_cache();
         test_part_cache();
+        test_vision_stripping();
         test_opencode();
         test_google();
         test_google_decision();
@@ -807,6 +1182,8 @@ int main() {
         loop.schedule(decision_chain);
         auto cooldown_chains = test_chain_cooldown_and_shared_decision();
         loop.schedule(cooldown_chains);
+        auto factories = test_provider_factories();
+        loop.schedule(factories);
         loop.run();
         std::ignore = task.value();
         std::ignore = no_retry.value();
@@ -814,6 +1191,7 @@ int main() {
         std::ignore = recorded.value();
         std::ignore = decision_chain.value();
         std::ignore = cooldown_chains.value();
+        std::ignore = factories.value();
         return 0;
     } catch (const std::exception &e) {
         std::fputs(e.what(), stderr);

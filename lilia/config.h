@@ -32,9 +32,15 @@ struct ModelFallback {
     std::string provider = "anthropic";
     bool bearer = false;
     std::string thinking_off; ///< empty means "disabled"
-    /// Thinking with this effort ("low", "medium", "high"); unset: as the
-    /// role it stands in for.
+    /// Thinking with this effort ("minimal", "low", "medium", "high"); unset:
+    /// as the role it stands in for.
     std::optional<std::string> reasoning_effort;
+    /// Optional Google generationConfig.mediaResolution ("low", "medium", "high");
+    /// unset inherits ModelConfig::media_resolution.
+    std::optional<std::string> media_resolution;
+    /// Whether this fallback model accepts images; false replaces ImagePart with
+    /// a text placeholder and excludes the link from vision-only chains (sticker tagging).
+    bool vision = true;
 };
 
 struct ModelConfig {
@@ -46,6 +52,10 @@ struct ModelConfig {
     std::string model = "deepseek-flash";
     u32 max_tokens = 4096;
     std::optional<std::string> reasoning_effort;
+    /// Optional Google generationConfig.mediaResolution ("low", "medium", "high").
+    std::optional<std::string> media_resolution;
+    /// Whether models on `base_url` accept images (text-only endpoints set false).
+    bool vision = true;
     /// Optional chat endpoint overrides; empty strings inherit the base endpoint.
     std::string chat_base_url;
     std::string chat_provider;
@@ -53,6 +63,8 @@ struct ModelConfig {
     bool chat_bearer = false;
     std::string chat_thinking_off;
     std::optional<std::string> chat_reasoning_effort;
+    std::optional<std::string> chat_media_resolution;
+    std::optional<bool> chat_vision;
     std::vector<ModelFallback> fallbacks;
     std::string helper_model;
     std::vector<ModelFallback> helper_fallbacks;

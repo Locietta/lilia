@@ -34,6 +34,10 @@ enum struct ErrorCode {
     /// The provider rejected the request because a spending cap, billing
     /// balance, or non-transient daily/monthly quota is exhausted.
     QUOTA_EXHAUSTED,
+    /// The local request failed pre-HTTP protocol validation (e.g. malformed
+    /// history, invalid role sequence, unmatched tool outcome). Never the
+    /// endpoint's fault.
+    INVALID_REQUEST,
 };
 
 struct Error {
@@ -137,7 +141,9 @@ struct Error {
         return {.kind = ErrorKind::JSON, .detail = std::move(context), .json_error = std::move(error)};
     }
 
-    static Error protocol(std::string detail) { return {.kind = ErrorKind::PROTOCOL, .detail = std::move(detail)}; }
+    static Error protocol(std::string detail, ErrorCode code = ErrorCode::NONE) {
+        return {.kind = ErrorKind::PROTOCOL, .code = code, .detail = std::move(detail)};
+    }
 
     static Error storage(std::string detail, ErrorCode code = ErrorCode::NONE) {
         return {.kind = ErrorKind::STORAGE, .code = code, .detail = std::move(detail)};

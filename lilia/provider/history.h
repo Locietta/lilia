@@ -126,6 +126,8 @@ enum struct StopKind {
 
 struct Usage {
     u64 total_tokens = 0; ///< Provider-reported total, including reasoning when available.
+    /// Uncached input tokens across all providers (excludes `cache_read_tokens`
+    /// and `cache_write_tokens`); total prompt = input + cache_read + cache_write.
     u64 input_tokens = 0;
     u64 output_tokens = 0;
     u64 cache_read_tokens = 0;

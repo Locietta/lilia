@@ -1,5 +1,6 @@
 #include "google.h"
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <map>
@@ -47,8 +48,8 @@ Result<Json> thinking_config(const ClientOptions &options) {
     auto level = text(config, "thinkingLevel");
     for (auto &c : level)
         if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
-    if (field(config, "thinkingLevel") && level != "LOW" && level != "MEDIUM" && level != "HIGH")
-        return lighter::outcome_error(Error::config("Google thinkingLevel must be LOW, MEDIUM or HIGH"));
+    if (field(config, "thinkingLevel") && level != "MINIMAL" && level != "LOW" && level != "MEDIUM" && level != "HIGH")
+        return lighter::outcome_error(Error::config("Google thinkingLevel must be MINIMAL, LOW, MEDIUM or HIGH"));
     if (generation >= 3) {
         const auto *budget = field(config, "thinkingBudget");
         const bool disable_requested = budget && budget->is_number() && budget->get_number() == 0;
@@ -60,11 +61,22 @@ Result<Json> thinking_config(const ClientOptions &options) {
     } else {
         config.get_object().erase("thinkingLevel");
         if (!level.empty() && !field(config, "thinkingBudget"))
-            config["thinkingBudget"] = level == "LOW" ? 1024 : level == "MEDIUM" ? 8192 : 24576;
+            config["thinkingBudget"] = level == "MINIMAL" ? 0 : level == "LOW" ? 1024 : level == "MEDIUM" ? 8192 : 24576;
     }
     return config;
 }
 } // namespace
+
+std::optional<std::string> normalize_media_resolution(std::string_view value) {
+    std::string upper(value);
+    for (char &c : upper) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    }
+    if (upper == "LOW" || upper == "MEDIA_RESOLUTION_LOW") return "MEDIA_RESOLUTION_LOW";
+    if (upper == "MEDIUM" || upper == "MEDIA_RESOLUTION_MEDIUM") return "MEDIA_RESOLUTION_MEDIUM";
+    if (upper == "HIGH" || upper == "MEDIA_RESOLUTION_HIGH") return "MEDIA_RESOLUTION_HIGH";
+    return std::nullopt;
+}
 
 namespace protocol {
 std::string request_url(const ClientOptions &options) {
@@ -92,12 +104,12 @@ Result<std::string> encode_complete_request(const provider::History &history, co
         if (item.role != provider::Role::ASSISTANT) signed_part = false;
         const bool instruction = provider::is_instruction(item.role);
         if (instruction && !contents.empty())
-            return lighter::outcome_error(Error::protocol("instructions must precede conversation messages"));
+            return lighter::outcome_error(Error::protocol("instructions must precede conversation messages", ErrorCode::INVALID_REQUEST));
         bool has_outcome = false;
         Array parts;
         for (const auto &part : item.parts) {
             if (instruction && !std::holds_alternative<provider::TextPart>(part))
-                return lighter::outcome_error(Error::protocol("instruction messages may contain only text"));
+                return lighter::outcome_error(Error::protocol("instruction messages may contain only text", ErrorCode::INVALID_REQUEST));
             if (const auto *opaque = std::get_if<provider::OpaquePart>(&part)) {
                 if (opaque->provider_tag == "google") {
                     auto wire = parse(opaque->payload);
@@ -135,13 +147,18 @@ Result<std::string> encode_complete_request(const provider::History &history, co
             } else if (const auto *result = std::get_if<ToolOutcome>(&part)) {
                 has_outcome = true;
                 const auto it = names.find(result->call_id);
-                if (it == names.end()) return lighter::outcome_error(Error::protocol("Google tool result has no matching call"));
+                if (it == names.end())
+                    return lighter::outcome_error(Error::protocol("Google tool result has no matching call", ErrorCode::INVALID_REQUEST));
                 parts.push_back(
                     Object{{"functionResponse", Object{{"name", it->second},
                                                        {"response", Object{{tool_outcome_is_error(result->kind) ? "error" : "output",
                                                                             render_tool_outcome(*result)}}}}}});
             } else if (const auto *image = std::get_if<provider::ImagePart>(&part)) {
-                parts.push_back(Object{{"inlineData", Object{{"mimeType", image->media_type}, {"data", image->data}}}});
+                if (options.vision) {
+                    parts.push_back(Object{{"inlineData", Object{{"mimeType", image->media_type}, {"data", image->data}}}});
+                } else {
+                    parts.push_back(Object{{"text", std::string(provider::k_vision_omitted_placeholder)}});
+                }
             }
         }
         if (provider::is_instruction(item.role)) {
@@ -155,7 +172,12 @@ Result<std::string> encode_complete_request(const provider::History &history, co
                 contents.push_back(Object{{"role", role}, {"parts", std::move(parts)}});
         }
     }
-    if (contents.empty()) return lighter::outcome_error(Error::protocol("Google request has no conversation contents"));
+    if (contents.empty())
+        return lighter::outcome_error(Error::protocol("Google request has no conversation contents", ErrorCode::INVALID_REQUEST));
+    if (text(contents.front(), "role") != "user")
+        return lighter::outcome_error(Error::protocol("Google request must start with a user turn", ErrorCode::INVALID_REQUEST));
+    if (text(contents.back(), "role") != "user")
+        return lighter::outcome_error(Error::protocol("Google request must end with a user turn", ErrorCode::INVALID_REQUEST));
     if (!system.empty()) request["systemInstruction"] = Object{{"parts", std::move(system)}};
     request["contents"] = std::move(contents);
     Json config = Object{{"maxOutputTokens", options.max_tokens}};
@@ -164,6 +186,11 @@ Result<std::string> encode_complete_request(const provider::History &history, co
         auto thinking = thinking_config(options);
         if (!thinking) return lighter::outcome_error(std::move(thinking).error());
         if (!thinking->get_object().empty()) config["thinkingConfig"] = *std::move(thinking);
+    }
+    if (options.media_resolution) {
+        auto resolution = normalize_media_resolution(*options.media_resolution);
+        if (!resolution) return lighter::outcome_error(Error::config("Google mediaResolution must be low, medium or high"));
+        config["mediaResolution"] = *std::move(resolution);
     }
     request["generationConfig"] = std::move(config);
     Array declarations;
@@ -224,10 +251,12 @@ Result<provider::ProviderCallCompletion> decode_response(std::string_view body, 
             const auto n = field(*usage, key);
             return n && n->is_number() && n->get_number() >= 0 ? static_cast<u64>(n->get_number()) : 0;
         };
-        done.usage.input_tokens = count("promptTokenCount");
+        const u64 prompt_tokens = count("promptTokenCount");
+        const u64 cached_tokens = std::min(count("cachedContentTokenCount"), prompt_tokens);
+        done.usage.input_tokens = prompt_tokens - cached_tokens;
         done.usage.total_tokens = count("totalTokenCount");
         done.usage.output_tokens = count("candidatesTokenCount") + count("thoughtsTokenCount");
-        done.usage.cache_read_tokens = count("cachedContentTokenCount");
+        done.usage.cache_read_tokens = cached_tokens;
     }
     const auto candidates = field(*value, "candidates");
     if (!candidates || !candidates->is_array() || candidates->get_array().empty()) {

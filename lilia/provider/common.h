@@ -13,6 +13,11 @@ namespace lilia::provider {
 // Provider-neutral agent vocabulary only. Concrete clients intentionally keep
 // their own history and wire types so provider-specific APIs remain available.
 
+/// Deterministic text substituted for an ImagePart when calling a text-only
+/// provider (`vision == false`), keeping role alternation and surrounding
+/// labels intact.
+inline constexpr std::string_view k_vision_omitted_placeholder = "[图片：当前模型不支持看图]";
+
 struct ToolCall {
     std::string id;
     std::string name;

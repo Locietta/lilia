@@ -135,50 +135,85 @@ provider::Provider make_provider(const std::string &kind, anthropic::ClientOptio
     return pro::make_proxy<provider::ProviderFacade, anthropic::Client>(std::move(options));
 }
 
+bool is_claude_model(std::string_view name) {
+    if (const auto slash = name.find_last_of('/'); slash != std::string_view::npos) name.remove_prefix(slash + 1);
+    std::string lower(name);
+    for (char &c : lower) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return lower.starts_with("claude") || lower.contains(".claude");
+}
+
+/// Parameters for one concrete model client; `cache` defaults to false so
+/// one-shot helpers never pay Claude cache-write surcharges by accident.
+struct ClientSpec {
+    std::string kind;
+    std::string base_url;
+    std::string api_key;
+    std::string name;
+    u32 max_tokens = 4096;
+    bool require_tool = false;
+    bool bearer = false;
+    std::string thinking_off;
+    bool cache = false;
+    std::optional<std::string> effort;
+    std::optional<std::string> service_tier;
+    std::optional<std::string> media_resolution;
+    bool vision = true;
+};
+
 /// Claude caches only when asked; `cache` false for prompts that are never
 /// sent twice, where a cache write only costs more.
-provider::Provider make_client(const ModelConfig &model, const std::string &kind, const std::string &base_url, const std::string &api_key,
-                               const std::string &name, u32 max_tokens, bool require_tool = false, bool bearer = false,
-                               const std::string &thinking_off = {}, bool cache = true, const std::optional<std::string> &effort = {},
-                               const std::optional<std::string> &service_tier = {}) {
-    if (kind == "google" || kind == "google-vertex") {
+provider::Provider make_client(const ModelConfig &model, const ClientSpec &spec) {
+    if (spec.kind == "google" || spec.kind == "google-vertex") {
         std::optional<glz::generic> thinking;
-        if (const auto level = effort ? effort : model.reasoning_effort)
+        if (const auto level = spec.effort ? spec.effort : model.reasoning_effort)
             thinking = glz::generic::object_t{{"thinkingLevel", *level}};
         else if (!model.thinking)
             thinking = glz::generic::object_t{{"thinkingBudget", 0}};
         return pro::make_proxy<provider::ProviderFacade, google::Client>(google::ClientOptions{
-            .auth = provider::api_key_auth(api_key, bearer),
-            .base_url = base_url,
-            .model = name,
-            .service_tier = service_tier ? service_tier : model.service_tier,
-            .max_tokens = max_tokens,
+            .auth = provider::api_key_auth(spec.api_key, spec.bearer),
+            .base_url = spec.base_url,
+            .model = spec.name,
+            .service_tier = spec.service_tier ? spec.service_tier : model.service_tier,
+            .max_tokens = spec.max_tokens,
             .thinking = std::move(thinking),
-            .kind = kind,
-            .require_tool = require_tool,
+            .media_resolution = spec.media_resolution ? spec.media_resolution : model.media_resolution,
+            .kind = spec.kind,
+            .require_tool = spec.require_tool,
+            .vision = spec.vision,
         });
     }
-    return make_provider(kind, anthropic::ClientOptions{
-                                   .auth = provider::api_key_auth(api_key, bearer),
-                                   .base_url = base_url,
-                                   .model = name,
-                                   .reasoning_effort = effort ? effort : model.reasoning_effort,
-                                   .disable_thinking = !model.thinking,
-                                   .thinking_off = thinking_off.empty() ? "disabled" : thinking_off,
-                                   .require_tool = require_tool,
-                                   .max_tokens = max_tokens,
-                                   .prompt_cache = cache && name.starts_with("claude"),
-                               });
+    return make_provider(spec.kind, anthropic::ClientOptions{
+                                        .auth = provider::api_key_auth(spec.api_key, spec.bearer),
+                                        .base_url = spec.base_url,
+                                        .model = spec.name,
+                                        .reasoning_effort = spec.effort ? spec.effort : model.reasoning_effort,
+                                        .disable_thinking = !model.thinking,
+                                        .thinking_off = spec.thinking_off.empty() ? "disabled" : spec.thinking_off,
+                                        .require_tool = spec.require_tool,
+                                        .max_tokens = spec.max_tokens,
+                                        .prompt_cache = spec.cache && is_claude_model(spec.name),
+                                        .vision = spec.vision,
+                                    });
 }
 
 } // namespace
 
 provider::Provider make_chat(const ModelConfig &model) {
     const bool own = !model.chat_base_url.empty();
-    return make_client(model, model.chat_provider.empty() ? model.provider : model.chat_provider,
-                       own ? model.chat_base_url : model.base_url, model.chat_api_key.empty() ? model.api_key : model.chat_api_key,
-                       model.model, model.max_tokens, false, (own ? model.chat_bearer : model.bearer),
-                       own ? model.chat_thinking_off : std::string(), true, model.chat_reasoning_effort);
+    const bool own_key = !model.chat_api_key.empty();
+    return make_client(model, {.kind = model.chat_provider.empty() ? model.provider : model.chat_provider,
+                               .base_url = own ? model.chat_base_url : model.base_url,
+                               .api_key = own_key ? model.chat_api_key : model.api_key,
+                               .name = model.model,
+                               .max_tokens = model.max_tokens,
+                               .bearer = own_key ? model.chat_bearer : model.bearer,
+                               .thinking_off = own ? model.chat_thinking_off : std::string(),
+                               .cache = true,
+                               .effort = model.chat_reasoning_effort,
+                               .media_resolution = model.chat_media_resolution,
+                               .vision = model.chat_vision.value_or(model.vision)});
 }
 
 std::vector<chat::Responder::NamedProvider> make_fallbacks(const ModelConfig &model) {
@@ -187,10 +222,18 @@ std::vector<chat::Responder::NamedProvider> make_fallbacks(const ModelConfig &mo
         const bool own = !fallback.base_url.empty();
         fallbacks.push_back({
             .model = fallback.model,
-            .provider = make_client(model, own ? fallback.provider : model.provider, own ? fallback.base_url : model.base_url,
-                                    fallback.api_key.empty() ? model.api_key : fallback.api_key, fallback.model, model.max_tokens, false,
-                                    (fallback.api_key.empty() ? model.bearer : fallback.bearer), fallback.thinking_off, true,
-                                    fallback.reasoning_effort, fallback.service_tier),
+            .provider = make_client(model, {.kind = own ? fallback.provider : model.provider,
+                                            .base_url = own ? fallback.base_url : model.base_url,
+                                            .api_key = fallback.api_key.empty() ? model.api_key : fallback.api_key,
+                                            .name = fallback.model,
+                                            .max_tokens = model.max_tokens,
+                                            .bearer = fallback.api_key.empty() ? model.bearer : fallback.bearer,
+                                            .thinking_off = fallback.thinking_off,
+                                            .cache = true,
+                                            .effort = fallback.reasoning_effort,
+                                            .service_tier = fallback.service_tier,
+                                            .media_resolution = fallback.media_resolution,
+                                            .vision = fallback.vision}),
         });
     }
     return fallbacks;
@@ -199,18 +242,38 @@ std::vector<chat::Responder::NamedProvider> make_fallbacks(const ModelConfig &mo
 namespace {
 
 /// A role on `base_url` calling `name`, with `model.helper_fallbacks` behind it.
-provider::Provider make_helper(const ModelConfig &model, const std::string &name, u32 max_tokens, bool require_tool = false) {
+/// When `require_vision` is true (sticker tagging), the primary never strips
+/// images and text-only (`!fallback.vision`) helper fallbacks are skipped.
+provider::Provider make_helper(const ModelConfig &model, const std::string &name, u32 max_tokens, bool require_tool = false,
+                               bool require_vision = false) {
     std::vector<provider::Link> links;
-    links.push_back(
-        {name, make_client(model, model.provider, model.base_url, model.api_key, name, max_tokens, require_tool, model.bearer)});
+    links.push_back({name, make_client(model, {.kind = model.provider,
+                                               .base_url = model.base_url,
+                                               .api_key = model.api_key,
+                                               .name = name,
+                                               .max_tokens = max_tokens,
+                                               .require_tool = require_tool,
+                                               .bearer = model.bearer,
+                                               .cache = false,
+                                               .vision = require_vision ? true : model.vision})});
     for (const auto &fallback : model.helper_fallbacks) {
+        if (require_vision && !fallback.vision) continue;
         const bool own = !fallback.base_url.empty();
         links.push_back({
             fallback.model,
-            make_client(model, own ? fallback.provider : model.provider, own ? fallback.base_url : model.base_url,
-                        fallback.api_key.empty() ? model.api_key : fallback.api_key, fallback.model, max_tokens, require_tool,
-                        (fallback.api_key.empty() ? model.bearer : fallback.bearer), fallback.thinking_off, true, fallback.reasoning_effort,
-                        fallback.service_tier),
+            make_client(model, {.kind = own ? fallback.provider : model.provider,
+                                .base_url = own ? fallback.base_url : model.base_url,
+                                .api_key = fallback.api_key.empty() ? model.api_key : fallback.api_key,
+                                .name = fallback.model,
+                                .max_tokens = max_tokens,
+                                .require_tool = require_tool,
+                                .bearer = fallback.api_key.empty() ? model.bearer : fallback.bearer,
+                                .thinking_off = fallback.thinking_off,
+                                .cache = false,
+                                .effort = fallback.reasoning_effort,
+                                .service_tier = fallback.service_tier,
+                                .media_resolution = fallback.media_resolution,
+                                .vision = fallback.vision}),
         });
     }
     return provider::make_chain(std::move(links), std::chrono::seconds(model.timeout_seconds));
@@ -218,7 +281,7 @@ provider::Provider make_helper(const ModelConfig &model, const std::string &name
 
 } // namespace
 
-provider::Provider make_vision(const ModelConfig &model) { return make_helper(model, model.vision_model, 400); }
+provider::Provider make_vision(const ModelConfig &model) { return make_helper(model, model.vision_model, 400, false, true); }
 
 provider::Provider make_learner(const ModelConfig &model) { return make_helper(model, model.helper(), 1'000, true); }
 
@@ -264,10 +327,18 @@ provider::Provider make_searcher(const Config &config) {
     const auto &model = config.model;
     const auto &hosted = config.search.hosted;
     const bool own = !hosted.base_url.empty();
-    return make_client(model, own ? hosted.provider : model.provider, own ? hosted.base_url : model.base_url,
-                       hosted.api_key.empty() ? model.api_key : hosted.api_key, hosted.model.empty() ? model.helper() : hosted.model, 1'200,
-                       false, (hosted.api_key.empty() ? model.bearer : hosted.bearer), hosted.thinking_off, true, hosted.reasoning_effort,
-                       hosted.service_tier);
+    return make_client(model, {.kind = own ? hosted.provider : model.provider,
+                               .base_url = own ? hosted.base_url : model.base_url,
+                               .api_key = hosted.api_key.empty() ? model.api_key : hosted.api_key,
+                               .name = hosted.model.empty() ? model.helper() : hosted.model,
+                               .max_tokens = 1'200,
+                               .bearer = hosted.api_key.empty() ? model.bearer : hosted.bearer,
+                               .thinking_off = hosted.thinking_off,
+                               .cache = false,
+                               .effort = hosted.reasoning_effort,
+                               .service_tier = hosted.service_tier,
+                               .media_resolution = hosted.media_resolution,
+                               .vision = hosted.vision});
 }
 
 namespace {

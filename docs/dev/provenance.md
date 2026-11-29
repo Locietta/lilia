@@ -29,12 +29,21 @@ Local changes since the copy:
 - `provider::SchemaProperty::items` (array element schema), the same change as
   on liminal's `codex/skills-questions-task-plan` branch.
 - `anthropic::ClientOptions::prompt_cache` asks Claude for prompt caching:
-  top-level automatic caching, a breakpoint on the last tool, and `system` sent
-  as text blocks (one per instruction item) with a breakpoint after the leading
-  SYSTEM part. Without it `system` stays the single string liminal sends.
-- `provider::TextPart::cache` marks the end of a stable prefix inside the
-  messages; with `prompt_cache` the text block gets a breakpoint (lilia: the
-  chat log, before the per-call tail).
+  a breakpoint on the last tool and `system` sent as text blocks (one per
+  instruction item) with a breakpoint after the leading SYSTEM part, plus
+  top-level automatic caching when no message block carries an explicit
+  breakpoint. Without it `system` stays the single string liminal sends.
+- `provider::TextPart::cache` and `ToolOutcome::cache` mark the end of a stable
+  prefix inside the messages; with `prompt_cache` the text or `tool_result`
+  block gets a breakpoint (lilia: the chat log or round > 0 tool outcome,
+  before the per-call tail) and top-level automatic caching is omitted so the
+  changing tail is not written to cache.
+- `anthropic::ClientOptions::vision` (default `true`): when `false`, `ImagePart`
+  is replaced with `provider::k_vision_omitted_placeholder` so text-only
+  fallback endpoints never receive image blocks or empty user turns.
+- `ErrorCode::INVALID_REQUEST` marks pre-HTTP request-encoding rejections so
+  `FallbackBreaker` treats them as request-intrinsic rather than endpoint
+  failures.
 - `compact.{h,cpp}` and the `compact` convention of `ProviderFacade` were
   removed (2026-10-19): lilia keeps its own summaries and never compacts a
   transcript.

@@ -52,6 +52,9 @@ struct ClientOptions {
     /// Header that carries CallContext::session (e.g. OpenCode's
     /// "x-opencode-session"); empty, or an empty session, sends none.
     std::string session_header;
+    /// Whether the model accepts inline image blocks; when false, ImagePart is
+    /// replaced with provider::k_vision_omitted_placeholder.
+    bool vision = true;
 };
 
 /// Anthropic Messages API client, conforming to provider::ProviderFacade.

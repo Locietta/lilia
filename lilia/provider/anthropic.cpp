@@ -50,6 +50,8 @@ struct ToolResultBlock {
     std::string tool_use_id;
     std::string content;
     bool is_error = false;
+    /// Requests only: a cache breakpoint after this block.
+    std::optional<CacheControl> cache_control;
 };
 
 struct ThinkingBlock {
@@ -238,6 +240,8 @@ struct WireHistory {
     /// same from call to call (DEVELOPER text carries the time and chat state).
     usize stable_system = 0;
     std::vector<wire::Message> messages;
+    /// True when at least one encoded message block carries an explicit cache_control.
+    bool message_cached = false;
 };
 
 void append_instruction(WireHistory &serialized, provider::Role role, std::string_view text) {
@@ -271,9 +275,10 @@ std::string_view without_trailing_space(std::string_view text) {
     return last == std::string_view::npos ? std::string_view{} : text.substr(0, last + 1);
 }
 
-/// `prompt_cache` keeps the breakpoints text parts ask for; without it they
-/// are dropped.
-Result<WireHistory> to_wire(const provider::History &history, bool prompt_cache) {
+/// `prompt_cache` keeps the breakpoints message parts ask for; without it they
+/// are dropped. When `vision` is false, ImageParts are replaced with a
+/// deterministic text placeholder.
+Result<WireHistory> to_wire(const provider::History &history, bool prompt_cache, bool vision) {
     WireHistory serialized;
     serialized.messages.reserve(history.size());
     bool conversation_started = false;
@@ -281,14 +286,15 @@ Result<WireHistory> to_wire(const provider::History &history, bool prompt_cache)
     for (const auto &item : history) {
         const bool instruction = provider::is_instruction(item.role);
         if (instruction && conversation_started) {
-            return outcome_error(Error::protocol("system and developer instructions must precede conversation messages"));
+            return outcome_error(
+                Error::protocol("system and developer instructions must precede conversation messages", ErrorCode::INVALID_REQUEST));
         }
         if (instruction) {
             for (const auto &part : item.parts) {
                 if (const auto *text = std::get_if<provider::TextPart>(&part)) {
                     append_instruction(serialized, item.role, text->text);
                 } else {
-                    return outcome_error(Error::protocol("instruction messages may contain only text"));
+                    return outcome_error(Error::protocol("instruction messages may contain only text", ErrorCode::INVALID_REQUEST));
                 }
             }
             continue;
@@ -306,20 +312,29 @@ Result<WireHistory> to_wire(const provider::History &history, bool prompt_cache)
                 // would never be read again. (Empty text blocks are refused.)
                 const auto trimmed = without_trailing_space(text->text);
                 if (trimmed.empty()) continue;
+                const bool cached = prompt_cache && text->cache;
+                if (cached) serialized.message_cached = true;
                 message.content.push_back(wire::TextBlock{
                     .text = std::string(trimmed),
-                    .cache_control = prompt_cache && text->cache ? std::optional(wire::CacheControl{}) : std::nullopt,
+                    .cache_control = cached ? std::optional(wire::CacheControl{}) : std::nullopt,
                 });
             } else if (const auto *call = std::get_if<provider::ToolCall>(&part)) {
                 message.content.push_back(*call);
             } else if (const auto *result = std::get_if<ToolOutcome>(&part)) {
+                const bool cached = prompt_cache && result->cache;
+                if (cached) serialized.message_cached = true;
                 message.content.push_back(wire::ToolResultBlock{
                     .tool_use_id = result->call_id,
                     .content = std::string(without_trailing_space(render_tool_outcome(*result))),
                     .is_error = tool_outcome_is_error(result->kind),
+                    .cache_control = cached ? std::optional(wire::CacheControl{}) : std::nullopt,
                 });
             } else if (const auto *image = std::get_if<provider::ImagePart>(&part)) {
-                message.content.push_back(wire::ImageBlock{.source = {.media_type = image->media_type, .data = image->data}});
+                if (vision) {
+                    message.content.push_back(wire::ImageBlock{.source = {.media_type = image->media_type, .data = image->data}});
+                } else {
+                    message.content.push_back(wire::TextBlock{.text = std::string(provider::k_vision_omitted_placeholder)});
+                }
             } else if (const auto *opaque = std::get_if<provider::OpaquePart>(&part)) {
                 if (opaque->provider_tag != k_provider_tag) {
                     continue; // another provider's private state
@@ -930,10 +945,11 @@ Error decode_status_error(int status, std::string_view body, std::string request
 
 Result<std::string> encode_complete_request(const provider::History &history, const std::vector<provider::ToolDefinition> &tools,
                                             const ClientOptions &options) {
-    auto wire_history = to_wire(history, options.prompt_cache);
+    auto wire_history = to_wire(history, options.prompt_cache, options.vision);
     if (!wire_history) {
         return outcome_error(std::move(wire_history).error());
     }
+    const bool message_cached = wire_history->message_cached;
     wire::MessageRequest request{
         .model = options.model,
         .max_tokens = options.max_tokens,
@@ -967,7 +983,10 @@ Result<std::string> encode_complete_request(const provider::History &history, co
         request.tools = std::move(encoded_tools);
         if (options.require_tool) request.tool_choice = wire::MessageRequest::ToolChoice{.type = "any"};
     }
-    if (options.prompt_cache) request.cache_control = wire::CacheControl{};
+    // Emit top-level automatic caching only when the caller did not already
+    // place an explicit message breakpoint; otherwise automatic caching would
+    // also write the changing trailing tail into the cache on every call.
+    if (options.prompt_cache && !message_cached) request.cache_control = wire::CacheControl{};
     if (options.reasoning_effort) {
         request.thinking = wire::MessageRequest::Thinking{};
         request.output_config = wire::MessageRequest::OutputConfig{.effort = *options.reasoning_effort};
