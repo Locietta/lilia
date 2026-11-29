@@ -154,6 +154,12 @@ provider::DecisionRequest build_jargon_compare_decision(std::string_view first, 
 /// nullopt when `is_similar` is missing from the decision result.
 std::optional<bool> parse_jargon_compare_decision(const provider::DecisionResult &result, double similar_threshold);
 
+/// Decision API classification of whether each slang term applies across groups
+/// ("global") or is specific to one group/circle ("group").
+provider::DecisionRequest build_jargon_scope_decision(const std::vector<store::Jargon> &terms);
+/// One entry per term in `terms`: "global", "group", or nullopt if missing/invalid.
+std::vector<std::optional<std::string>> parse_jargon_scope_decision(const provider::DecisionResult &result, usize count);
+
 /// Whether chats `a` and `b` share learned material under `groups` (each a
 /// sharing group; 0 means every chat). Empty `groups`: everything is shared;
 /// `b` == 0 (learned before chats were recorded) is shared everywhere.

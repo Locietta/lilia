@@ -17,6 +17,7 @@
 #include <lighter/async/io/watcher.h>
 #include <lighter/async/runtime/task_group.h>
 
+#include <lilia/calls.h>
 #include <lilia/chat/responder.h>
 #include <lilia/chat/trigger.h>
 #include <lilia/learn/learner.h>
@@ -1246,17 +1247,63 @@ Task<int> classify_jargon_scope(Config config, usize limit) {
         std::fprintf(stderr, "%s\n", terms.error().message().c_str());
         co_return 1;
     }
+    if (terms->empty()) {
+        print("没有需要分类的历史黑话");
+        co_return 0;
+    }
+    usize updated = 0;
+    usize global_count = 0;
+    usize group_count = 0;
+    if (auto decision = make_decision(config)) {
+        const auto deadline =
+            std::chrono::seconds(config.decision.fallbacks.empty() ? config.decision.timeout_seconds : config.decision.timeout_seconds * 2);
+        const auto now = [] {
+            return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        };
+        for (usize offset = 0; offset < terms->size(); offset += k_review_batch) {
+            const usize end = std::min(terms->size(), offset + k_review_batch);
+            std::vector<store::Jargon> batch(terms->begin() + static_cast<std::ptrdiff_t>(offset),
+                                             terms->begin() + static_cast<std::ptrdiff_t>(end));
+            const auto request = learn::build_jargon_scope_decision(batch);
+            store::LlmCall call{
+                .time = now(), .chat = {.type = "learn", .id = 0}, .model = config.decision.model, .purpose = "decision:jargon_scope"};
+            auto result = co_await decide_recorded(*decision, request, deadline, *store, call);
+            if (result.has_error()) {
+                log::warn("decision:jargon_scope batch failed: {}", call.error);
+                continue;
+            }
+            const auto verdicts = learn::parse_jargon_scope_decision(*result, batch.size());
+            for (usize i = 0; i < batch.size(); ++i) {
+                if (!verdicts[i]) continue;
+                if (auto set = store->set_jargon_scope(batch[i].id, *verdicts[i]); set.has_error()) {
+                    log::error("cannot set jargon scope for {}: {}", batch[i].id, set.error().message());
+                    continue;
+                }
+                ++updated;
+                if (*verdicts[i] == "global")
+                    ++global_count;
+                else
+                    ++group_count;
+            }
+        }
+        print(std::format("已通过 decision 模型分类 {}/{} 条历史黑话范围（global: {}，group: {}）", updated, terms->size(), global_count,
+                          group_count));
+        co_return 0;
+    }
     lighter::TaskGroup tasks(lighter::EventLoop::current());
     learn::Learner learner(config.learning, config.chat.name, config.chat.aliases, *store, make_learner(config.model),
                            [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
-    learner.decision = make_decision(config);
-    learner.decision_config = config.decision;
-    usize updated = 0;
     for (const auto &term : *terms) {
         co_await learner.infer(term);
-        if (auto after = store->jargon_by_content(term.content); after.has_value() && *after && !(*after)->scope.empty()) ++updated;
+        if (auto after = store->jargon_by_content(term.content); after.has_value() && *after && !(*after)->scope.empty()) {
+            ++updated;
+            if ((*after)->scope == "global")
+                ++global_count;
+            else
+                ++group_count;
+        }
     }
-    print(std::format("已分类 {}/{} 条历史黑话范围", updated, terms->size()));
+    print(std::format("已分类 {}/{} 条历史黑话范围（global: {}，group: {}）", updated, terms->size(), global_count, group_count));
     co_await tasks.join();
     co_return 0;
 }

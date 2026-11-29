@@ -636,6 +636,25 @@ lighter::Task<> test_decision_review_and_jargon() {
     gen_state->requests.clear();
     co_await lurk_learner.learn(999, {{.sender = 7, .text = "测试"}});
     require(gen_state->requests.size() == 1, "unshared lurk group skips expression learning and runs jargon only");
+
+    // Batch jargon scope classification via decision model.
+    const std::vector<store::Jargon> scope_terms{
+        {.id = 1, .content = "破防", .meaning = "网络流行语，指心态崩了或被戳中痛处"},
+        {.id = 2, .content = "老王茶馆", .meaning = "群友老王在群里经常开的语音房"},
+        {.id = 3, .content = "未知词", .meaning = "测试缺省"},
+    };
+    const auto scope_req = learn::build_jargon_scope_decision(scope_terms);
+    require(scope_req.questions.size() == 3 && scope_req.questions.contains("term_1") &&
+                scope_req.questions.at("term_1").kind == provider::DecisionQuestionKind::CHOICE &&
+                scope_req.questions.at("term_1").criteria.contains("global") && scope_req.questions.at("term_1").criteria.contains("group"),
+            "jargon scope decision builds one CHOICE question per term");
+    provider::DecisionResult scope_res;
+    scope_res.answers["term_1"] = {.kind = provider::DecisionQuestionKind::CHOICE, .confidence = 0.95, .choice = "global"};
+    scope_res.answers["term_2"] = {.kind = provider::DecisionQuestionKind::CHOICE, .confidence = 0.90, .choice = "group"};
+    scope_res.answers["term_3"] = {.kind = provider::DecisionQuestionKind::CHOICE, .confidence = 0.50, .choice = "invalid"};
+    const auto verdicts = learn::parse_jargon_scope_decision(scope_res, scope_terms.size());
+    require(verdicts.size() == 3 && verdicts[0] == "global" && verdicts[1] == "group" && !verdicts[2].has_value(),
+            "jargon scope decision parses global/group and ignores invalid answers");
 }
 
 } // namespace
