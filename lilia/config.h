@@ -355,6 +355,10 @@ struct DecisionConfig {
     bool review = true;
     /// Stage 3: pre-gate unaddressed, non-active-window group turns before waking the chat model.
     bool speaking_gate = true;
+    /// Stage 4: classify inline chat images as high vs medium resolution
+    /// (per-part Gemini Part.mediaResolution.level) so dense/small-text
+    /// screenshots stay crisp while ordinary photos and memes save ~50% image tokens.
+    bool image_resolution = false;
 
     /// Probability thresholds (0..1):
     /// jargon_compare: p(similar) >= threshold => ordinary word (not slang).
@@ -377,6 +381,8 @@ struct DecisionConfig {
     u32 gate_bypass_window_seconds = 120;
     /// Include archived images of new messages in speaking_gate input.
     bool gate_images = true;
+    /// image_resolution: p(needs_high_resolution) >= threshold => "high", else "medium".
+    double image_resolution_high_threshold = 0.35;
 };
 
 struct Config {

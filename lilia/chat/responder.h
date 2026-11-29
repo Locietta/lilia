@@ -156,6 +156,9 @@ struct Responder {
         struct FrozenRow {
             std::string text;
             std::vector<store::MediaRecord> media;
+            /// Frozen per-media resolution hints (aligned with `media`), keeping
+            /// cached prefixes immutable across rounds and turns.
+            std::vector<std::optional<std::string>> media_resolutions;
         };
         std::map<i64, FrozenRow> frozen_rows;
         /// Whom each shown row is said to, by row; a row's never change.

@@ -56,6 +56,17 @@ void PictureCache::remember_chat_failure(const std::filesystem::path &path) {
     chat_failures.insert_or_assign(key, inserted_at + std::chrono::minutes(1));
 }
 
+void PictureCache::remember_resolution(const std::string &sha1, std::string resolution) {
+    if (sha1.empty() || resolution.empty()) return;
+    if (resolution_by_sha1.size() >= 512 && !resolution_by_sha1.contains(sha1)) resolution_by_sha1.clear();
+    resolution_by_sha1.insert_or_assign(sha1, std::move(resolution));
+}
+
+std::optional<std::string> PictureCache::resolution_of(const std::string &sha1) const {
+    if (const auto it = resolution_by_sha1.find(sha1); it != resolution_by_sha1.end()) return it->second;
+    return std::nullopt;
+}
+
 bool is_shown_chat_media(const store::MediaRecord &record) {
     if (record.status != "stored" || record.sha1.empty()) return false;
     return record.kind == "image" || (record.kind == "sticker" && record.description.empty());
@@ -106,6 +117,7 @@ Pictures pictures_of_media(const std::filesystem::path &data_dir, const std::vec
             auto &shown = out[row.row_id];
             shown.parts.push_back(provider::ImagePart{.media_type = cached->media_type, .data = cached->base64});
             shown.notes.push_back(cached->animation_note);
+            shown.sha1s.push_back(record.sha1);
         }
     }
     return out;

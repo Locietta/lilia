@@ -46,6 +46,9 @@ struct PictureAttachments {
     /// Text placed before each picture; same size as `parts`, empty for a
     /// static one. A note belongs to its own image, not the whole line.
     std::vector<std::string> notes;
+    /// Content SHA-1 for each picture when loaded from archived media; same
+    /// size as `parts` when populated (empty otherwise).
+    std::vector<std::string> sha1s;
 };
 
 /// The pictures models are shown, by row (chat/pictures.h).

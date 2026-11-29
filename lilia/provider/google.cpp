@@ -155,7 +155,13 @@ Result<std::string> encode_complete_request(const provider::History &history, co
                                                                             render_tool_outcome(*result)}}}}}});
             } else if (const auto *image = std::get_if<provider::ImagePart>(&part)) {
                 if (options.vision) {
-                    parts.push_back(Object{{"inlineData", Object{{"mimeType", image->media_type}, {"data", image->data}}}});
+                    Object inline_part{{"inlineData", Object{{"mimeType", image->media_type}, {"data", image->data}}}};
+                    if (image->media_resolution) {
+                        auto resolution = normalize_media_resolution(*image->media_resolution);
+                        if (!resolution) return lighter::outcome_error(Error::config("Google mediaResolution must be low, medium or high"));
+                        inline_part["mediaResolution"] = Object{{"level", *std::move(resolution)}};
+                    }
+                    parts.push_back(std::move(inline_part));
                 } else {
                     parts.push_back(Object{{"text", std::string(provider::k_vision_omitted_placeholder)}});
                 }

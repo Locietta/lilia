@@ -4360,6 +4360,118 @@ Task<> test_sticker_cache_and_invalidation() {
     std::filesystem::remove_all(dir, ec);
 }
 
+Task<> test_adaptive_image_resolution() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("lilia-test-img-res-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir / "media");
+    const auto png_high =
+        *net::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nVQAAAAASUVORK5CYII=");
+    const auto png_med =
+        *net::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==");
+    const auto sha_high = net::sha1_hex(png_high);
+    const auto sha_med = net::sha1_hex(png_med);
+    const auto b64_high = net::base64_encode(png_high);
+    std::ofstream(dir / "media" / "high.png", std::ios::binary) << png_high;
+    std::ofstream(dir / "media" / "med.png", std::ios::binary) << png_med;
+
+    h.config.data_dir = dir.string();
+    h.config.decision.enabled = true;
+    h.config.decision.speaking_gate = true;
+    h.config.decision.gate_images = true;
+    h.config.decision.image_resolution = true;
+    h.config.decision.image_resolution_high_threshold = 0.35;
+
+    auto dec_state = std::make_shared<test::FakeDecisionClient::State>();
+    h.responder->decision = test::fake_decision_client(dec_state);
+    h.model->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        return std::vector{test::tool_call("stay_silent", R"({"reason":"ok"})")};
+    };
+
+    const auto image_resolutions = [](const provider::History &history) {
+        std::vector<std::optional<std::string>> out;
+        for (const auto &item : history)
+            for (const auto &part : item.parts)
+                if (const auto *img = std::get_if<provider::ImagePart>(&part)) out.push_back(img->media_resolution);
+        return out;
+    };
+
+    // 1. Unaddressed turn passing speaking_gate piggybacks img_res_1 onto the SAME gate decision call (0 extra calls).
+    dec_state->answer = [&](const provider::DecisionRequest &req) {
+        auto out = gate_result(0.90, "group", 0.10);
+        if (req.questions.contains("img_res_1")) {
+            out.answers["img_res_1"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.12, .confidence = 0.88};
+        }
+        return out;
+    };
+    std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("[图片]")});
+    require(
+        h.store.add_media({.chat = k_chat, .message_id = 1, .kind = "image", .status = "stored", .sha1 = sha_med, .path = "media/med.png"})
+            .has_value(),
+        "add meme image");
+    co_await h.responder->run_turn(k_chat);
+    require(dec_state->requests.size() == 1 && dec_state->requests.front().questions.contains("img_res_1"),
+            "speaking_gate piggybacks img_res_1 with zero separate image_resolution calls");
+    const auto res1 = image_resolutions(h.model->requests.back());
+    require(res1.size() == 1 && res1.front() == "medium", "meme image routed to medium resolution via gate piggyback");
+
+    // 2. Addressed turn bypasses speaking_gate and classifies new screenshot concurrently via decision:image_resolution;
+    //    previously cached meme keeps its frozen medium resolution with zero re-classification.
+    dec_state->answer = [&](const provider::DecisionRequest &req) {
+        provider::DecisionResult out;
+        if (req.questions.contains("needs_high_resolution")) {
+            bool is_high = false;
+            for (const auto &part : req.input) {
+                if (const auto *img = std::get_if<provider::DecisionImagePart>(&part); img && img->data == b64_high) is_high = true;
+            }
+            out.answers["needs_high_resolution"] = {
+                .kind = provider::DecisionQuestionKind::NOUL, .probability = is_high ? 0.88 : 0.10, .confidence = 0.88};
+        }
+        return out;
+    };
+    std::ignore = h.say(2, 20002, "小红", {onebot::at_segment(k_self), onebot::text_segment(" 帮我看下这个报错 [图片]")});
+    require(
+        h.store
+            .add_media({.chat = k_chat, .message_id = 2, .kind = "image", .status = "stored", .sha1 = sha_high, .path = "media/high.png"})
+            .has_value(),
+        "add screenshot image");
+    co_await h.responder->run_turn(k_chat);
+    require(dec_state->requests.size() == 2 && dec_state->requests.back().questions.contains("needs_high_resolution"),
+            "addressed turn classifies only the new unclassified screenshot");
+    const auto res2 = image_resolutions(h.model->requests.back());
+    require(res2.size() == 2 && res2[0] == "medium" && res2[1] == "high",
+            "frozen row 1 stays medium while new dense-text row 2 routes to high");
+
+    // 3. Subsequent turn with no new images makes zero decision calls and preserves frozen resolutions.
+    std::ignore = h.say(3, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 看到了吗")});
+    co_await h.responder->run_turn(k_chat);
+    require(dec_state->requests.size() == 2, "cached/frozen images trigger zero extra decision calls");
+    const auto res3 = image_resolutions(h.model->requests.back());
+    require(res3.size() == 2 && res3[0] == "medium" && res3[1] == "high", "frozen resolutions remain immutable across turns");
+
+    // 4. Decision error fails open to "high" and still freezes cleanly without blocking the turn.
+    const auto png_err =
+        *net::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mP8z8AAAAMBAQAY3Y2wAAAAAElFTkSuQmCC");
+    const auto sha_err = net::sha1_hex(png_err);
+    std::ofstream(dir / "media" / "err.png", std::ios::binary) << png_err;
+    dec_state->answer = nullptr;
+    dec_state->failure = Error::api("overloaded_error", "decision backend down", "", false);
+    std::ignore = h.say(4, 20002, "小红", {onebot::at_segment(k_self), onebot::text_segment(" 这张呢 [图片]")});
+    require(
+        h.store.add_media({.chat = k_chat, .message_id = 4, .kind = "image", .status = "stored", .sha1 = sha_err, .path = "media/err.png"})
+            .has_value(),
+        "add fallback image");
+    co_await h.responder->run_turn(k_chat);
+    const auto res4 = image_resolutions(h.model->requests.back());
+    require(res4.size() == 3 && res4[0] == "medium" && res4[1] == "high" && res4[2] == "high",
+            "decision error fails open to high resolution without disturbing prior frozen rows");
+
+    co_await tasks.join();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -4428,7 +4540,8 @@ int main() {
                            &test_frozen_rows_and_gate_unfrozen,
                            &test_gate_bypass_window_and_refresh_no_embed,
                            &test_sender_names_cache_and_send_sticker_by_id,
-                           &test_sticker_cache_and_invalidation}) {
+                           &test_sticker_cache_and_invalidation,
+                           &test_adaptive_image_resolution}) {
             lighter::EventLoop loop;
             auto task = test();
             loop.schedule(task);

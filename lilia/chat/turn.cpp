@@ -41,6 +41,8 @@ namespace {
 
 /// MaiBot's model loop: rounds per turn (its 16 since 074a8f41).
 constexpr usize k_max_rounds = 16;
+/// Maximum newly arrived images classified per turn via decision:image_resolution.
+constexpr usize k_max_image_resolution_batch = 4;
 
 constexpr std::string_view k_speaker_role = "你在 QQ 聊天里就是{name}：每次决定接下来要不要说话、回应哪条消息；"
                                             "要说话，就由你写出要发的话。";
@@ -175,6 +177,120 @@ std::optional<provider::ToolCall> textual_call(std::string_view text, const std:
     return provider::ToolCall{.name = reply ? "reply" : "stay_silent", .input = std::move(input)};
 }
 
+Task<> classify_one_image_resolution(Responder *r, store::ChatKey chat, std::string sha1, std::string media_type, std::string data) {
+    if (!r->decision) co_return;
+    const auto started = std::chrono::steady_clock::now();
+    const auto req = build_image_resolution_request(media_type, data);
+    store::LlmCall call{.time = r->now(), .chat = chat, .model = r->config.decision.model, .purpose = "decision:image_resolution"};
+    const u32 base_s = std::min<u32>(r->config.decision.timeout_seconds, 4);
+    const auto deadline = std::chrono::seconds(r->config.decision.fallbacks.empty() ? base_s : std::min<u32>(base_s * 2, 6));
+    auto res = co_await decide_recorded(*r->decision, req, deadline, r->store, call);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+    if (res.has_error()) {
+        log::warn("{} image resolution decision failed after {} ms ({}); defaulting to high", describe(chat), ms, call.error);
+        co_return;
+    }
+    const auto verdict = evaluate_image_resolution(*res, r->config.decision.image_resolution_high_threshold);
+    if (!verdict) {
+        log::warn("{} image resolution decision incomplete after {} ms; defaulting to high", describe(chat), ms);
+        co_return;
+    }
+    if (!r->picture_cache.resolution_of(sha1).has_value()) r->picture_cache.remember_resolution(sha1, verdict->level);
+    log::info("{} image {} resolution: {} (p_high={:.2f}) in {} ms ({} in tokens)", describe(chat),
+              sha1.size() > 8 ? sha1.substr(0, 8) : sha1, verdict->level, verdict->high_probability, ms, call.input_tokens);
+}
+
+Task<> classify_window_images(Responder *r, store::ChatKey chat, std::vector<store::StoredMessage> rows) {
+    if (!r->decision || !r->config.decision.enabled || !r->config.decision.image_resolution || rows.empty()) co_return;
+    const auto &settings = r->config.chat;
+    auto &state = r->chats[chat];
+
+    std::vector<i64> unfrozen_ids;
+    for (const auto &row : rows) {
+        if (!state.frozen_rows.contains(row.row_id)) unfrozen_ids.push_back(row.message_id);
+    }
+    if (unfrozen_ids.empty()) co_return;
+
+    std::map<i64, std::vector<store::MediaRecord>> unfrozen_media;
+    if (auto media_res = r->store.messages_media(chat, unfrozen_ids); media_res.has_value()) {
+        unfrozen_media = *std::move(media_res);
+    }
+    if (unfrozen_media.empty()) co_return;
+
+    // Match window_pictures()'s image window so we never classify old images outside it.
+    const auto count_row_images = [&](const store::StoredMessage &row) -> usize {
+        if (const auto frozen = state.frozen_rows.find(row.row_id); frozen != state.frozen_rows.end()) {
+            return frozen->second.media.size();
+        }
+        const auto it = unfrozen_media.find(row.message_id);
+        if (it == unfrozen_media.end()) return 0;
+        usize count = 0;
+        for (const auto &record : it->second) {
+            if (is_shown_chat_media(record)) ++count;
+        }
+        return count;
+    };
+    i64 after_row = 0;
+    if (settings.context_images > 0) {
+        if (state.image_anchor_row) {
+            after_row = *state.image_anchor_row;
+        } else {
+            usize kept = 0;
+            std::optional<i64> first_kept_row;
+            for (auto it = rows.rbegin(); it != rows.rend(); ++it) {
+                const usize n = count_row_images(*it);
+                if (n == 0) continue;
+                if (first_kept_row && kept + n > settings.context_images) break;
+                kept += n;
+                first_kept_row = it->row_id;
+            }
+            after_row = first_kept_row ? *first_kept_row - 1 : rows.front().row_id - 1;
+        }
+    } else if (state.image_anchor_row) {
+        after_row = *state.image_anchor_row;
+    }
+
+    struct Candidate {
+        std::string sha1;
+        std::string media_type;
+        std::string data;
+    };
+    std::vector<Candidate> pending;
+    std::set<std::string> seen_sha1;
+    for (auto it = rows.rbegin(); it != rows.rend() && pending.size() < k_max_image_resolution_batch; ++it) {
+        if (it->row_id <= after_row || state.frozen_rows.contains(it->row_id)) continue;
+        const auto media_it = unfrozen_media.find(it->message_id);
+        if (media_it == unfrozen_media.end()) continue;
+        std::vector<store::StoredMessage> single_row{*it};
+        for (const auto &record : media_it->second) {
+            if (pending.size() >= k_max_image_resolution_batch) break;
+            if (!is_shown_chat_media(record)) continue;
+            if (r->picture_cache.resolution_of(record.sha1).has_value() || !seen_sha1.insert(record.sha1).second) continue;
+            std::map<i64, std::vector<store::MediaRecord>> single_media{{it->message_id, {record}}};
+            const auto loaded = pictures_of_media(r->config.data_dir, single_row, single_media, r->picture_cache, after_row);
+            const auto pic_it = loaded.find(it->row_id);
+            if (pic_it == loaded.end() || pic_it->second.parts.empty()) continue;
+            const bool animated = !pic_it->second.notes.empty() && !pic_it->second.notes.front().empty();
+            if (animated) {
+                r->picture_cache.remember_resolution(record.sha1, "high");
+                continue;
+            }
+            const auto &part = pic_it->second.parts.front();
+            if (!decision_supported_image(part.media_type) || part.data.empty()) continue;
+            pending.push_back({.sha1 = record.sha1, .media_type = part.media_type, .data = part.data});
+        }
+    }
+    if (pending.empty()) co_return;
+
+    std::vector<Task<>> tasks;
+    tasks.reserve(pending.size());
+    for (auto &candidate : pending) {
+        tasks.push_back(
+            classify_one_image_resolution(r, chat, std::move(candidate.sha1), std::move(candidate.media_type), std::move(candidate.data)));
+    }
+    co_await lighter::when_all(std::move(tasks));
+}
+
 } // namespace
 
 Task<> Responder::run_turn(store::ChatKey chat) {
@@ -305,9 +421,12 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                 }
                 if (!new_rows.empty()) gate_pictures = pictures_of(store, config.data_dir, new_rows, picture_cache);
             }
-            const auto gate_req = build_speaking_gate_request(info, rows, gate_edges, first_new_row, settings.utc_offset_minutes,
-                                                              gate_rhythm.empty() ? std::string() : "当前节奏：" + gate_rhythm, gate_facts,
-                                                              gate_pictures, config.decision.gate_images);
+            std::vector<GateImageSlot> gate_image_slots;
+            const bool piggyback_res = config.decision.image_resolution && config.decision.gate_images;
+            const auto gate_req =
+                build_speaking_gate_request(info, rows, gate_edges, first_new_row, settings.utc_offset_minutes,
+                                            gate_rhythm.empty() ? std::string() : "当前节奏：" + gate_rhythm, gate_facts, gate_pictures,
+                                            config.decision.gate_images, piggyback_res ? &gate_image_slots : nullptr);
             store::LlmCall gate_call{.time = gate_now, .chat = chat, .model = config.decision.model, .purpose = "decision:gate"};
             const auto gate_clock = std::chrono::steady_clock::now();
             const auto gate_deadline = std::chrono::seconds(config.decision.fallbacks.empty() ? config.decision.timeout_seconds :
@@ -319,6 +438,15 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                 log::warn("{} decision gate failed after {} ms ({}); falling through to chat model", describe(chat), gate_ms,
                           gate_call.error);
                 break;
+            }
+            for (const auto &slot : gate_image_slots) {
+                if (slot.sha1.empty() || picture_cache.resolution_of(slot.sha1).has_value()) continue;
+                if (const auto img_verdict =
+                        evaluate_image_resolution(*gate_res, config.decision.image_resolution_high_threshold, slot.question_id)) {
+                    picture_cache.remember_resolution(slot.sha1, img_verdict->level);
+                    log::info("{} gate image {} resolution: {} (p_high={:.2f})", describe(chat),
+                              slot.sha1.size() > 8 ? slot.sha1.substr(0, 8) : slot.sha1, img_verdict->level, img_verdict->high_probability);
+                }
             }
             const auto verdict = evaluate_speaking_gate(*gate_res, config.decision, !gate_waited);
             if (!verdict) {
@@ -458,7 +586,9 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         co_return std::string();
     };
     // recall_note() starts first so in "none" mode its 1000ms timeout owns any singleflight query fetch.
-    std::tie(notes.recall_hint, notes.expressions) = co_await lighter::when_all(recall_note(), expression_notes());
+    // Unclassified inline images are routed concurrently so decision:image_resolution overlaps preflight I/O.
+    std::tie(notes.recall_hint, notes.expressions, std::ignore) =
+        co_await lighter::when_all(recall_note(), expression_notes(), classify_window_images(this, chat, rows));
     if (knows_people) {
         if (const auto count = memory->visible_fact_count(self.user_id, chat); count > 0)
             notes.self_hint = std::format("你记得自己的 {} 件事（look_up_person self）。", count);
@@ -491,6 +621,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             rows = std::move(latest);
             if (has_human) {
                 notes.jargon = jargon_notes(this, chat, rows, first_new_row);
+                co_await classify_window_images(this, chat, rows);
             }
         }
         if (!arrived.empty()) newest = arrived.back().message_id;
@@ -639,8 +770,9 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             after_row = *state.image_anchor_row;
         }
 
-        // Freeze text and actually-loadable inline media on first main-model render so
-        // late Archiver text/media updates never mutate earlier cached prefix rows in-place.
+        // Freeze text, loadable inline media, and per-image resolution hints on first
+        // main-model render so late updates never mutate earlier cached prefix rows in-place.
+        const bool route_res = decision && config.decision.enabled && config.decision.image_resolution;
         if (!unfrozen.empty()) {
             for (const auto *row : unfrozen) {
                 ChatState::FrozenRow frozen{.text = row->text};
@@ -651,7 +783,10 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                             if (!is_shown_chat_media(record)) continue;
                             std::map<i64, std::vector<store::MediaRecord>> single_media{{row->message_id, {record}}};
                             if (!pictures_of_media(config.data_dir, single_row, single_media, picture_cache, after_row).empty()) {
+                                std::optional<std::string> res;
+                                if (route_res) res = picture_cache.resolution_of(record.sha1).value_or("high");
                                 frozen.media.push_back(record);
+                                frozen.media_resolutions.push_back(std::move(res));
                             }
                         }
                     }
@@ -660,14 +795,27 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             }
         }
 
-        std::map<i64, std::vector<store::MediaRecord>> frozen_media_by_message;
+        cached_pictures.clear();
         for (const auto &row : lines) {
             if (row.row_id <= after_row) continue;
-            if (const auto it = state.frozen_rows.find(row.row_id); it != state.frozen_rows.end() && !it->second.media.empty()) {
-                frozen_media_by_message.emplace(row.message_id, it->second.media);
+            const auto it = state.frozen_rows.find(row.row_id);
+            if (it == state.frozen_rows.end() || it->second.media.empty()) continue;
+            std::vector<store::StoredMessage> single_row{row};
+            for (usize i = 0; i < it->second.media.size(); ++i) {
+                std::map<i64, std::vector<store::MediaRecord>> single_media{{row.message_id, {it->second.media[i]}}};
+                auto partial = pictures_of_media(config.data_dir, single_row, single_media, picture_cache, after_row);
+                const auto loaded = partial.find(row.row_id);
+                if (loaded == partial.end() || loaded->second.parts.empty()) continue;
+                auto &dest = cached_pictures[row.row_id];
+                auto part = std::move(loaded->second.parts.front());
+                if (i < it->second.media_resolutions.size() && it->second.media_resolutions[i]) {
+                    part.media_resolution = *it->second.media_resolutions[i];
+                }
+                dest.parts.push_back(std::move(part));
+                dest.notes.push_back(loaded->second.notes.empty() ? std::string() : std::move(loaded->second.notes.front()));
+                dest.sha1s.push_back(loaded->second.sha1s.empty() ? std::string() : std::move(loaded->second.sha1s.front()));
             }
         }
-        cached_pictures = pictures_of_media(config.data_dir, lines, frozen_media_by_message, picture_cache, after_row);
         cached_pictures_valid = true;
         cached_pictures_last_row = lines.back().row_id;
         cached_pictures_anchor = state.image_anchor_row;

@@ -40,12 +40,17 @@ struct PictureCache {
     std::unordered_map<std::string, CachedPicture> validated_by_sha1;
     /// At most 256 chat failures, expiring after one minute to allow repairs.
     std::unordered_map<std::filesystem::path::string_type, Clock::time_point> chat_failures;
+    /// Cached per-image resolution decision ("high" / "medium") keyed by SHA-1,
+    /// kept separately from base64 payload eviction so resolution stays stable.
+    std::unordered_map<std::string, std::string> resolution_by_sha1;
 
     /// Both success caches share an 88 MiB base64 payload budget (~64 MiB raw) and a 256-entry limit.
     /// Validated entries must be usable viewer previews (PNG/JPEG only).
     /// Returns the cached entry on success, or nullptr if rejected/not cached.
     const CachedPicture *remember(const std::string &sha1, const std::optional<image::Picture> &picture, bool validated = false);
     void remember_chat_failure(const std::filesystem::path &path);
+    void remember_resolution(const std::string &sha1, std::string resolution);
+    std::optional<std::string> resolution_of(const std::string &sha1) const;
 };
 
 /// Whether a stored media record is shown inline as a chat picture.

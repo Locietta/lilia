@@ -860,7 +860,10 @@ earlier use only `thinkingBudget`: efforts minimal/low/medium/high map to
 0/1024/8192/24576 tokens, and `thinking: false` without an effort maps to
 zero. Optional `media_resolution` / `chat_media_resolution` (`low`, `medium`,
 `high` or `MEDIA_RESOLUTION_*`) sets `generationConfig.mediaResolution` when
-configured (omitted by default). Direct clients can provide
+configured (omitted by default), and per-image `ImagePart::media_resolution`
+emits `Part.mediaResolution.level` (`{"level": "MEDIA_RESOLUTION_*"}`) on
+individual `inlineData` parts for Google and Vertex endpoints (ignored by
+non-Google providers). Direct clients can provide
 `ClientOptions::thinking` and `ClientOptions::media_resolution`;
 the encoder normalizes levels and removes fields incompatible with the model
 generation. Unknown model names follow the older budget convention.
@@ -882,7 +885,7 @@ tokens) or OpenCode Go's SystemOne route (`/systemone/v1/systemone`,
 Every call is logged in `llm_calls` with `output_tokens = 0` and fails open
 to the existing generative path on transport/protocol error or timeout.
 
-Four stages are supported (each independently toggleable or invoked by CLI):
+Five stages are supported (each independently toggleable or invoked by CLI):
 
 1. **`jargon_compare`** (`decision.jargon_compare`, purpose
    `decision:jargon_compare`): scores a single `noul` question (`is_similar`)
@@ -918,6 +921,21 @@ Four stages are supported (each independently toggleable or invoked by CLI):
      `p(should_engage) < decision.gate_non_target_threshold`, default `0.45`).
    - All called (`@`, reply, alias), private, gate-bypass-window, and
      `must_speak` turns bypass the gate with zero added latency.
-4. **Historical jargon scope classification** (`lilia jargon --classify-scope`,
+4. **Adaptive per-image media resolution** (`decision.image_resolution`, default
+   `false`; purpose `decision:image_resolution`, plus piggybacked `img_res_*`
+   questions on `decision:gate`): classifies still inline chat images into
+   `"high"` (`MEDIA_RESOLUTION_HIGH`, when `p(needs_high_resolution) >=`
+   `decision.image_resolution_high_threshold`, default `0.35`, for dense/small
+   text screenshots or critical fine detail) vs `"medium"`
+   (`MEDIA_RESOLUTION_MEDIUM`, for ordinary photos and clear memes). Animated
+   GIF contact sheets stay `"high"` without a decision call; unaddressed turns
+   running `speaking_gate` with `gate_images` piggyback image resolution
+   questions onto the same shared-prefill gate call at zero extra image tokens;
+   remaining unclassified window images run in parallel with Round-0 embedding
+   preflight (up to 4 newest unique `sha1`s, failing open to `"high"`). Results
+   are cached by `sha1` in `PictureCache` and frozen per row in
+   `ChatState::FrozenRow` so historical prefixes stay immutable for Gemini
+   implicit caching.
+5. **Historical jargon scope classification** (`lilia jargon --classify-scope`,
    purpose `decision:jargon_scope`): classifies unclassified single-group slang
    into `global` vs `group` in parallel batches of 20.

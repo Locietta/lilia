@@ -18,6 +18,7 @@
 #include <lilia/chat/context.h>
 #include <lilia/chat/delivery.h>
 #include <lilia/chat/flow.h>
+#include <lilia/chat/gate.h>
 #include <lilia/chat/pictures.h>
 #include <lilia/chat/session.h>
 #include <lilia/chat/tools/registry.h>
@@ -1161,6 +1162,53 @@ void test_session_tool_outcome_cache() {
     }
 }
 
+void test_image_resolution_gate_helpers() {
+    const auto req = chat::build_image_resolution_request("image/png", "AA==");
+    require(req.input.size() == 2 && req.questions.size() == 1 && req.questions.contains("needs_high_resolution"),
+            "standalone image resolution request has image input and needs_high_resolution question");
+
+    provider::DecisionResult high_res;
+    high_res.answers["needs_high_resolution"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.40, .confidence = 0.60};
+    const auto high_verdict = chat::evaluate_image_resolution(high_res, 0.35);
+    require(high_verdict && high_verdict->level == "high", "p >= threshold selects high resolution");
+
+    provider::DecisionResult med_res;
+    med_res.answers["needs_high_resolution"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.20, .confidence = 0.80};
+    const auto med_verdict = chat::evaluate_image_resolution(med_res, 0.35);
+    require(med_verdict && med_verdict->level == "medium", "p < threshold selects medium resolution");
+
+    // Piggybacked speaking_gate slots attach img_res_1 for still images and skip animated GIFs.
+    const std::vector<store::StoredMessage> rows{
+        {.chat = group_info().chat,
+         .message_id = 10,
+         .sender_id = 20001,
+         .sender_name = "小明",
+         .time = 100,
+         .text = "[图片]",
+         .row_id = 1},
+        {.chat = group_info().chat,
+         .message_id = 11,
+         .sender_id = 20002,
+         .sender_name = "小红",
+         .time = 101,
+         .text = "[图片]",
+         .row_id = 2},
+    };
+    const chat::Pictures pics{
+        {1, {.parts = {provider::ImagePart{.media_type = "image/png", .data = "AA=="}}, .notes = {""}, .sha1s = {"sha_still"}}},
+        {2, {.parts = {provider::ImagePart{.media_type = "image/jpeg", .data = "BB=="}}, .notes = {"（这是动图）"}, .sha1s = {"sha_gif"}}},
+    };
+    const auto base_req = chat::build_speaking_gate_request(group_info(), rows, {}, 1, 480, {}, {}, pics, true);
+    require(base_req.questions.size() == 3, "speaking_gate without image_slots keeps exact 3 questions");
+
+    std::vector<chat::GateImageSlot> slots;
+    const auto piggy_req = chat::build_speaking_gate_request(group_info(), rows, {}, 1, 480, {}, {}, pics, true, &slots);
+    require(slots.size() == 1 && slots.front().row_id == 1 && slots.front().sha1 == "sha_still" && slots.front().question_id == "img_res_1",
+            "speaking_gate piggybacks img_res slot only for still images and skips animated GIFs");
+    require(piggy_req.questions.size() == 4 && piggy_req.questions.contains("img_res_1"),
+            "piggybacked gate request adds img_res_1 question");
+}
+
 lighter::Task<> test_scripts() {
     const auto workspace = std::filesystem::temp_directory_path() /
                            ("lilia-script-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -1249,6 +1297,7 @@ int main() {
     try {
         test_expression_reference();
         test_session_tool_outcome_cache();
+        test_image_resolution_gate_helpers();
         test_picture_cache();
         test_picture_failures();
         test_picture_failure_timing();

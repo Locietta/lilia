@@ -368,6 +368,42 @@ void test_google() {
     const auto bad_level =
         encode_complete_request(history, {}, {.model = "gemini-3-flash", .thinking = glz::generic::object_t{{"thinkingLevel", "turbo"}}});
     require(bad_level.has_error() && bad_level.error().kind == ErrorKind::CONFIG, "invalid thinkingLevel rejected");
+
+    // Per-part ImagePart::media_resolution emits Part.mediaResolution.level on both Google and Vertex,
+    // omits mediaResolution when unset, rejects invalid levels, and is ignored by Anthropic.
+    provider::History per_part_history;
+    per_part_history.push_back({.role = provider::Role::USER,
+                                .parts = {provider::TextPart{.text = "看图"},
+                                          provider::ImagePart{.media_type = "image/png", .data = "AA==", .media_resolution = "high"},
+                                          provider::ImagePart{.media_type = "image/jpeg", .data = "BB==", .media_resolution = "medium"},
+                                          provider::ImagePart{.media_type = "image/png", .data = "CC=="}}});
+    for (const auto kind : {"google", "google-vertex"}) {
+        const auto encoded = encode_complete_request(per_part_history, {}, {.model = "gemini-4-neon", .kind = kind});
+        glz::generic parsed;
+        require(encoded && !glz::read_json(parsed, *encoded), "per-part mediaResolution encodes");
+        const auto &parts = field(field(parsed, "contents")->get_array()[0], "parts")->get_array();
+        require(parts.size() == 4, "4 parts encoded");
+        const auto *r1 = field(parts[1], "mediaResolution");
+        const auto *r2 = field(parts[2], "mediaResolution");
+        require(r1 && r1->is_object() && field(*r1, "level")->get_string() == "MEDIA_RESOLUTION_HIGH",
+                "high per-part mediaResolution encodes as {level: MEDIA_RESOLUTION_HIGH}");
+        require(r2 && r2->is_object() && field(*r2, "level")->get_string() == "MEDIA_RESOLUTION_MEDIUM",
+                "medium per-part mediaResolution encodes as {level: MEDIA_RESOLUTION_MEDIUM}");
+        require(!field(parts[3], "mediaResolution"), "unset per-part mediaResolution omits field");
+    }
+    provider::History bad_part_history;
+    bad_part_history.push_back({.role = provider::Role::USER,
+                                .parts = {provider::ImagePart{.media_type = "image/png", .data = "AA==", .media_resolution = "ultra"}}});
+    const auto bad_part = encode_complete_request(bad_part_history, {}, {.model = "gemini-4-neon"});
+    require(bad_part.has_error() && bad_part.error().kind == ErrorKind::CONFIG, "invalid per-part media_resolution rejected");
+
+    const auto anthropic_ok = anthropic::protocol::encode_complete_request(per_part_history, {}, {.model = "deepseek-flash"});
+    require(anthropic_ok.has_value(), "Anthropic encoder ignores per-part media_resolution cleanly");
+
+    require(parse_config(R"({"decision":{"image_resolution":true,"image_resolution_high_threshold":0.4}})").has_value(),
+            "decision image_resolution config parses");
+    require(parse_config(R"({"decision":{"image_resolution_high_threshold":1.5}})").has_error(),
+            "out-of-range image_resolution_high_threshold rejected");
     const auto bad_res = encode_complete_request(history, {}, {.model = "gemini-4-neon", .media_resolution = "ultra"});
     require(bad_res.has_error() && bad_res.error().kind == ErrorKind::CONFIG, "invalid media_resolution rejected in encoder");
 

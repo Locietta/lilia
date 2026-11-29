@@ -2,6 +2,7 @@
 
 #include <array>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -53,6 +54,9 @@ struct OpaquePart {
 struct ImagePart {
     std::string media_type; ///< image/png, image/jpeg, image/gif or image/webp
     std::string data;
+    /// Optional per-part resolution hint ("low", "medium", "high" or MEDIA_RESOLUTION_*).
+    /// Google/Vertex emits Part.mediaResolution.level; other providers ignore it.
+    std::optional<std::string> media_resolution;
 };
 
 using Part = std::variant<TextPart, ToolCall, ToolOutcome, OpaquePart, ImagePart>;
