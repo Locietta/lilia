@@ -1523,7 +1523,9 @@ Task<> test_private_chats() {
                 text_of(requests[1].back()).contains("我是说今天"),
             "and the planner sees it");
     const auto system = text_of(requests[0].front());
-    require(system.contains("这是私聊") && !system.contains("先弄清每条新消息是对谁说的"), "the private rules, not the group's: " + system);
+    require(system.contains("这是私聊") && system.contains("`to_her` 填 `called`") && system.contains("不会带去群里说") &&
+                !system.contains("先弄清每条新消息是对谁说的"),
+            "the private rules, not the group's: " + system);
     co_await tasks.join();
 }
 
@@ -2390,9 +2392,9 @@ Task<> test_reply_bubble_delivery() {
     const chat::ChatInfo info{.chat = k_chat, .name = "莉莉娅", .self_name = "lilia"};
     h.config.chat.short_reply_chars = 6;
     h.config.chat.normal_reply_chars = 12;
-    auto deliver = [&](chat::Plan plan, bool active = false) -> Task<chat::detail::Delivered> {
+    auto deliver = [&](chat::Plan plan, bool active = false, bool gate_passed = false) -> Task<chat::detail::Delivered> {
         co_return co_await chat::detail::deliver(h.responder.get(), k_chat, std::move(plan), {target}, target, info,
-                                                 std::chrono::steady_clock::now(), nullptr, active);
+                                                 std::chrono::steady_clock::now(), nullptr, active, gate_passed);
     };
     auto result =
         co_await deliver({.reply = true, .to_her = "called", .style = chat::ReplyStyle::NORMAL, .messages = {"在的", "我来做饭", "好"}});
@@ -2423,6 +2425,20 @@ Task<> test_reply_bubble_delivery() {
     h.sent.clear();
     result = co_await deliver({.reply = true, .to_her = "unsure", .style = chat::ReplyStyle::NORMAL, .messages = {"确实", "后来呢"}}, true);
     require(h.sent == std::vector<std::string>{"确实", "后来呢"}, "active-window unsure replies allow multi-bubble normal style");
+    h.sent.clear();
+    result = co_await deliver({.reply = true, .to_her = "unsure", .style = chat::ReplyStyle::NORMAL, .messages = {"确实", "后来呢"}}, false,
+                              true);
+    require(h.sent == std::vector<std::string>{"确实", "后来呢"}, "gate-passed unsure replies allow multi-bubble normal style");
+    h.sent.clear();
+    result = co_await deliver(
+        {.reply = true, .to_her = "unsure", .style = chat::ReplyStyle::LONG, .messages = {"认真解释（括号）", "再补一句"}}, false, true);
+    require(h.sent == std::vector<std::string>{"认真解释", "再补一句"},
+            "gate-passed unsure long replies clamp to normal rather than short");
+    h.sent.clear();
+    result = co_await deliver(
+        {.reply = true, .to_her = "no", .style = chat::ReplyStyle::NORMAL, .messages = {"今天很冷，出门穿厚点，再带把伞", "再说一句"}},
+        false, true);
+    require(h.sent == std::vector<std::string>{"今天很冷"}, "to_her=no still clamps to short even when gate passed");
     h.sent.clear();
     result = co_await deliver({.reply = true, .style = chat::ReplyStyle::SHORT, .messages = {"（点头）", "在的", "多余"}});
     require(h.sent == std::vector<std::string>{"在的"}, "empty repaired bubble dropped before short bubble count");
@@ -2483,8 +2499,10 @@ Task<> test_direct_reply() {
             "a text with nothing left and a missing one are sent back, then reply auto-ends: " + std::to_string(requests.size()));
     const auto system = text_of(requests.front().front());
     require(system.contains("就是莉莉娅") && system.contains("- messages：") && system.contains("贴吧的回复风格") &&
-                !system.contains("不要替她写台词") && !system.contains("intent"),
-            "it speaks as her, with the helper's voice");
+                system.contains("人设背景是记忆而非台词") && system.contains("避免模式化") && system.contains("一律用第一人称") &&
+                system.contains("不要复读带约局") && system.contains("开放话题") && !system.contains("不要替她写台词") &&
+                !system.contains("intent"),
+            "it speaks as her, with the helper's voice and guardrails");
     const auto &tools = h.model->tools.front();
     require(std::ranges::contains(tools.front().input_schema.required, std::string("messages")), "reply asks for the bubbles");
     co_await tasks.join();
@@ -3651,13 +3669,17 @@ Task<> test_gate_passed_skips_unsure_drop() {
     std::string to_her = "unsure";
     h.model->answer = [&to_her](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         const auto target = line_number(history, "话题");
-        return std::vector{test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","to_her":")" + to_her +
-                                                        R"(","messages":["我也觉得"]})")};
+        return std::vector{test::tool_call("reply", R"({"target":")" + target + R"(","style":"normal","to_her":")" + to_her +
+                                                        R"(","messages":["我也觉得","挺有意思的"]})")};
     };
-    // 1. Gate PASS + to_her=unsure outside active window -> NOT dropped.
+    // 1. Gate PASS + to_her=unsure outside active window -> NOT dropped AND NOT clamped to SHORT.
     std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("这个话题有点意思")});
     co_await h.responder->run_turn(k_chat);
-    require(h.sent == std::vector<std::string>{"我也觉得"}, "gate-approved turn does not randomly drop to_her=unsure");
+    require(h.sent == std::vector<std::string>{"我也觉得", "挺有意思的"},
+            "gate-approved turn does not randomly drop to_her=unsure or clamp normal style to short");
+    require(!dec_state->requests.empty() &&
+                std::get<provider::DecisionTextPart>(dec_state->requests.front().input.front()).text.contains("人设与兴趣概要"),
+            "speaking gate request carries the responder's persona summary");
 
     // 2. Gate PASS + to_her=no -> STILL held back by unaddressed_drop_probability.
     h.clock += 600;

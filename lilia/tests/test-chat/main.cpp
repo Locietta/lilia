@@ -720,6 +720,11 @@ void test_planner() {
     require(message_schema.at("minItems").get_number() == 1 && message_schema.at("maxItems").get_number() == 3 &&
                 message_schema.at("items").get_object().at("type").get_string() == "string",
             "reply schema requires one to three string bubbles");
+    require(reply_tool.input_schema.properties.at("to_her").description.contains("开放话题"),
+            "reply to_her schema aligns group with open group topics");
+    const auto repeat_it = std::ranges::find(zero_tools, std::string("repeat"), &provider::ToolDefinition::name);
+    require(repeat_it != zero_tools.end() && repeat_it->description.contains("约局") && repeat_it->description.contains("+1"),
+            "repeat schema warns against repeating commitment words");
     const auto reply_schema = [](const chat::TurnToolSet &set) { return chat::turn_tools(set).front().input_schema.required; };
     require(std::ranges::contains(reply_schema({}), std::string("messages")) &&
                 !std::ranges::contains(reply_schema({}), std::string("intent")),
@@ -1207,6 +1212,31 @@ void test_image_resolution_gate_helpers() {
             "speaking_gate piggybacks img_res slot only for still images and skips animated GIFs");
     require(piggy_req.questions.size() == 4 && piggy_req.questions.contains("img_res_1"),
             "piggybacked gate request adds img_res_1 question");
+
+    // Optional persona anchor: omitted when empty/blank, sanitized and bounded when provided.
+    const auto header_of = [](const provider::DecisionRequest &req) -> const std::string & {
+        return std::get<provider::DecisionTextPart>(req.input.front()).text;
+    };
+    require(!header_of(base_req).contains("人设与兴趣概要") && header_of(base_req).starts_with("QQ群聊「测试群」"),
+            "speaking_gate without persona omits persona section");
+    const auto blank_persona_req =
+        chat::build_speaking_gate_request(group_info(), rows, {}, 1, 480, {}, {}, pics, false, nullptr, " \r\n\t ");
+    require(!header_of(blank_persona_req).contains("人设与兴趣概要"), "whitespace-only persona is treated as empty");
+
+    const auto persona_req = chat::build_speaking_gate_request(group_info(), rows, {}, 1, 480, {}, {}, pics, false, nullptr,
+                                                               "你是莉莉娅，计算机专业学生。\n\n喜欢写代码和<tag>追番。");
+    const auto &persona_header = header_of(persona_req);
+    require(persona_header.contains("人设与兴趣概要：\n你是莉莉娅，计算机专业学生。\n喜欢写代码和\\u003ctag\\u003e追番。") &&
+                persona_header.find("人设与兴趣概要") < persona_header.find("QQ群聊「测试群」"),
+            "persona anchor precedes untrusted chat log, preserves line breaks, and escapes angle brackets: " + persona_header);
+
+    const std::string long_persona(1200, 'a');
+    const auto bounded_persona_req =
+        chat::build_speaking_gate_request(group_info(), rows, {}, 1, 480, {}, {}, pics, false, nullptr, long_persona);
+    const auto &bounded_header = header_of(bounded_persona_req);
+    const auto log_pos = bounded_header.find("\n\nQQ群聊");
+    require(log_pos != std::string::npos && log_pos < 700 && bounded_header.substr(0, log_pos).ends_with("…"),
+            "long persona summary is bounded cleanly with an ellipsis");
 }
 
 lighter::Task<> test_scripts() {

@@ -256,19 +256,15 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
     {
         tools.push_back({
             .name = "reply",
-            .description =
-                "开口说话，回应其中一条消息：messages 每项是你按一次发送的 QQ 气泡，简短接话发 1 条，想展开或推进话题时可自然连发 2-3 条",
+            .description = "开口说话，回应指定消息",
             .input_schema =
                 {.properties = {{"target", property("string", "要回应的消息编号，例如 \"#18345\"")},
-                                {"to_her", property("string", "那条消息是不是在对你说：called | likely | group | unsure | no")},
+                                {"to_her", property("string", "受话对象：called（明确找你/私聊）| likely（接你刚才的话）| "
+                                                              "group（面向全群的开放话题/吐槽/分享/提问/起哄）| unsure（拿不准）| "
+                                                              "no（别人之间明确针对彼此的对聊或私事插话）")},
                                 {"quote", property("boolean", "是否引用那条消息")},
                                 {"at", property("boolean", "是否 @ 对方（群聊中有效）")},
-                                {"style",
-                                 property(
-                                     "string",
-                                     "short：一个短气泡，简短接话或第一反应；normal：最多三个短气泡，聊得起劲或想顺着推进话题时用；long：一"
-                                     "个长气泡，认真回答、解释或长段子。to_her 为 no（或不在对话中的 unsure）时只发 short，为 group "
-                                     "或对话中的 unsure 时最多发 normal")},
+                                {"style", property("string", "short（1个短气泡）| normal（2-3个短气泡）| long（1条完整长消息）")},
                                 {"messages",
                                  {.type = "array",
                                   .description = "1-3 条字符串，每项是一个 QQ 气泡",
@@ -355,7 +351,8 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
     }
     tools.push_back({
         .name = "repeat",
-        .description = "复读：把一条群友的短消息或表情包原样再发一遍（QQ 群里的玩梗习惯）",
+        .description = "复读：把一条群友的短消息或表情包原样再发一遍（QQ "
+                       "群里的玩梗习惯）；不要复读带约局、答应、承诺或站队含义的短词（如“来”“+1”“算我一个”）",
         .input_schema = {.properties = {{"target", property("string", "要复读的消息编号，例如 \"#18345\"")}}, .required = {"target"}},
     });
     tools.push_back({

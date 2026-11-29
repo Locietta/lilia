@@ -44,8 +44,7 @@ constexpr usize k_max_rounds = 16;
 /// Maximum newly arrived images classified per turn via decision:image_resolution.
 constexpr usize k_max_image_resolution_batch = 4;
 
-constexpr std::string_view k_speaker_role = "你在 QQ 聊天里就是{name}：每次决定接下来要不要说话、回应哪条消息；"
-                                            "要说话，就由你写出要发的话。";
+constexpr std::string_view k_speaker_role = "你在 QQ 聊天里就是{name}，像熟人一样自然聊天。";
 /// A round's analysis as logged in planner_turns.
 constexpr usize k_logged_analysis_bytes = 400;
 
@@ -426,7 +425,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             const auto gate_req =
                 build_speaking_gate_request(info, rows, gate_edges, first_new_row, settings.utc_offset_minutes,
                                             gate_rhythm.empty() ? std::string() : "当前节奏：" + gate_rhythm, gate_facts, gate_pictures,
-                                            config.decision.gate_images, piggyback_res ? &gate_image_slots : nullptr);
+                                            config.decision.gate_images, piggyback_res ? &gate_image_slots : nullptr, persona);
             store::LlmCall gate_call{.time = gate_now, .chat = chat, .model = config.decision.model, .purpose = "decision:gate"};
             const auto gate_clock = std::chrono::steady_clock::now();
             const auto gate_deadline = std::chrono::seconds(config.decision.fallbacks.empty() ? config.decision.timeout_seconds :
@@ -655,7 +654,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         }
         log::info("{} replies to {} ({}, to her {}, quote {}): {}", describe(chat), plan.target, style_name(plan.style),
                   plan.to_her.empty() ? "?" : plan.to_her, plan.quote, glz::write_json(plan.messages).value_or("[]"));
-        co_return co_await deliver(this, chat, plan, rows, *target, info, model_started, &reply_guard, in_active_chat);
+        co_return co_await deliver(this, chat, plan, rows, *target, info, model_started, &reply_guard, in_active_chat, gate_passed);
     };
 
     usize waits = 0;

@@ -208,14 +208,15 @@ std::string_view voice_rules() {
 
 Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vector<store::StoredMessage> log_lines,
                         store::StoredMessage target, ChatInfo info, std::chrono::steady_clock::time_point model_started, ReplyGuard *guard,
-                        bool in_active_chat) {
+                        bool in_active_chat, bool gate_passed) {
     const auto decided = model_started;
     const auto &settings = r->config.chat;
     if (chat.type == "group") {
-        if (plan.style != ReplyStyle::SHORT && (plan.to_her == "no" || (!in_active_chat && plan.to_her == "unsure"))) {
+        const bool allow_unsure_normal = in_active_chat || gate_passed;
+        if (plan.style != ReplyStyle::SHORT && (plan.to_her == "no" || (!allow_unsure_normal && plan.to_her == "unsure"))) {
             log::warn("{} reply style clamped to short for to_her={}", describe(chat), plan.to_her);
             plan.style = ReplyStyle::SHORT;
-        } else if (plan.style == ReplyStyle::LONG && (plan.to_her == "group" || (in_active_chat && plan.to_her == "unsure"))) {
+        } else if (plan.style == ReplyStyle::LONG && (plan.to_her == "group" || (allow_unsure_normal && plan.to_her == "unsure"))) {
             log::warn("{} reply style clamped to normal for to_her={}", describe(chat), plan.to_her);
             plan.style = ReplyStyle::NORMAL;
         }
@@ -242,6 +243,9 @@ Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vecto
     usize remaining_bytes = limits.max_bytes;
     const usize max_messages = plan.style == ReplyStyle::NORMAL ? 3 : 1;
     if (plan.messages.size() > 3) log::warn("{} reply has more than three bubbles; extras dropped", describe(chat));
+    if (plan.style == ReplyStyle::SHORT && plan.messages.size() > 1) {
+        log::warn("{} short reply has {} bubbles; keeping at most 1", describe(chat), plan.messages.size());
+    }
     for (usize i = 0; i < std::min<usize>(3, plan.messages.size()); ++i) {
         if (segments.size() >= max_messages || remaining == 0 || remaining_bytes == 0) break;
         auto bubble_limits = limits;

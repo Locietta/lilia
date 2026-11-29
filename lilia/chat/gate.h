@@ -45,16 +45,17 @@ struct ImageResolutionVerdict {
 bool decision_supported_image(std::string_view media_type);
 
 /// Builds the multimodal Gemini Decisions request for an unaddressed,
-/// non-active-window group turn. Includes recent context lines (marking lines
-/// from `first_new_row` onward as [NEW]), optional rhythm/facts summary, and
-/// archived images belonging to new lines when `include_images` is true.
-/// When `image_slots` is non-null, piggybacks per-image resolution questions
-/// for attached still images onto the same shared-prefill decision call.
+/// non-active-window group turn. Includes optional bounded persona summary,
+/// recent context lines (marking lines from `first_new_row` onward as [NEW]),
+/// optional rhythm/facts summary, and archived images belonging to new lines
+/// when `include_images` is true. When `image_slots` is non-null, piggybacks
+/// per-image resolution questions for attached still images onto the same
+/// shared-prefill decision call.
 provider::DecisionRequest build_speaking_gate_request(const ChatInfo &info, const std::vector<store::StoredMessage> &rows,
                                                       const std::vector<LineEdges> &edges, i64 first_new_row, i32 utc_offset_minutes,
                                                       std::string_view rhythm, const std::vector<std::string> &facts,
                                                       const Pictures &pictures, bool include_images,
-                                                      std::vector<GateImageSlot> *image_slots = nullptr);
+                                                      std::vector<GateImageSlot> *image_slots = nullptr, std::string_view persona = {});
 
 /// Applies calibrated thresholds to the decision result.
 /// Returns nullopt when required question answers are missing.
