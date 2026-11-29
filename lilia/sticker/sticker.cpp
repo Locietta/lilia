@@ -35,12 +35,30 @@ namespace {
 /// The line before a sticker, shown to the tagging call (memory only).
 constexpr usize k_context_code_points = 60;
 constexpr i64 k_context_seconds = 120;
-constexpr std::chrono::seconds k_vision_deadline{60};
+constexpr u32 k_max_bad_tag_answers = 3;
+constexpr std::array<i64, 2> k_bad_tag_backoff_seconds{3600, 21'600};
+constexpr std::array<i64, 4> k_api_tag_backoff_seconds{900, 3600, 21'600, 86'400};
+constexpr i64 k_protected_retry_seconds = 86'400;
 /// Recent lines per group kept for sightings, and how old they may be.
 constexpr usize k_recent_lines = 8;
 constexpr i64 k_recent_seconds = 600;
 /// A sighting whose sticker never got an id (not downloaded) is dropped.
 constexpr i64 k_unknown_sticker_seconds = 600;
+
+enum struct DescribeStatus { OK, API_ERROR, BAD_ANSWER };
+
+struct DescribeOutcome {
+    DescribeStatus status = DescribeStatus::API_ERROR;
+    std::optional<Tagged> tagged;
+};
+
+struct TaggingGuard {
+    std::set<i64> *set = nullptr;
+    i64 id = 0;
+    ~TaggingGuard() {
+        if (set) set->erase(id);
+    }
+};
 
 /// The value after "key：" (or "key:") on one of `answer`'s lines.
 std::optional<std::string> line_value(std::string_view answer, std::string_view key) {
@@ -73,12 +91,41 @@ call_model(Collector &collector, provider::Provider &provider, const std::string
            const std::vector<provider::ToolDefinition> &tools, std::string_view purpose) {
     store::LlmCall call{
         .time = collector.now(), .chat = {.type = "sticker", .id = sticker_id}, .model = model, .purpose = std::string(purpose)};
-    auto items = co_await call_recorded(provider, history, tools, k_vision_deadline, collector.store, call);
+    auto items = co_await call_recorded(provider, history, tools, collector.vision_deadline, collector.store, call);
     if (items.has_error()) {
         log::warn("sticker: {} failed: {}", purpose, call.error);
         co_return std::nullopt;
     }
     co_return *std::move(items);
+}
+
+Task<DescribeOutcome> describe_picture(Collector &collector, const store::Sticker &sticker, const image::Picture &picture,
+                                       std::string context) {
+    std::string extra;
+    if (!context.empty()) {
+        extra = "它是在这句话之后发的：「" + context + "」（只帮你理解用法）。";
+    }
+    if (picture.animated) {
+        if (!extra.empty()) extra += " ";
+        extra += image::animation_note(picture, true);
+    }
+    const auto text = chat::fill_template(
+        prompt_override_or(collector.prompt, {reinterpret_cast<const char *>(xmake::sticker_md.data()), xmake::sticker_md.size()}),
+        {{"context", std::move(extra)}});
+    provider::History history;
+    history.push_back({.role = provider::Role::USER,
+                       .parts = {provider::ImagePart{.media_type = picture.media_type, .data = net::base64_encode(picture.bytes)},
+                                 provider::TextPart{.text = text}}});
+    const auto items =
+        co_await call_model(collector, *collector.vision, collector.vision_model, sticker.id, history, {}, "sticker_tagging");
+    if (!items) co_return DescribeOutcome{.status = DescribeStatus::API_ERROR};
+    const auto answer = answer_text(*items);
+    auto tagged = parse_tagging(answer);
+    if (!tagged) {
+        log::warn("sticker: unexpected tagging answer: {}", answer);
+        co_return DescribeOutcome{.status = DescribeStatus::BAD_ANSWER};
+    }
+    co_return DescribeOutcome{.status = DescribeStatus::OK, .tagged = std::move(tagged)};
 }
 
 } // namespace
@@ -442,44 +489,75 @@ Task<std::optional<Tagged>> Collector::describe(const store::Sticker &sticker, c
     if (!vision) co_return std::nullopt;
     const auto picture = image::for_model(bytes, 1024, 400 * 1024, false, max_pixels);
     if (!picture) co_return std::nullopt;
-    std::string extra;
-    if (!context.empty()) {
-        extra = "它是在这句话之后发的：「" + context + "」（只帮你理解用法）。";
-    }
-    if (picture->animated) {
-        if (!extra.empty()) extra += " ";
-        extra += image::animation_note(*picture, true);
-    }
-    const auto text = chat::fill_template(
-        prompt_override_or(prompt, {reinterpret_cast<const char *>(xmake::sticker_md.data()), xmake::sticker_md.size()}),
-        {{"context", std::move(extra)}});
-    provider::History history;
-    history.push_back({.role = provider::Role::USER,
-                       .parts = {provider::ImagePart{.media_type = picture->media_type, .data = net::base64_encode(picture->bytes)},
-                                 provider::TextPart{.text = text}}});
-    const auto items = co_await call_model(*this, *vision, vision_model, sticker.id, history, {}, "sticker_tagging");
-    if (!items) co_return std::nullopt;
-    const auto answer = answer_text(*items);
-    auto tagged = parse_tagging(answer);
-    if (!tagged) log::warn("sticker: unexpected tagging answer: {}", answer);
-    co_return tagged;
+    auto outcome = co_await describe_picture(*this, sticker, *picture, std::move(context));
+    co_return std::move(outcome.tagged);
 }
 
 Task<> Collector::tag(store::Sticker sticker, std::string bytes, std::string context) {
-    if (!vision || descriptions_this_hour >= config.descriptions_per_hour) co_return; // stays pending; tagged when seen again
+    if (!vision || tagging.contains(sticker.id)) co_return;
+    const i64 current = now();
+    if (const auto it = tag_failures.find(sticker.id); it != tag_failures.end() && current < it->second.retry_after) co_return;
+    roll_hour();
+    if (descriptions_this_hour >= config.descriptions_per_hour) co_return; // stays pending; tagged when seen again
     if (background_budget > 0) {
-        auto used = store.tokens_since(now() - 86'400, store::TokenScope::BACKGROUND);
+        auto used = store.tokens_since(current - 86'400, store::TokenScope::BACKGROUND);
         if (used.has_value() && *used >= background_budget) co_return; // likewise
     }
+
+    const bool protected_edit = sticker.modified_by == "USER" || sticker.modified_by == "MODEL";
+    const auto picture = image::for_model(bytes, 1024, 400 * 1024, false, image::default_max_pixels);
+    if (!picture) {
+        if (!protected_edit) {
+            std::ignore = store.describe_sticker(sticker.id, "", "", "rejected");
+            std::error_code ec;
+            std::filesystem::remove(data_dir / sticker.path, ec);
+            tag_failures.erase(sticker.id);
+            log::warn("sticker: {} rejected (unreadable or oversized image)", handle(sticker));
+        } else {
+            tag_failures[sticker.id].retry_after = current + k_protected_retry_seconds;
+        }
+        co_return;
+    }
+
     ++descriptions_this_hour;
-    const auto tagged = co_await describe(sticker, bytes, std::move(context));
-    if (!tagged) co_return;
-    sticker.description = tagged->description;
-    sticker.tags = tagged->tags;
-    sticker.status = tagged->usable ? "registered" : "rejected";
+    tagging.insert(sticker.id);
+    TaggingGuard guard{&tagging, sticker.id};
+    const auto outcome = co_await describe_picture(*this, sticker, *picture, std::move(context));
+    if (outcome.status == DescribeStatus::API_ERROR) {
+        auto &failure = tag_failures[sticker.id];
+        ++failure.api_errors;
+        const auto backoff = k_api_tag_backoff_seconds[std::min<usize>(failure.api_errors - 1, k_api_tag_backoff_seconds.size() - 1)];
+        failure.retry_after = now() + backoff;
+        co_return;
+    }
+    if (outcome.status == DescribeStatus::BAD_ANSWER) {
+        auto &failure = tag_failures[sticker.id];
+        ++failure.bad_answers;
+        if (failure.bad_answers >= k_max_bad_tag_answers) {
+            if (!protected_edit) {
+                std::ignore = store.describe_sticker(sticker.id, "", "", "rejected");
+                std::error_code ec;
+                std::filesystem::remove(data_dir / sticker.path, ec);
+                tag_failures.erase(sticker.id);
+                log::warn("sticker: {} rejected after {} untaggable answers", handle(sticker), k_max_bad_tag_answers);
+            } else {
+                failure.retry_after = now() + k_protected_retry_seconds;
+            }
+            co_return;
+        }
+        const auto backoff = k_bad_tag_backoff_seconds[std::min<usize>(failure.bad_answers - 1, k_bad_tag_backoff_seconds.size() - 1)];
+        failure.retry_after = now() + backoff;
+        co_return;
+    }
+
+    tag_failures.erase(sticker.id);
+    const auto &tagged = *outcome.tagged;
+    sticker.description = tagged.description;
+    sticker.tags = tagged.tags;
+    sticker.status = tagged.usable ? "registered" : "rejected";
     std::ignore = store.describe_sticker(sticker.id, sticker.description, sticker.tags, sticker.status);
     log::info("sticker: {} [{}] {}", sticker.status == "rejected" ? "rejected" : "tagged", sticker.tags, sticker.description);
-    if (!tagged->usable) {
+    if (!tagged.usable) {
         // Kept as a row (so it is not tagged again), but the image goes.
         std::error_code ec;
         std::filesystem::remove(data_dir / sticker.path, ec);

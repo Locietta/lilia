@@ -829,8 +829,10 @@ Task<std::optional<provider::DecisionResult>> run_decision(Learner *learner, i64
                         .chat = {.type = "learn", .id = group},
                         .model = learner->decision_config.model,
                         .purpose = std::string(purpose)};
-    auto result = co_await decide_recorded(*learner->decision, request, std::chrono::seconds(learner->decision_config.timeout_seconds),
-                                           learner->store, call);
+    const auto decision_deadline =
+        std::chrono::seconds(learner->decision_config.fallbacks.empty() ? learner->decision_config.timeout_seconds :
+                                                                          learner->decision_config.timeout_seconds * 2);
+    auto result = co_await decide_recorded(*learner->decision, request, decision_deadline, learner->store, call);
     if (result.has_error()) {
         log::warn("{} call failed: {}", purpose, call.error);
         co_return std::nullopt;

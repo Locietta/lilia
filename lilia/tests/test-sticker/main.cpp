@@ -624,6 +624,80 @@ void test_merge_stickers() {
             "both duplicates rejected");
 }
 
+lighter::Task<> test_tagging_backoff() {
+    auto db = store::Store::open_memory();
+    require(db.has_value(), "open");
+    StickerConfig config{.enabled = true, .descriptions_per_hour = 10};
+    sticker::Collector collector(config, "data", *db, [](lighter::Task<>) {});
+    i64 clock = 10'000;
+    collector.now = [&] { return clock; };
+    auto state = std::make_shared<test::FakeProvider::State>();
+    collector.vision = test::fake_provider(state);
+    const auto gif = *net::base64_decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==");
+
+    // 1. Invalid image bytes -> rejected immediately without charging descriptions_this_hour.
+    const auto invalid_id = *db->add_sticker({.sha1 = "inv", .path = "stickers/inv.png", .media_type = "image/png"});
+    co_await collector.tag(**db->sticker_by_id(invalid_id), "not-an-image", "");
+    require((**db->sticker_by_id(invalid_id)).status == "rejected" && collector.descriptions_this_hour == 0 && state->requests.empty(),
+            "invalid image rejected immediately without burning hourly quota or calling vision");
+
+    // 2. USER-edited pending sticker with invalid image is never auto-rejected.
+    const auto edited_inv_id = *db->add_sticker({.sha1 = "einv", .path = "stickers/einv.png", .media_type = "image/png"});
+    require(person_edit(*db, edited_inv_id, "人工", "人工描述"), "mark edited");
+    co_await collector.tag(**db->sticker_by_id(edited_inv_id), "not-an-image", "");
+    require((**db->sticker_by_id(edited_inv_id)).status == "pending", "USER-edited sticker is not auto-rejected");
+
+    // 3. BAD_ANSWER: 1h -> 6h backoff, rejected permanently on 3rd strike.
+    state->answer = [](const auto &, const auto &) {
+        return std::optional<std::vector<provider::OutputItem>>{{test::text_answer("我无法描述这张图片")}};
+    };
+    const auto bad_id = *db->add_sticker({.sha1 = "bad", .path = "stickers/bad.gif", .media_type = "image/gif"});
+    co_await collector.tag(**db->sticker_by_id(bad_id), gif, "");
+    require(state->requests.size() == 1 && (**db->sticker_by_id(bad_id)).status == "pending", "1st bad answer stays pending");
+    clock += 1800; // < 1h
+    co_await collector.tag(**db->sticker_by_id(bad_id), gif, "");
+    require(state->requests.size() == 1, "bad answer backed off for 1h");
+    clock += 1800; // 1h elapsed
+    co_await collector.tag(**db->sticker_by_id(bad_id), gif, "");
+    require(state->requests.size() == 2 && (**db->sticker_by_id(bad_id)).status == "pending", "2nd bad answer stays pending");
+    clock += 3600; // < 6h
+    co_await collector.tag(**db->sticker_by_id(bad_id), gif, "");
+    require(state->requests.size() == 2, "2nd bad answer backed off for 6h");
+    clock += 18'000; // 6h elapsed
+    co_await collector.tag(**db->sticker_by_id(bad_id), gif, "");
+    require(state->requests.size() == 3 && (**db->sticker_by_id(bad_id)).status == "rejected",
+            "3rd bad answer permanently rejects sticker");
+
+    // 4. API_ERROR: stays pending, exponential backoff 15m -> 1h, recovers on success.
+    state->answer = nullptr;
+    const auto api_id = *db->add_sticker({.sha1 = "api", .path = "stickers/api.gif", .media_type = "image/gif"});
+    co_await collector.tag(**db->sticker_by_id(api_id), gif, "");
+    require(state->requests.size() == 4 && (**db->sticker_by_id(api_id)).status == "pending", "1st API error stays pending");
+    clock += 600; // < 15m
+    co_await collector.tag(**db->sticker_by_id(api_id), gif, "");
+    require(state->requests.size() == 4, "API error backed off for 15m");
+    clock += 300; // 15m elapsed
+    co_await collector.tag(**db->sticker_by_id(api_id), gif, "");
+    require(state->requests.size() == 5 && (**db->sticker_by_id(api_id)).status == "pending", "2nd API error stays pending");
+    clock += 1800; // < 1h
+    co_await collector.tag(**db->sticker_by_id(api_id), gif, "");
+    require(state->requests.size() == 5, "2nd API error backed off for 1h");
+    clock += 1800; // 1h elapsed
+    state->answer = [](const auto &, const auto &) {
+        return std::optional<std::vector<provider::OutputItem>>{{test::text_answer("描述：猫猫点头\n标签：赞同\n适合：是")}};
+    };
+    co_await collector.tag(**db->sticker_by_id(api_id), gif, "");
+    require(state->requests.size() == 6 && (**db->sticker_by_id(api_id)).status == "registered" && !collector.tag_failures.contains(api_id),
+            "API recovery registers sticker and clears failure state");
+
+    // 5. In-flight `tagging` set prevents duplicate concurrent tagging.
+    const auto inflight_id = *db->add_sticker({.sha1 = "inf", .path = "stickers/inf.gif", .media_type = "image/gif"});
+    collector.tagging.insert(inflight_id);
+    co_await collector.tag(**db->sticker_by_id(inflight_id), gif, "");
+    require(state->requests.size() == 6, "in-flight tagging guard blocks duplicate concurrent tag call");
+    collector.tagging.erase(inflight_id);
+}
+
 } // namespace
 
 int main() {
@@ -643,6 +717,10 @@ int main() {
         loop.schedule(task);
         loop.run();
         std::ignore = task.value();
+        auto backoff = test_tagging_backoff();
+        loop.schedule(backoff);
+        loop.run();
+        std::ignore = backoff.value();
         auto sightings = test_sightings();
         loop.schedule(sightings);
         loop.run();

@@ -477,7 +477,8 @@ Task<int> run_app(const Config &config) {
     responder.mcp = std::make_shared<mcp::Manager>(config.mcp);
     responder.mcp->start([&tasks](Task<> task) { tasks.spawn(std::move(task)); });
     responder.fallbacks = make_fallbacks(config.model);
-    responder.decision = make_decision(config);
+    auto decision_breaker = std::make_shared<provider::FallbackBreaker::State>();
+    responder.decision = make_decision(config, decision_breaker);
     auto web = search::make_web(config.search);
     responder.web = &web;
     archive::Archiver archiver(config.archive, data_dir, *store);
@@ -485,7 +486,7 @@ Task<int> run_app(const Config &config) {
     responder.archiver = &archiver;
     learn::Learner learner(config.learning, config.chat.name, config.chat.aliases, *store, make_learner(config.model),
                            [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
-    learner.decision = make_decision(config);
+    learner.decision = make_decision(config, decision_breaker);
     learner.decision_config = config.decision;
     if (config.learning.enabled) responder.learner = &learner;
     learner.frequency_chats = config.chat.groups;
@@ -494,6 +495,7 @@ Task<int> run_app(const Config &config) {
         if (!config.model.vision_model.empty()) {
             collector.vision = make_vision(config.model);
             collector.vision_model = config.model.vision_model;
+            collector.vision_deadline = std::max(std::chrono::seconds(60), std::chrono::seconds(config.model.timeout_seconds * 2));
         }
         collector.helper = make_learner(config.model);
         collector.helper_model = config.model.helper();

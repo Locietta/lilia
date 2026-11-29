@@ -31,6 +31,9 @@ enum struct ErrorCode {
     /// the model's context window. Only the provider knows its own error
     /// vocabulary, so it classifies this at creation.
     CONTEXT_EXHAUSTED,
+    /// The provider rejected the request because a spending cap, billing
+    /// balance, or non-transient daily/monthly quota is exhausted.
+    QUOTA_EXHAUSTED,
 };
 
 struct Error {
@@ -55,6 +58,7 @@ struct Error {
     /// True if the failure is transient and the request may be re-sent verbatim.
     /// Callers must additionally ensure no output was already shown to the user.
     bool retryable() const noexcept {
+        if (code == ErrorCode::QUOTA_EXHAUSTED) return false;
         switch (kind) {
             case ErrorKind::HTTP: return true;
             case ErrorKind::HTTP_STATUS:

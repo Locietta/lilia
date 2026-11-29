@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -8,6 +9,7 @@
 
 #include <lilia/chat/responder.h>
 #include <lilia/config.h>
+#include <lilia/provider/cooldown.h>
 #include <lilia/provider/decision.h>
 #include <lilia/provider/provider.h>
 
@@ -31,7 +33,8 @@ provider::Provider make_learner(const ModelConfig &model);
 /// Chat summaries: the helper model, tool forced, room for a window's summary.
 provider::Provider make_summarizer(const ModelConfig &model);
 /// Gemini Decisions client; nullopt when `decision.enabled` is false.
-std::optional<provider::DecisionClient> make_decision(const Config &config);
+std::optional<provider::DecisionClient> make_decision(const Config &config,
+                                                      std::shared_ptr<provider::FallbackBreaker::State> shared_breaker = nullptr);
 
 /// Feeds a JSONL chat log through the chat model loop (no
 /// OneBot server, in-memory store, no delays) and prints every decision. Each line:

@@ -22,6 +22,8 @@ struct FakeProvider {
         std::move_only_function<std::optional<std::vector<provider::OutputItem>>(const provider::History &,
                                                                                  const std::vector<provider::ToolDefinition> &)>
             answer;
+        /// Error returned when `answer` is unset or returns nullopt.
+        Error failure = Error::api("overloaded_error", "fake failure", "", false);
         /// Every request seen, in order.
         std::vector<provider::History> requests;
         std::vector<std::vector<provider::ToolDefinition>> tools;
@@ -37,7 +39,7 @@ struct FakeProvider {
         state->tools.push_back(tools);
         state->sessions.push_back(context.session);
         auto items = state->answer ? state->answer(history, tools) : std::nullopt;
-        if (!items) co_await lighter::fail(Error::api("overloaded_error", "fake failure", "", false));
+        if (!items) co_await lighter::fail(state->failure);
         for (const auto &item : *items) {
             if (callbacks.on_item_completed) callbacks.on_item_completed(item);
         }

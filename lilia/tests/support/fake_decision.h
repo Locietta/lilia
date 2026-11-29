@@ -17,6 +17,7 @@ namespace lilia::test {
 struct FakeDecisionClient {
     struct State {
         std::move_only_function<std::optional<provider::DecisionResult>(const provider::DecisionRequest &)> answer;
+        Error failure = Error::api("overloaded_error", "fake decision failure", "", false);
         std::vector<provider::DecisionRequest> requests;
     };
     std::shared_ptr<State> state;
@@ -24,7 +25,7 @@ struct FakeDecisionClient {
     lighter::Task<provider::DecisionResult, Error> decide(const provider::DecisionRequest &request) {
         state->requests.push_back(request);
         auto result = state->answer ? state->answer(request) : std::nullopt;
-        if (!result) co_await lighter::fail(Error::api("overloaded_error", "fake decision failure", "", false));
+        if (!result) co_await lighter::fail(state->failure);
         co_return *std::move(result);
     }
 };

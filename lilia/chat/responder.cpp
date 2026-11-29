@@ -244,8 +244,8 @@ std::string_view default_persona() { return embedded(xmake::persona_md); }
 Responder::Responder(const Config &config, store::Store &store, provider::Provider model, provider::Provider searcher,
                      std::filesystem::path persona_path, Spawn spawn)
     : now([] { return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }),
-      config(config), store(store), model(std::move(model)), searcher(std::move(searcher)), persona_path(std::move(persona_path)),
-      persona(default_persona()), spawn(std::move(spawn)) {}
+      config(config), store(store), model(std::move(model)), searcher(std::move(searcher)), chat_breaker(1, [this] { return now(); }),
+      persona_path(std::move(persona_path)), persona(default_persona()), spawn(std::move(spawn)) {}
 
 void Responder::attach(std::shared_ptr<onebot::Session> live, onebot::LoginInfo login) {
     session = std::move(live);

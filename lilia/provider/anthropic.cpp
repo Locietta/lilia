@@ -17,6 +17,7 @@
 
 #include <lilia/provider/detail/anthropic_protocol.h>
 #include <lilia/provider/detail/completion_retry.h>
+#include <lilia/provider/detail/error_classify.h>
 
 // Anthropic Messages API wire types. Internal: the public surface speaks the
 // neutral transcript (provider/history.h); everything here is serialization
@@ -741,8 +742,10 @@ Result<void> StreamAccumulator::consume(const http::sse::Event &event, const pro
             return outcome_error(std::move(parsed).error());
         }
         bool transient = transient_api_type(parsed->error.type);
-        return outcome_error(classify_context_exhaustion(
-            Error::api(std::move(parsed->error.type), std::move(parsed->error.message), message.request_id, transient)));
+        auto error = classify_context_exhaustion(
+            Error::api(std::move(parsed->error.type), std::move(parsed->error.message), message.request_id, transient));
+        provider::detail::classify_quota_error(error);
+        return outcome_error(std::move(error));
     }
     if (!saw_message_start) {
         return outcome_error(Error::protocol("event before message_start: " + name));
@@ -919,8 +922,10 @@ Error decode_status_error(int status, std::string_view body, std::string request
             request_id = std::move(*envelope->request_id);
         }
     }
-    return classify_context_exhaustion(
-        Error::http_status(status, std::move(api_type), std::move(detail), std::move(request_id), retry_after));
+    auto error =
+        classify_context_exhaustion(Error::http_status(status, std::move(api_type), std::move(detail), std::move(request_id), retry_after));
+    provider::detail::classify_quota_error(error);
+    return error;
 }
 
 Result<std::string> encode_complete_request(const provider::History &history, const std::vector<provider::ToolDefinition> &tools,

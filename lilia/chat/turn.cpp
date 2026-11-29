@@ -304,8 +304,9 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                                                               gate_pictures, config.decision.gate_images);
             store::LlmCall gate_call{.time = gate_now, .chat = chat, .model = config.decision.model, .purpose = "decision:gate"};
             const auto gate_clock = std::chrono::steady_clock::now();
-            auto gate_res =
-                co_await decide_recorded(*decision, gate_req, std::chrono::seconds(config.decision.timeout_seconds), store, gate_call);
+            const auto gate_deadline = std::chrono::seconds(config.decision.fallbacks.empty() ? config.decision.timeout_seconds :
+                                                                                                config.decision.timeout_seconds * 2);
+            auto gate_res = co_await decide_recorded(*decision, gate_req, gate_deadline, store, gate_call);
             const auto gate_ms =
                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - gate_clock).count();
             if (gate_res.has_error()) {

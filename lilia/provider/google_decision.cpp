@@ -10,6 +10,8 @@
 
 #include <lighter/async/io/watcher.h>
 
+#include <lilia/provider/detail/error_classify.h>
+
 namespace lilia::google_decision {
 namespace {
 
@@ -126,18 +128,21 @@ Result<std::string> encode_request(const provider::DecisionRequest &request, con
 Error decode_status_error(int status, std::string_view body, std::string request_id, std::optional<std::chrono::milliseconds> retry_after) {
     std::string type;
     std::string detail = "Gemini Decisions request failed";
-    if (auto value = parse(body)) {
-        if (const auto *error = field(*value, "error")) {
-            type = text(*error, "status");
-            if (type.empty()) type = text(*error, "type");
-            if (type.empty()) type = text(*error, "code");
-            if (auto message = text(*error, "message"); !message.empty()) detail = std::move(message);
-            if (status == 0) {
-                if (const auto *code = field(*error, "code"); code && code->is_number()) status = static_cast<int>(code->get_number());
-            }
+    auto value = parse(body);
+    const Json *error_object = value ? field(*value, "error") : nullptr;
+    if (error_object) {
+        type = text(*error_object, "status");
+        if (type.empty()) type = text(*error_object, "type");
+        if (type.empty()) type = text(*error_object, "code");
+        if (auto message = text(*error_object, "message"); !message.empty()) detail = std::move(message);
+        if (status == 0) {
+            if (const auto *code = field(*error_object, "code"); code && code->is_number()) status = static_cast<int>(code->get_number());
         }
     }
-    return Error::http_status(status, std::move(type), std::move(detail), std::move(request_id), retry_after);
+    auto error = Error::http_status(status, std::move(type), std::move(detail), std::move(request_id), retry_after);
+    if (error_object) provider::detail::apply_google_error_details(*error_object, error);
+    provider::detail::classify_quota_error(error);
+    return error;
 }
 
 Result<provider::DecisionResult> decode_response(std::string_view body, const provider::DecisionRequest &request, std::string_view model) {

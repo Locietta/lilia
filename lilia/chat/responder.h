@@ -26,6 +26,7 @@
 #include <lilia/memory/memory.h>
 #include <lilia/sticker/sticker.h>
 #include <lilia/onebot/session.h>
+#include <lilia/provider/cooldown.h>
 #include <lilia/provider/decision.h>
 #include <lilia/provider/provider.h>
 #include <lilia/search/search.h>
@@ -176,10 +177,8 @@ struct Responder {
     };
     /// Tried in order when a `model` call fails.
     std::vector<NamedProvider> fallbacks;
-    /// The chat model is skipped until then (unix seconds): it was rate
-    /// limited or failed twice in a row. Consecutive failures so far.
-    i64 model_down_until = 0;
-    u32 model_failures = 0;
+    /// Per-link circuit breaker covering `model` (index 0) and `fallbacks` (1..N).
+    provider::FallbackBreaker chat_breaker;
     std::filesystem::path persona_path;
     std::string persona;
     /// Dialogue examples appended to her voice rules, from voice_examples.md

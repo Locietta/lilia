@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <deque>
 #include <filesystem>
 #include <functional>
@@ -129,6 +130,7 @@ struct Collector {
     lighter::http::Client http;
     std::optional<provider::Provider> vision;
     std::string vision_model;
+    std::chrono::seconds vision_deadline{60};
     /// learning.daily_token_budget: background tokens in 24 h (0: no limit).
     u64 background_budget = 0;
     /// For experiments, a tagging prompt in place of prompts/sticker.md.
@@ -149,9 +151,17 @@ struct Collector {
         std::vector<ContextLine> after;
         std::shared_ptr<std::optional<i64>> sticker_id;
     };
+    struct TagFailure {
+        u32 bad_answers = 0;
+        u32 api_errors = 0;
+        i64 retry_after = 0;
+    };
+
     std::map<i64, std::deque<ContextLine>> recent; ///< per group, memory only
     std::vector<Sighting> sightings;
     std::set<i64> inferring;
+    std::set<i64> tagging;
+    std::map<i64, TagFailure> tag_failures;
     i64 hour = 0;
     usize downloads_this_hour = 0;
     usize descriptions_this_hour = 0;

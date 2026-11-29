@@ -12,9 +12,11 @@
 
 #include <lilia/calls.h>
 #include <lilia/config.h>
-#include <lilia/provider/detail/google_protocol.h>
+#include <lilia/provider/cooldown.h>
 #include <lilia/provider/detail/anthropic_protocol.h>
 #include <lilia/provider/detail/completion_retry.h>
+#include <lilia/provider/detail/error_classify.h>
+#include <lilia/provider/detail/google_protocol.h>
 #include <lilia/provider/fallback.h>
 #include <lilia/provider/google_decision.h>
 #include <lilia/provider/opencode.h>
@@ -566,6 +568,221 @@ lighter::Task<> test_decide_recorded() {
     require(chat_tokens.has_value() && *chat_tokens == 120, "decision tokens recorded under chat scope");
 }
 
+void test_quota_classification() {
+    // Google spending cap & structured error.details
+    const auto cap = google::protocol::decode_status_error(
+        429, R"({"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Your project has exceeded its monthly spending cap."}})");
+    require(cap.code == ErrorCode::QUOTA_EXHAUSTED && !cap.retryable(), "Google monthly spending cap is non-retryable QUOTA_EXHAUSTED");
+
+    const auto error_info = google::protocol::decode_status_error(
+        429, R"({"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted.","details":[
+            {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"SPENDING_CAP_EXCEEDED"},
+            {"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"1800s"}]}})");
+    require(error_info.code == ErrorCode::QUOTA_EXHAUSTED && !error_info.retryable() &&
+                error_info.retry_after == std::chrono::milliseconds(1'800'000),
+            "Google ErrorInfo SPENDING_CAP_EXCEEDED + RetryInfo retryDelay decoded");
+
+    const auto daily_quota = google::protocol::decode_status_error(
+        429, R"({"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded.","details":[
+            {"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[
+                {"quotaId":"GenerateRequestsPerDayPerProjectPerModel","quotaValue":"100"}]}]}})");
+    require(daily_quota.code == ErrorCode::QUOTA_EXHAUSTED && !daily_quota.retryable(), "Google PerDay QuotaFailure is QUOTA_EXHAUSTED");
+
+    const auto zero_quota = google::protocol::decode_status_error(
+        429, R"({"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded.","details":[
+            {"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[
+                {"quotaId":"GenerateContentRequests","quotaValue":"0"}]}]}})");
+    require(zero_quota.code == ErrorCode::QUOTA_EXHAUSTED && !zero_quota.retryable(), "Google quotaValue 0 is QUOTA_EXHAUSTED");
+
+    // Negative guards: transient RPM / per-minute 429 MUST stay retryable
+    const auto rpm_details = google::protocol::decode_status_error(
+        429, R"({"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded for requests per minute.","details":[
+            {"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[
+                {"quotaId":"GenerateRequestsPerMinutePerProjectPerModel","quotaValue":"60"}]},
+            {"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"2.5s"}]}})");
+    require(rpm_details.code == ErrorCode::NONE && rpm_details.retryable() && rpm_details.retry_after == std::chrono::milliseconds(2500),
+            "Google PerMinute QuotaFailure stays retryable with parsed RetryInfo");
+
+    const auto rpm_text = google_decision::protocol::decode_status_error(
+        429,
+        R"json({"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Daily limit check: RPM exceeded (requests per minute)"}})json");
+    require(rpm_text.code == ErrorCode::NONE && rpm_text.retryable(), "negative guard keeps RPM 429 retryable");
+
+    const auto dec_cap = google_decision::protocol::decode_status_error(
+        429, R"({"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Project exceeded its spending cap for this month"}})");
+    require(dec_cap.code == ErrorCode::QUOTA_EXHAUSTED && !dec_cap.retryable(), "Google Decisions spending cap is QUOTA_EXHAUSTED");
+
+    // Anthropic / OpenCode HTTP status + SSE error events
+    const auto anth_402 = anthropic::protocol::decode_status_error(
+        402, R"({"type":"error","error":{"type":"api_error","message":"Payment required"}})", "req-402");
+    require(anth_402.code == ErrorCode::QUOTA_EXHAUSTED && !anth_402.retryable(), "HTTP 402 classified as QUOTA_EXHAUSTED");
+
+    const auto anth_balance = anthropic::protocol::decode_status_error(
+        429, R"({"type":"error","error":{"type":"rate_limit_error","message":"Insufficient balance in account"}})", "req-bal");
+    require(anth_balance.code == ErrorCode::QUOTA_EXHAUSTED && !anth_balance.retryable(),
+            "Anthropic insufficient balance 429 non-retryable");
+
+    const auto anth_rpm = anthropic::protocol::decode_status_error(
+        429, R"({"type":"error","error":{"type":"rate_limit_error","message":"Rate limit exceeded, please retry later"}})", "req-rpm");
+    require(anth_rpm.code == ErrorCode::NONE && anth_rpm.retryable(), "Anthropic generic 429 stays retryable");
+
+    auto sse_cap = Error::api("rate_limit_error", "Monthly spending limit reached", "req-sse", true);
+    provider::detail::classify_quota_error(sse_cap);
+    require(sse_cap.code == ErrorCode::QUOTA_EXHAUSTED && !sse_cap.retryable(), "SSE rate_limit_error spending cap becomes non-retryable");
+
+    auto sse_rpm = Error::api("rate_limit_error", "Requests per minute exceeded", "req-sse2", true);
+    provider::detail::classify_quota_error(sse_rpm);
+    require(sse_rpm.code == ErrorCode::NONE && sse_rpm.retryable(), "SSE RPM rate_limit_error stays retryable");
+}
+
+lighter::Task<> test_quota_no_retry() {
+    usize attempts = 0;
+    std::vector<std::chrono::milliseconds> sleeps;
+    auto quota_err = Error::http_status(429, "RESOURCE_EXHAUSTED", "spending cap exceeded", "");
+    quota_err.code = ErrorCode::QUOTA_EXHAUSTED;
+    const provider::detail::CompletionAttempts calls{
+        .stream = [&](const std::string &, const provider::StreamCallbacks &,
+                      bool &) -> lighter::Task<provider::ProviderCallCompletion, Error> {
+            ++attempts;
+            co_await lighter::fail(quota_err);
+        },
+        .sleep = [&](std::chrono::milliseconds delay) -> lighter::Task<> {
+            sleeps.push_back(delay);
+            co_return;
+        },
+    };
+    const auto done = co_await provider::detail::complete_with_retry(calls, "{}", {}, 2, std::chrono::milliseconds(500));
+    require(done.has_error() && done.error().code == ErrorCode::QUOTA_EXHAUSTED && attempts == 1 && sleeps.empty(),
+            "QUOTA_EXHAUSTED fails immediately without retries or sleeps");
+}
+
+void test_fallback_breaker() {
+    i64 clock = 1000;
+    provider::FallbackBreaker breaker(2, [&] { return clock; });
+
+    // Request-intrinsic errors (400 / 422 / CONTEXT_EXHAUSTED) never cool down a link.
+    auto ctx_err = Error::http_status(400, "INVALID_ARGUMENT", "too long", "");
+    ctx_err.code = ErrorCode::CONTEXT_EXHAUSTED;
+    require(breaker.record_failure(0, ctx_err) == 0 && breaker.down_until(0) == 0, "CONTEXT_EXHAUSTED does not cool down");
+    require(breaker.record_failure(0, Error::http_status(400, "invalid_request", "bad", "")) == 0 && breaker.down_until(0) == 0,
+            "HTTP 400 does not cool down");
+    require(breaker.record_failure(0, Error::http_status(422, "unprocessable", "bad", "")) == 0 && breaker.down_until(0) == 0,
+            "HTTP 422 does not cool down");
+
+    // Soft 5xx/timeout: 2 consecutive failures -> 120s -> 300s -> 600s.
+    const auto timeout_err = Error::api("timeout", "exceeded 30s deadline", "", true);
+    require(breaker.record_failure(0, timeout_err) == 0 && breaker.down_until(0) == 0, "first soft failure does not rest");
+    require(breaker.record_failure(0, timeout_err) == 120 && breaker.down_until(0) == 1120, "second soft failure rests 120s");
+    require(breaker.select(2).candidates == std::vector<usize>{1}, "resting link 0 skipped");
+
+    // Half-open ProbeGuard isolates concurrent callers while link 0 is probing.
+    clock = 1120;
+    require(breaker.select(2).candidates == std::vector<usize>({0, 1}), "expired link 0 becomes ready");
+    {
+        auto guard = breaker.begin_attempt(0);
+        require(breaker.select(2).candidates == std::vector<usize>{1}, "concurrent caller skips probing link 0");
+    }
+    require(breaker.select(2).candidates == std::vector<usize>({0, 1}), "dropped ProbeGuard releases half-open slot");
+
+    // Failed probe escalates immediately (1 failure is enough after rest): 300s -> 600s.
+    require(breaker.record_failure(0, timeout_err) == 300 && breaker.down_until(0) == 1420, "failed probe escalates to 300s");
+    clock = 1420;
+    require(breaker.record_failure(0, timeout_err) == 600 && breaker.down_until(0) == 2020, "next failed probe escalates to 600s");
+    breaker.record_success(0);
+    require(breaker.down_until(0) == 0, "success clears cooldown");
+
+    // Transient 429: 1 failure -> 60s -> 300s, honoring longer Retry-After clamped to 3600s.
+    require(breaker.record_failure(0, Error::http_status(429, "rate_limit_error", "slow down", "")) == 60,
+            "transient 429 rests 60s immediately");
+    clock += 60;
+    require(breaker.record_failure(0, Error::http_status(429, "rate_limit_error", "slow down", "", std::chrono::seconds(900))) == 900,
+            "longer Retry-After overrides tier");
+    breaker.record_success(0);
+
+    // QUOTA_EXHAUSTED: immediate hard_down 1800s -> 3600s; both hard_down -> fail fast until expiry, then probe.
+    auto quota_err = Error::http_status(429, "RESOURCE_EXHAUSTED", "monthly spending cap", "");
+    quota_err.code = ErrorCode::QUOTA_EXHAUSTED;
+    require(breaker.record_failure(0, quota_err) == 1800, "QUOTA_EXHAUSTED rests 1800s");
+    require(breaker.record_failure(1, quota_err) == 1800, "link 1 QUOTA_EXHAUSTED rests 1800s");
+    clock += 60; // > 30s, but both links are hard_down -> must still fail fast!
+    const auto all_hard = breaker.select(2);
+    require(all_hard.candidates.empty() && all_hard.retry_in_seconds > 1700, "all hard_down fails fast with 0 early probes");
+    clock += 1740; // now >= down_until (1800s elapsed) -> normal half-open recovery probe!
+    require(breaker.select(2).candidates == std::vector<usize>({0, 1}), "hard_down links probe normally once expired");
+    breaker.record_success(0);
+    breaker.record_success(1);
+
+    // All links soft-down -> fail fast immediately, then 1 earliest-expiry probe after 30s.
+    require(breaker.record_failure(0, Error::http_status(429, "rate_limit_error", "rpm", "")) == 60, "link 0 soft 60s");
+    require(breaker.record_failure(1, timeout_err) == 0 && breaker.record_failure(1, timeout_err) == 120, "link 1 soft 120s");
+    require(breaker.select(2).candidates.empty(), "immediate call after all soft-down fails fast");
+    clock += 30;
+    require(breaker.select(2).candidates == std::vector<usize>{0}, "after 30s, probes single earliest-expiring soft link");
+    require(breaker.select(2).candidates.empty(), "subsequent call within 30s fails fast again");
+}
+
+lighter::Task<> test_chain_cooldown_and_shared_decision() {
+    i64 clock = 5000;
+    auto shared = std::make_shared<provider::FallbackBreaker::State>();
+
+    // Two DecisionChains sharing breaker state (as responder.decision and learner.decision do).
+    auto dead_key = std::make_shared<test::FakeDecisionClient::State>();
+    dead_key->failure = Error::http_status(429, "RESOURCE_EXHAUSTED", "spending cap exceeded", "");
+    dead_key->failure.code = ErrorCode::QUOTA_EXHAUSTED;
+    auto backup = std::make_shared<test::FakeDecisionClient::State>();
+    backup->answer = [](const provider::DecisionRequest &) {
+        return provider::DecisionResult{
+            .answers = {{"q", {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.7, .confidence = 0.7}}},
+            .model = "opencode:gemini-decision-1",
+        };
+    };
+
+    auto make_links = [&] {
+        std::vector<provider::DecisionLink> links;
+        links.push_back({"google:key2", test::fake_decision_client(dead_key)});
+        links.push_back({"opencode", test::fake_decision_client(backup)});
+        return links;
+    };
+    auto learner_chain = provider::make_decision_chain(make_links(), {}, [&] { return clock; }, shared);
+    auto gate_chain = provider::make_decision_chain(make_links(), {}, [&] { return clock; }, shared);
+
+    provider::DecisionRequest req{
+        .input = {provider::DecisionTextPart{.text = "hi"}},
+        .questions = {{"q", {.kind = provider::DecisionQuestionKind::NOUL, .instructions = "ok?"}}},
+    };
+    const auto r1 = co_await learner_chain->decide(req);
+    require(r1.has_value() && dead_key->requests.size() == 1 && backup->requests.size() == 1,
+            "learner chain hits dead key once then fails over");
+    const auto r2 = co_await gate_chain->decide(req);
+    require(r2.has_value() && dead_key->requests.size() == 1 && backup->requests.size() == 2,
+            "gate chain skips dead key immediately via shared breaker state");
+
+    // When backup also hits QUOTA_EXHAUSTED, chain fails fast with non-retryable cooldown error.
+    backup->answer = nullptr;
+    backup->failure = dead_key->failure;
+    const auto r3 = co_await gate_chain->decide(req);
+    require(r3.has_error() && backup->requests.size() == 3, "backup tried once and enters hard cooldown");
+    const auto r4 = co_await gate_chain->decide(req);
+    require(r4.has_error() && r4.error().api_type == "cooldown" && !r4.error().retryable() && backup->requests.size() == 3,
+            "all hard-down decision chain fails fast with cooldown error");
+
+    // Helper Chain skips cooled-down link on subsequent calls.
+    auto p1 = std::make_shared<test::FakeProvider::State>();
+    p1->failure = dead_key->failure;
+    auto p2 = std::make_shared<test::FakeProvider::State>();
+    p2->answer = [](const auto &, const auto &) { return std::optional(std::vector{test::text_answer("ok")}); };
+    std::vector<provider::Link> plinks;
+    plinks.push_back({"primary", test::fake_provider(p1)});
+    plinks.push_back({"backup", test::fake_provider(p2)});
+    auto chain = provider::make_chain(std::move(plinks), {}, [&] { return clock; });
+    provider::History history;
+    provider::append_user(history, "hi");
+    require((co_await chain->complete(history, {}, {}, {})).has_value() && p1->requests.size() == 1 && p2->requests.size() == 1,
+            "chain trips link 0 on QUOTA_EXHAUSTED");
+    require((co_await chain->complete(history, {}, {}, {})).has_value() && p1->requests.size() == 1 && p2->requests.size() == 2,
+            "chain skips resting link 0 directly");
+}
+
 } // namespace
 
 int main() {
@@ -575,19 +792,28 @@ int main() {
         test_opencode();
         test_google();
         test_google_decision();
+        test_quota_classification();
+        test_fallback_breaker();
         lighter::EventLoop loop;
         auto task = test_retry_after();
         loop.schedule(task);
+        auto no_retry = test_quota_no_retry();
+        loop.schedule(no_retry);
         auto chain = test_chain();
         loop.schedule(chain);
         auto recorded = test_decide_recorded();
         loop.schedule(recorded);
         auto decision_chain = test_decision_chain();
         loop.schedule(decision_chain);
+        auto cooldown_chains = test_chain_cooldown_and_shared_decision();
+        loop.schedule(cooldown_chains);
         loop.run();
         std::ignore = task.value();
+        std::ignore = no_retry.value();
         std::ignore = chain.value();
         std::ignore = recorded.value();
+        std::ignore = decision_chain.value();
+        std::ignore = cooldown_chains.value();
         return 0;
     } catch (const std::exception &e) {
         std::fputs(e.what(), stderr);

@@ -8,6 +8,7 @@
 #include <lighter/async/io/watcher.h>
 
 #include <lilia/provider/detail/completion_retry.h>
+#include <lilia/provider/detail/error_classify.h>
 #include <lilia/provider/detail/google_protocol.h>
 
 namespace lilia::google {
@@ -192,19 +193,21 @@ Result<std::string> encode_complete_request(const provider::History &history, co
 
 Error decode_status_error(int status, std::string_view body, std::string request_id, std::optional<std::chrono::milliseconds> retry_after) {
     std::string type, detail = "Google request failed";
-    if (auto value = parse(body)) {
-        if (auto error = field(*value, "error")) {
-            type = text(*error, "status");
-            detail = text(*error, "message");
-            if (status == 0) {
-                if (auto code = field(*error, "code"); code && code->is_number()) status = static_cast<int>(code->get_number());
-            }
+    auto value = parse(body);
+    const Json *error_object = value ? field(*value, "error") : nullptr;
+    if (error_object) {
+        type = text(*error_object, "status");
+        detail = text(*error_object, "message");
+        if (status == 0) {
+            if (auto code = field(*error_object, "code"); code && code->is_number()) status = static_cast<int>(code->get_number());
         }
     }
     auto error = Error::http_status(status, std::move(type), std::move(detail), std::move(request_id), retry_after);
     if (status == 400 && error.api_type == "INVALID_ARGUMENT" && error.detail.contains("The input token count") &&
         error.detail.contains("exceeds"))
         error.code = ErrorCode::CONTEXT_EXHAUSTED;
+    if (error_object) provider::detail::apply_google_error_details(*error_object, error);
+    provider::detail::classify_quota_error(error);
     return error;
 }
 

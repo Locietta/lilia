@@ -212,7 +212,7 @@ provider::Provider make_helper(const ModelConfig &model, const std::string &name
                         fallback.service_tier),
         });
     }
-    return provider::make_chain(std::move(links));
+    return provider::make_chain(std::move(links), std::chrono::seconds(model.timeout_seconds));
 }
 
 } // namespace
@@ -227,7 +227,8 @@ provider::Provider make_summarizer(const ModelConfig &model) {
     return make_helper(model, model.helper(), 2'000, true);
 }
 
-std::optional<provider::DecisionClient> make_decision(const Config &config) {
+std::optional<provider::DecisionClient> make_decision(const Config &config,
+                                                      std::shared_ptr<provider::FallbackBreaker::State> shared_breaker) {
     const auto &dec = config.decision;
     if (!dec.enabled) return std::nullopt;
     const auto default_key = [&]() -> const std::string & { return !dec.api_key.empty() ? dec.api_key : config.model.api_key; };
@@ -255,7 +256,7 @@ std::optional<provider::DecisionClient> make_decision(const Config &config) {
         links.push_back(make_link(fallback.provider, fallback.base_url, own_key ? fallback.api_key : default_key(),
                                   own_key ? fallback.bearer : default_bearer, fallback.model.empty() ? dec.model : fallback.model));
     }
-    return provider::make_decision_chain(std::move(links));
+    return provider::make_decision_chain(std::move(links), std::chrono::seconds(dec.timeout_seconds), {}, std::move(shared_breaker));
 }
 
 provider::Provider make_searcher(const Config &config) {

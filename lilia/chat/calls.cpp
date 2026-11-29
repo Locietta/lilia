@@ -19,9 +19,6 @@ using namespace detail;
 
 namespace {
 
-/// A failing chat model is skipped (fallbacks answer) for this long.
-constexpr i64 k_model_rest_seconds = 600;
-
 /// Per-purpose deadline for one model call (including the client's retries).
 std::chrono::seconds call_deadline(const Responder *r, std::string_view purpose) {
     const auto &model = r->config.model;
@@ -114,24 +111,31 @@ Task<std::optional<std::vector<provider::OutputItem>>> call_model(Responder *r, 
 Task<std::optional<std::vector<provider::OutputItem>>> call_chat(Responder *r, std::string_view purpose, const store::ChatKey &chat,
                                                                  const provider::History &history,
                                                                  const std::vector<provider::ToolDefinition> &tools) {
-    std::optional<std::vector<provider::OutputItem>> items;
-    if (r->fallbacks.empty() || r->now() >= r->model_down_until) {
+    const usize link_count = 1 + r->fallbacks.size();
+    const auto plan = r->chat_breaker.select(link_count);
+    if (plan.candidates.empty()) {
+        log::warn("all chat models cooling down for {}; earliest retry in {}s", describe(chat), plan.retry_in_seconds);
+        co_return std::nullopt;
+    }
+    for (const usize idx : plan.candidates) {
+        auto guard = r->chat_breaker.begin_attempt(idx);
+        provider::Provider &provider = idx == 0 ? r->model : r->fallbacks[idx - 1].provider;
+        const std::string &model = idx == 0 ? r->config.model.model : r->fallbacks[idx - 1].model;
+        if (idx > 0) log::warn("model fallback for {}: {}", describe(chat), model);
         Error failure;
-        items = co_await call_model(r, r->model, r->config.model.model, purpose, chat, history, tools, &failure);
+        auto items = co_await call_model(r, provider, model, purpose, chat, history, tools, &failure);
         if (items) {
-            r->model_failures = 0;
-        } else if (!r->fallbacks.empty() && (failure.status == 429 || ++r->model_failures >= 2)) {
-            r->model_down_until = r->now() + k_model_rest_seconds;
-            r->model_failures = 1; // after the rest, one more failure is enough
-            log::warn("model {} is resting for {} min; the fallbacks answer meanwhile", r->config.model.model, k_model_rest_seconds / 60);
+            r->chat_breaker.record_success(idx);
+            guard.release();
+            co_return items;
+        }
+        const auto rested = r->chat_breaker.record_failure(idx, failure);
+        guard.release();
+        if (rested > 0) {
+            log::warn("model {} is resting for {}s; other links answer meanwhile", model, rested);
         }
     }
-    for (auto &fallback : r->fallbacks) {
-        if (items) break;
-        log::warn("model fallback for {}: {}", describe(chat), fallback.model);
-        items = co_await call_model(r, fallback.provider, fallback.model, purpose, chat, history, tools);
-    }
-    co_return items;
+    co_return std::nullopt;
 }
 
 std::string final_text(const std::vector<provider::OutputItem> &items) {

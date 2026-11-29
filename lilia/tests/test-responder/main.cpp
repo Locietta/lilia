@@ -325,14 +325,75 @@ Task<> test_planner_rests() {
     std::ignore = h.say(1, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 在吗")});
     co_await h.responder->run_turn(k_chat);
     require(h.sent == std::vector<std::string>{"在"}, "the fallback answered");
-    require(h.model->requests.size() == 2 && h.responder->model_down_until > h.clock, "two failures in a row: it rests");
+    require(h.model->requests.size() == 2 && h.responder->chat_breaker.down_until(0) > h.clock, "two failures in a row: it rests");
     std::ignore = h.say(2, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 好")});
     co_await h.responder->run_turn(k_chat);
     require(h.model->requests.size() == 2 && fallback->requests.size() == 4, "while it rests, the fallback is asked directly");
-    h.clock = h.responder->model_down_until;
+    h.clock = h.responder->chat_breaker.down_until(0);
     std::ignore = h.say(3, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" ？")});
     co_await h.responder->run_turn(k_chat);
     require(h.model->requests.size() == 3, "after the rest it is tried again");
+    co_await tasks.join();
+}
+
+Task<> test_fallback_cooldown_and_telemetry() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    // Primary fails with quota exhaustion; fallback 1 fails with repeated timeouts; fallback 2 answers.
+    h.model->failure = Error::http_status(429, "RESOURCE_EXHAUSTED", "monthly spending cap", "");
+    h.model->failure.code = ErrorCode::QUOTA_EXHAUSTED;
+
+    auto bad_fallback = std::make_shared<test::FakeProvider::State>();
+    bad_fallback->failure = Error::api("timeout", "the call exceeded its 30s deadline", "", true);
+    auto good_fallback = std::make_shared<test::FakeProvider::State>();
+    good_fallback->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"说完了"})")};
+        return std::vector{
+            test::tool_call("reply", R"({"target":")" + line_number(history, "小明(") + R"(","style":"short","text":"收到"})")};
+    };
+    h.responder->fallbacks.push_back({.model = "vertex-bad", .provider = test::fake_provider(bad_fallback)});
+    h.responder->fallbacks.push_back({.model = "backup-ok", .provider = test::fake_provider(good_fallback)});
+
+    // Turn 1 (2 planner rounds): round 1 trips primary immediately (QUOTA_EXHAUSTED) and gives bad_fallback strike 1;
+    // round 2 skips primary, gives bad_fallback strike 2 -> bad_fallback enters cooldown!
+    std::ignore = h.say(1, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 在吗")});
+    co_await h.responder->run_turn(k_chat);
+    require(h.sent == std::vector<std::string>{"收到"}, "backup-ok answered");
+    require(h.model->requests.size() == 1 && h.responder->chat_breaker.down_until(0) == h.clock + 1800,
+            "primary enters 30m hard cooldown on first QUOTA_EXHAUSTED");
+    require(bad_fallback->requests.size() == 2 && h.responder->chat_breaker.down_until(1) > h.clock,
+            "failing fallback itself enters cooldown after 2 timeouts");
+
+    // Turn 2: BOTH primary and bad_fallback are skipped; backup-ok answers directly.
+    std::ignore = h.say(2, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 还在吗")});
+    co_await h.responder->run_turn(k_chat);
+    require(h.model->requests.size() == 1 && bad_fallback->requests.size() == 2 && good_fallback->requests.size() == 4,
+            "both resting primary and resting fallback are skipped");
+
+    // Per-link llm_calls telemetry recorded for failed primary, failed fallback, and winning fallback.
+    auto count_calls = [&](std::string_view model) -> i64 {
+        auto stmt = h.store.database.prepare("SELECT count(*) FROM llm_calls WHERE model = ?1");
+        require(stmt.has_value(), "prepare llm_calls count");
+        stmt->bind(1, model);
+        const auto row = stmt->step();
+        require(row.has_value() && *row, "step llm_calls count");
+        return stmt->column_int(0);
+    };
+    require(count_calls(h.config.model.model) == 1 && count_calls("vertex-bad") == 2 && count_calls("backup-ok") == 4,
+            "call_chat records per-link llm_calls rows accurately");
+
+    // When backup-ok also enters hard cooldown, and we put vertex-bad into hard cooldown too, all-down fails fast with 0 extra llm_calls.
+    bad_fallback->failure = h.model->failure;
+    good_fallback->answer = nullptr;
+    good_fallback->failure = h.model->failure;
+    h.clock = h.responder->chat_breaker.down_until(1);
+    std::ignore = h.say(3, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 测试")});
+    co_await h.responder->run_turn(k_chat);
+    const i64 calls_before = count_calls(h.config.model.model) + count_calls("vertex-bad") + count_calls("backup-ok");
+    std::ignore = h.say(4, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 再试")});
+    co_await h.responder->run_turn(k_chat);
+    const i64 calls_after = count_calls(h.config.model.model) + count_calls("vertex-bad") + count_calls("backup-ok");
+    require(calls_after == calls_before, "all hard-down chat models fail fast with zero synthetic llm_calls rows");
     co_await tasks.join();
 }
 
@@ -3328,6 +3389,7 @@ int main() {
                            &test_the_planner_decides,
                            &test_cacheable_prompts,
                            &test_planner_rests,
+                           &test_fallback_cooldown_and_telemetry,
                            &test_conversations_go_on,
                            &test_history_survives_many_turns,
                            &test_the_planner_searches,
