@@ -584,10 +584,29 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         }
         co_return std::string();
     };
+    const auto sticker_notes = [&]() -> Task<std::string> {
+        if (!has_stickers || !memory) co_return std::string();
+        if (now() - state.last_sticker < config.stickers.cooldown_seconds) co_return std::string();
+        std::string query;
+        usize lines = 0;
+        for (auto it = rows.rbegin(); it != rows.rend() && lines < 3; ++it) {
+            if (it->from_self || is_notice(*it) || trim(it->text).empty()) continue;
+            query += bounded_utf8(without_quote(it->text), 400) + "\n";
+            ++lines;
+        }
+        if (query.empty()) co_return std::string();
+        std::string dense_query;
+        if (config.memory.instruction_mode == "none") {
+            dense_query = memory::recent_recall_query(rows, self_name(chat), config.memory.recall_messages);
+        }
+        auto found = co_await lighter::with_timeout(find_stickers_for(this, std::move(query), 4, std::move(dense_query), 0.85),
+                                                    std::chrono::milliseconds(750));
+        co_return found ? sticker_reference(*found, now()) : std::string();
+    };
     // recall_note() starts first so in "none" mode its 1000ms timeout owns any singleflight query fetch.
     // Unclassified inline images are routed concurrently so decision:image_resolution overlaps preflight I/O.
-    std::tie(notes.recall_hint, notes.expressions, std::ignore) =
-        co_await lighter::when_all(recall_note(), expression_notes(), classify_window_images(this, chat, rows));
+    std::tie(notes.recall_hint, notes.expressions, notes.stickers, std::ignore) =
+        co_await lighter::when_all(recall_note(), expression_notes(), sticker_notes(), classify_window_images(this, chat, rows));
     i64 caller_id = 0;
     i64 caller_row = 0;
     std::string caller_name;
@@ -854,6 +873,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         if (auto pending = store.pending_reminders(chat); pending.has_value())
             tail.reminders = render_reminders(*pending, settings.utc_offset_minutes);
         tail.now = now();
+        if (!tail.stickers.empty() && tail.now - state.last_sticker < config.stickers.cooldown_seconds) tail.stickers.clear();
         const i64 rhythm_start = tail.first_new_row > 0 ? tail.first_new_row : std::numeric_limits<i64>::max();
         if (auto rhythm = rhythm_summary(rows, rhythm_start, tail.now, state.flow.last_self_reply, settings.active_window_seconds);
             !rhythm.empty())

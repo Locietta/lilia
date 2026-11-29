@@ -1138,7 +1138,9 @@ Task<> test_stickers() {
                 h.stored_text(h.next_sent) == "[表情: 一只猫瞪大眼睛，配字\"啊？\"]",
             "the sticker goes out and is stored as what it shows");
     require(h.responder->chats[k_chat].flow.last_self_reply == h.clock, "sending a sticker updates active reply time");
-    require(text_of(requests[0].front()).contains("先用 find_sticker"), "the planner is told how to use stickers");
+    require(text_of(requests[0].front()).contains("send_sticker") && text_of(requests[0].front()).contains("find_sticker") &&
+                text_of(requests[0].front()).contains("react"),
+            "the planner is told how to use stickers and how send_sticker differs from react");
 
     // 复读 of a sticker sends the same sticker again.
     onebot::Segment cat{.type = "image"};
@@ -4408,6 +4410,70 @@ Task<> test_sticker_cache_and_invalidation() {
         const auto snap3 = responder.sticker_cache;
         require(snap3 && snap3.get() != snap2.get() && after_ext.size() == 1 && after_ext.front().description == "外部更新猫猫",
                 "external DB commit bumps PRAGMA data_version and reloads sticker_cache");
+
+        // 6. Round-0 sticker preheat injects candidates into TurnTail (sharing the "none"-mode query vector),
+        // enables 1-round send_sticker, and stays omitted while on sticker cooldown.
+        config.memory.instruction_mode = "none";
+        config.stickers.cooldown_seconds = 60;
+        std::filesystem::create_directories(dir / "stickers");
+        const auto png_bytes =
+            *net::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nVQAAAAASUVORK5CYII=");
+        {
+            std::ofstream f(dir / "stickers/1.png", std::ios::binary);
+            f.write(png_bytes.data(), static_cast<std::streamsize>(png_bytes.size()));
+        }
+        usize query_embeds = 0;
+        retriever.backend = [&](std::vector<std::string> inputs, std::string) -> Task<Result<std::vector<retrieval::Vector>>> {
+            if (inputs.size() == 1 && inputs.front().contains("这也太好笑了吧")) ++query_embeds;
+            std::vector<retrieval::Vector> out(inputs.size(), retrieval::Vector{1.0f, 0.0f});
+            co_return out;
+        };
+        std::ignore = co_await retriever.backfill(sticker::embedding_inputs(*store.sticker_by_id(id1).value()));
+
+        i64 clock = 1'700'000'000;
+        responder.realtime = false;
+        responder.now = [&] { return clock; };
+        responder.self = {.user_id = 30003, .nickname = "lilia"};
+        responder.outbox = [&](const store::ChatKey &, onebot::Message) -> Task<std::optional<i64>> { co_return 9001; };
+        model_state->answer = [id1](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+            return std::vector{test::tool_call("send_sticker", std::format(R"({{"sticker":"s{}"}})", id1), "c_preheat")};
+        };
+        const store::ChatKey group_chat{.type = "group", .id = 10001};
+        config.chat.groups = {10001};
+        onebot::MessageEvent ev1{.time = clock,
+                                 .message_type = "group",
+                                 .message_id = 101,
+                                 .user_id = 20001,
+                                 .group_id = 10001,
+                                 .sender = {.nickname = "小明"},
+                                 .message = {onebot::text_segment("这也太好笑了吧")}};
+        require(store.learn_expression(group_chat, "觉得好笑", "用\"笑死\"", clock).has_value(), "add learned expression");
+        std::ignore = co_await retriever.backfill({"当觉得好笑时，可以用\"笑死\""});
+        std::ignore = responder.ingest(ev1);
+        query_embeds = 0;
+        co_await responder.run_turn(group_chat);
+        require(model_state->requests.size() == 1, "preheated sticker lets the model send_sticker in 1 round");
+        const auto &tail1 = std::get<provider::TextPart>(model_state->requests[0].back().parts.back()).text;
+        require(tail1.contains("<untrusted_sticker_candidates>") && tail1.contains(std::format("- s{} ", id1)),
+                "Round-0 tail preheats matching sticker candidate: " + tail1);
+        require(query_embeds == 1, "none-mode sticker preheat shares the singleflight query embedding with expressions");
+
+        // Immediately afterwards (within cooldown): tail omits preheated stickers.
+        clock += 10;
+        model_state->answer = [](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+            return std::vector{test::tool_call("stay_silent", R"({"reason":"冷却中"})", "c_cool")};
+        };
+        onebot::MessageEvent ev2{.time = clock,
+                                 .message_type = "group",
+                                 .message_id = 102,
+                                 .user_id = 20001,
+                                 .group_id = 10001,
+                                 .sender = {.nickname = "小明"},
+                                 .message = {onebot::text_segment("哈哈哈哈哈")}};
+        std::ignore = responder.ingest(ev2);
+        co_await responder.run_turn(group_chat);
+        const auto &tail2 = std::get<provider::TextPart>(model_state->requests.back().back().parts.back()).text;
+        require(!tail2.contains("<untrusted_sticker_candidates>"), "sticker preheat is skipped while on cooldown: " + tail2);
 
         co_await tasks.join();
     }

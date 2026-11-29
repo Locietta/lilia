@@ -15,10 +15,25 @@ constexpr usize k_gate_context_lines = 18;
 /// Maximum images attached to a speaking-gate request (from new lines only).
 constexpr usize k_gate_max_images = 2;
 /// Maximum bytes of persona summary attached to a speaking-gate request.
-constexpr usize k_gate_persona_bytes = 600;
+constexpr usize k_gate_persona_bytes = 900;
+
+/// Extracts the `<core_identity>` block when present so Speaking Gate gets
+/// identity, likes, dislikes and hates without `<social_principles>` prose.
+std::string_view gate_persona_slice(std::string_view persona) {
+    constexpr std::string_view k_open = "<core_identity>";
+    constexpr std::string_view k_close = "</core_identity>";
+    if (const auto open = persona.find(k_open); open != std::string_view::npos) {
+        const auto start = open + k_open.size();
+        if (const auto close = persona.find(k_close, start); close != std::string_view::npos) {
+            if (const auto inner = trim(persona.substr(start, close - start)); !inner.empty()) return inner;
+        }
+    }
+    return persona;
+}
 
 /// Sanitizes persona lines while preserving paragraph breaks and bounding to `max_bytes`.
 std::string sanitize_gate_persona(std::string_view persona, usize max_bytes = k_gate_persona_bytes) {
+    persona = gate_persona_slice(persona);
     constexpr std::string_view k_ellipsis = "…";
     if (max_bytes < k_ellipsis.size()) return {};
     std::string out;

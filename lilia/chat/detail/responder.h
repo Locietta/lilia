@@ -88,6 +88,11 @@ bool stickers_ready(Responder *r);
 /// (by embedding, or by words without one), at most `stickers.candidates`.
 lighter::Task<std::vector<store::Sticker>> find_stickers(Responder *r, std::string feeling);
 
+/// Stickers fitting `feeling` with bounded count, optional shared dense query
+/// (for `"none"`-mode single-flight reuse), and optional MMR diversity.
+lighter::Task<std::vector<store::Sticker>> find_stickers_for(Responder *r, std::string feeling, usize count, std::string dense_query = {},
+                                                             double mmr_lambda = 0);
+
 /// Sends `sticker` as a QQ sticker and records it ("[表情: 描述]"); false
 /// when it could not be read or sent.
 lighter::Task<bool> send_sticker(Responder *r, store::ChatKey chat, store::Sticker sticker);

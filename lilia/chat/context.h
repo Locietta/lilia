@@ -126,6 +126,9 @@ std::string sanitize_untrusted_text(std::string_view input, usize max_bytes = 30
 /// Up to four concise learned references (empty when none), at most 1600 bytes.
 std::string expression_reference(const std::vector<std::string> &expressions);
 
+/// Up to four concise preheated sticker candidates for Round 0 (empty when none).
+std::string sticker_reference(const std::vector<store::Sticker> &stickers, i64 now);
+
 /// Removes Markdown that QQ shows literally: heading markers and **bold**.
 std::string strip_markdown(std::string_view text);
 

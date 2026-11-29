@@ -301,7 +301,7 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
     if (set.react) {
         tools.push_back({
             .name = "react",
-            .description = "对一条消息做出表情回应（QQ 消息回应 / emoji like）",
+            .description = "对一条消息贴个 QQ 小表情（QQ 消息回应 / emoji like；适合低调点赞、轻微附和或已阅，不打断话题节奏）",
             .input_schema = {.properties = {{"target", property("string", "要回应的消息编号，例如 \"#18345\"")},
                                             {"emoji",
                                              property("string", "回应的表情，支持 unicode 表情如 \"👍\"、QQ 表情名如 \"微笑\" 或表情 ID")}},
@@ -344,8 +344,8 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
         });
         tools.push_back({
             .name = "send_sticker",
-            .description = "发一张表情包，用来表达情绪或反应",
-            .input_schema = {.properties = {{"sticker", property("string", "find_sticker 找到的表情包编号，例如 \"s12\"")}},
+            .description = "发一张表情包，用来表达情绪、吐槽或接梗（可直接用本轮参考里预选的编号，或用 find_sticker 找的编号）",
+            .input_schema = {.properties = {{"sticker", property("string", "表情包编号（来自本轮参考或 find_sticker），例如 \"s12\"")}},
                              .required = {"sticker"}},
         });
     }

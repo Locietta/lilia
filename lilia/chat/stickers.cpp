@@ -51,20 +51,26 @@ bool stickers_ready(Responder *r) {
     return ready.has_value() && *ready;
 }
 
-Task<std::vector<store::Sticker>> find_stickers(Responder *r, std::string feeling) {
+Task<std::vector<store::Sticker>> find_stickers_for(Responder *r, std::string feeling, usize count, std::string dense_query,
+                                                    double mmr_lambda) {
     if (!r->stickers) co_return std::vector<store::Sticker>{};
     auto snapshot = ensure_sticker_cache(r);
     if (!snapshot || snapshot->rows.empty()) co_return std::vector<store::Sticker>{};
-    const usize count = std::max<usize>(r->config.stickers.candidates, 1);
+    count = std::max<usize>(count, 1);
     // Live memory is the normal path: embeddings plus BM25 over tags,
     // description and usage. Uniform sampling is only the no-memory fallback.
     if (!r->memory) co_return sticker::match(snapshot->rows, feeling, count, r->rng);
-    const auto matches = co_await r->memory->retriever.search(retrieval::k_sticker_task, std::move(feeling), snapshot->documents,
-                                                              {.top_k = count, .lexical = true, .embed_missing = false});
+    const auto matches = co_await r->memory->retriever.search(
+        retrieval::k_sticker_task, dense_query.empty() ? std::move(feeling) : std::move(dense_query), snapshot->documents,
+        {.top_k = count, .lexical = true, .mmr_lambda = mmr_lambda, .embed_missing = false});
     std::vector<store::Sticker> found;
     found.reserve(matches.size());
     for (const auto &match : matches) found.push_back(snapshot->rows[match.index]);
     co_return found;
+}
+
+Task<std::vector<store::Sticker>> find_stickers(Responder *r, std::string feeling) {
+    co_return co_await find_stickers_for(r, std::move(feeling), r->config.stickers.candidates);
 }
 
 Task<bool> send_sticker(Responder *r, store::ChatKey chat, store::Sticker sticker) {

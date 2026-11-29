@@ -69,6 +69,7 @@ struct TurnTail {
     std::string jargon;             ///< slang terms in the recent lines
     std::string recall_hint;        ///< pointer to an older matching window summary
     std::string expressions;        ///< bounded few-shot style references for this turn
+    std::string stickers;           ///< Round-0 preheated sticker candidates ready for direct send_sticker
     i64 now = 0;
     i32 utc_offset_minutes = 480;
 };

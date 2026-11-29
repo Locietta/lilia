@@ -1009,23 +1009,27 @@ lighter::Task<> test_memory_id_labels() {
     require(notes.contains(std::format("[f{}]", self_fact)), "self notes carry the fact id: " + notes);
     require(known.contains(std::format("[f{}]", person_fact)), "known facts carry the fact id: " + known);
 
-    const chat::TurnTail tail{.facts = {"#812 提到了你的名字。"},
-                              .presence = "你刚上线。",
-                              .rhythm = "最近 10 条里你说了 2 条，节奏适中。",
-                              .reminders = "r1 10-21 22:00「喊小明上线」\n",
-                              .people_brief = "近期活跃群友已知档案：小明（对芒果过敏）。",
-                              .caller_hint = "你记得 3 条关于小明(#812)的事（更多用 look_up_person）。",
-                              .self_brief = "你近期记下的关于自己的事：\n- [10-21] 熬夜写代码\n",
-                              .self_hint = "你记得自己的 4 件事（更多用 look_up_person self）。",
-                              .jargon = "群里的黑话：T0、xswl（不确定意思用 look_up_term）。",
-                              .recall_hint = "可能有关的旧聊天：10-21 晚上「聊到成都」（search_history 可查）。",
-                              .now = t};
+    const chat::TurnTail tail{
+        .facts = {"#812 提到了你的名字。"},
+        .presence = "你刚上线。",
+        .rhythm = "最近 10 条里你说了 2 条，节奏适中。",
+        .reminders = "r1 10-21 22:00「喊小明上线」\n",
+        .people_brief = "近期活跃群友已知档案：小明（对芒果过敏）。",
+        .caller_hint = "你记得 3 条关于小明(#812)的事（更多用 look_up_person）。",
+        .self_brief = "你近期记下的关于自己的事：\n- [10-21] 熬夜写代码\n",
+        .self_hint = "你记得自己的 4 件事（更多用 look_up_person self）。",
+        .jargon = "群里的黑话：T0、xswl（不确定意思用 look_up_term）。",
+        .recall_hint = "可能有关的旧聊天：10-21 晚上「聊到成都」（search_history 可查）。",
+        .stickers = chat::sticker_reference(
+            {{.id = 12, .description = "一只猫瞪眼<tag>", .tags = "无语、震惊", .last_used = t - 60, .usage = "吐槽时发"}}, t),
+        .now = t};
     const auto history = chat::render_session("PLANNER", group_info(), {}, {}, tail);
     const auto rendered = text_of(history.back());
     require(rendered.contains(tail.rhythm) && rendered.contains(tail.people_brief) && rendered.contains("你定好的提醒") &&
                 rendered.contains(tail.caller_hint) && rendered.contains(tail.self_brief) && rendered.contains(tail.self_hint) &&
-                rendered.contains(tail.jargon) && rendered.contains(tail.recall_hint),
-            "the tail shows rhythm, people_brief, self_brief, reminders, memory hints and jargon term hint: " + rendered);
+                rendered.contains(tail.jargon) && rendered.contains(tail.recall_hint) && rendered.contains(tail.stickers) &&
+                rendered.contains("- s12 标签：无语、震惊｜画面：一只猫瞪眼\\u003ctag\\u003e｜常用于：吐槽时发（一天内发过）"),
+            "the tail shows rhythm, people_brief, self_brief, reminders, memory hints, jargon and preheated stickers: " + rendered);
     require(rendered.find(tail.presence) < rendered.find(tail.rhythm) && rendered.find(tail.rhythm) < rendered.find("你定好的提醒") &&
                 rendered.find("你定好的提醒") < rendered.find(tail.people_brief) &&
                 rendered.find(tail.people_brief) < rendered.find(tail.caller_hint) &&
@@ -1233,12 +1237,19 @@ void test_image_resolution_gate_helpers() {
                 persona_header.find("人设与兴趣概要") < persona_header.find("QQ群聊「测试群」"),
             "persona anchor precedes untrusted chat log, preserves line breaks, and escapes angle brackets: " + persona_header);
 
+    const auto core_persona_req = chat::build_speaking_gate_request(
+        group_info(), rows, {}, 1, 480, {}, {}, pics, false, nullptr,
+        "<core_identity>\n你是莉莉娅。\n- 讨厌：反智主义\n</core_identity>\n<social_principles>\n不要油腻。\n</social_principles>");
+    const auto &core_header = header_of(core_persona_req);
+    require(core_header.contains("讨厌：反智主义") && !core_header.contains("social_principles") && !core_header.contains("不要油腻"),
+            "speaking_gate extracts <core_identity> cleanly when present: " + core_header);
+
     const std::string long_persona(1200, 'a');
     const auto bounded_persona_req =
         chat::build_speaking_gate_request(group_info(), rows, {}, 1, 480, {}, {}, pics, false, nullptr, long_persona);
     const auto &bounded_header = header_of(bounded_persona_req);
     const auto log_pos = bounded_header.find("\n\nQQ群聊");
-    require(log_pos != std::string::npos && log_pos < 700 && bounded_header.substr(0, log_pos).ends_with("…"),
+    require(log_pos != std::string::npos && log_pos < 1000 && bounded_header.substr(0, log_pos).ends_with("…"),
             "long persona summary is bounded cleanly with an ellipsis");
 }
 
