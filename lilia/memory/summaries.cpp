@@ -153,15 +153,17 @@ Task<bool> Memory::write_summary(store::ChatKey chat, std::string_view kind, std
     const auto request =
         build_summary_request(prompt, previous, display_text(messages, self_name, utc_offset_minutes), rounds, shown, shown_notes);
     store::LlmCall call{.time = now(), .chat = chat, .model = summarizer_model, .purpose = std::string(kind) + "_summary"};
+    const auto started = std::chrono::steady_clock::now();
     // Past the deadline the call counts as failed; a hang must not block indexing.
     const auto items = co_await call_recorded(*summarizer, request.history, request.tools, k_summary_deadline, store, call);
+    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
     if (items.has_error()) {
-        log::warn("memory: {} summary call failed: {}", kind, call.error);
+        log::warn("memory: {} summary call failed after {} ms: {}", kind, took, call.error);
         co_return false;
     }
     const auto result = parse_summary(*items);
     if (!result) {
-        log::warn("memory: the {} summary call did not use record_summary", kind);
+        log::warn("memory: the {} summary call did not use record_summary ({} ms)", kind, took);
         co_return false;
     }
 
@@ -181,7 +183,7 @@ Task<bool> Memory::write_summary(store::ChatKey chat, std::string_view kind, std
     }
     // Embedded now; one that fails is embedded by the next recall or backfill.
     std::ignore = co_await retriever.backfill(summary_texts(summary));
-    log::info("memory: {} summary of {}:{} ({} messages): {}", kind, chat.type, chat.id, messages.size(),
+    log::info("memory: {} summary of {}:{} ({} messages, {} ms): {}", kind, chat.type, chat.id, messages.size(), took,
               result->summary.empty() ? "(nothing new)" : result->summary);
     co_return true;
 }

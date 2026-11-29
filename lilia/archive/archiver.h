@@ -90,7 +90,10 @@ struct Archiver {
     std::filesystem::path data_dir;
     store::Store &store;
     lighter::http::Client http;
-    lighter::Semaphore slots{2};
+    /// Fast lane for images/stickers so turn image_wait_seconds is not stalled
+    /// behind slow video/file/voice downloads.
+    lighter::Semaphore fast_slots{4};
+    lighter::Semaphore bulk_slots{2};
     std::map<std::tuple<std::string, i64, i64>, std::shared_ptr<lighter::Event>> pending;
 };
 

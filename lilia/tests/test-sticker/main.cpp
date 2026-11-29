@@ -33,6 +33,25 @@ bool person_edit(store::Store &db, i64 id, std::string_view tags, std::string_vi
     return statement->run().has_value();
 }
 
+/// Simulates a legacy model-edited sticker row in SQLite (with an evidence boundary),
+/// ensuring protection and additive evolution still hold for existing DB rows.
+bool legacy_model_edit(store::Store &db, i64 id, std::string_view tags, std::string_view usage, std::string_view description) {
+    auto statement = db.database.prepare("UPDATE stickers SET tags = ?2, usage = ?3, description = ?4, modified_by = 'MODEL', "
+                                         "tags_by = 'MODEL', usage_inferred_count = usage_count WHERE id = ?1");
+    if (statement.has_error()) return false;
+    statement->bind(1, id);
+    statement->bind(2, tags);
+    statement->bind(3, usage);
+    statement->bind(4, description);
+    if (statement->run().has_error()) return false;
+    auto bound = db.database.prepare("INSERT INTO sticker_evidence_boundaries (sticker_id, evidence_id) "
+                                     "VALUES (?1, coalesce((SELECT max(id) FROM sticker_evidence WHERE sticker_id = ?1), 0)) "
+                                     "ON CONFLICT(sticker_id) DO UPDATE SET evidence_id = excluded.evidence_id");
+    if (bound.has_error()) return false;
+    bound->bind(1, id);
+    return bound->run().has_value();
+}
+
 void test_snowluma_market_face() {
     // SnowLuma v2.2.1 event-converter/element-codecs.ts, mface.toSegment.
     onebot::Message message;
@@ -264,7 +283,7 @@ lighter::Task<> test_sightings() {
             "her own sticker is a sighting with the reactions to it");
 
     // Verify Collector::infer_usage end-to-end excludes pre-correction evidence
-    require(db->edit_sticker_model(*id, "人工标签", "人工描述", "一只猫").has_value(), "correction in sightings");
+    require(legacy_model_edit(*db, *id, "人工标签", "人工描述", "一只猫"), "correction in sightings");
     for (int i = 0; i < 24; ++i) {
         std::ignore = db->add_sticker_evidence(*id, {.type = "group", .id = 9}, "新使用片段_" + std::to_string(i), false, 2000 + i, 50);
     }
@@ -441,8 +460,8 @@ void test_store_and_pool() {
     require(db->sticker_used(seen.id, clock).has_value(), "sent");
     require((*db->sticker_by_hash("h1"))->used == 1 && (*db->sticker_by_hash("h1"))->last_used == clock, "a send is counted");
 
-    // The main model's correction outlasts machine tagging and usage inference.
-    require(db->edit_sticker_model(ids["h1"], "人工标签、无语", "当群友犯蠢时发，表示又气又笑", "一只猫摇头").has_value(), "model edit");
+    // Legacy model-edited rows still outlast machine tagging and usage inference.
+    require(legacy_model_edit(*db, ids["h1"], "人工标签、无语", "当群友犯蠢时发，表示又气又笑", "一只猫摇头"), "legacy model edit");
     auto edited = **db->sticker_by_hash("h1");
     require(edited.tags_by == "MODEL" && edited.modified_by == "MODEL" && edited.usage.find("犯蠢") != std::string::npos &&
                 edited.description == "一只猫摇头",
@@ -477,151 +496,6 @@ void test_store_and_pool() {
             "human edit evolves after 24 snippets");
     require(db->describe_sticker(ids["h0"], "猫", "无语", "rejected").has_value() && (*db->sticker_by_hash("h0"))->status == "rejected",
             "tagging sets the status");
-}
-
-void test_merge_stickers() {
-    auto db = store::Store::open_memory();
-    require(db.has_value(), "open");
-
-    auto id1_res = db->add_sticker({
-        .sha1 = "sha1_s1",
-        .path = "stickers/s1.png",
-        .media_type = "image/png",
-        .description = "猫猫摇头",
-        .tags = "猫猫、摇头",
-        .status = "registered",
-        .seen = 5,
-        .used = 2,
-        .first_seen = 100,
-        .last_seen = 200,
-        .last_used = 150,
-        .usage = "表示拒绝",
-    });
-    require(id1_res.has_value(), "add s1");
-    const i64 id1 = *id1_res;
-
-    auto id2_res = db->add_sticker({
-        .sha1 = "sha1_s2",
-        .path = "stickers/s2.png",
-        .media_type = "image/png",
-        .description = "小猫晃脑袋",
-        .tags = "摇头、可爱、无语",
-        .status = "registered",
-        .seen = 3,
-        .used = 1,
-        .first_seen = 80,
-        .last_seen = 250,
-        .last_used = 180,
-        .usage = "当无语时发",
-    });
-    require(id2_res.has_value(), "add s2");
-    const i64 id2 = *id2_res;
-
-    // Add evidence and boundaries to both
-    std::ignore = db->add_sticker_evidence(id1, {.type = "group", .id = 1}, "evidence s1", false, 120, 10);
-    std::ignore = db->add_sticker_evidence(id2, {.type = "group", .id = 1}, "evidence s2", false, 130, 10);
-    require(db->edit_sticker_model(id1, "猫猫、摇头", "表示拒绝", "猫猫摇头").has_value(), "model edit for s1");
-    require(db->edit_sticker_model(id2, "摇头、可爱、无语", "当无语时发", "小猫晃脑袋").has_value(), "model edit for s2");
-
-    auto s1_before = **db->sticker_by_id(id1);
-    auto s2_before = **db->sticker_by_id(id2);
-    const i64 s1_delta_before = s1_before.usage_count - s1_before.usage_inferred_count;
-
-    // Verify error conditions:
-    // 1. self-merge
-    auto err_self = db->merge_stickers(id1, {id1});
-    require(err_self.has_error(), "self-merge must fail");
-
-    // 2. non-existent sticker
-    auto err_target_missing = db->merge_stickers(9999, {id2});
-    require(err_target_missing.has_error(), "missing target must fail");
-    auto err_dup_missing = db->merge_stickers(id1, {9999});
-    require(err_dup_missing.has_error(), "missing duplicate must fail");
-
-    // 3. already rejected sticker
-    auto id_rej_res = db->add_sticker({
-        .sha1 = "sha1_rej",
-        .path = "stickers/rej.png",
-        .media_type = "image/png",
-        .status = "rejected",
-    });
-    require(id_rej_res.has_value(), "add rejected sticker");
-    const i64 id_rej = *id_rej_res;
-    auto err_dup_rejected = db->merge_stickers(id1, {id_rej});
-    require(err_dup_rejected.has_error(), "already rejected duplicate must fail");
-    auto err_target_rejected = db->merge_stickers(id_rej, {id2});
-    require(err_target_rejected.has_error(), "rejected target must fail");
-
-    // 4. Successful merge
-    auto merge_ok = db->merge_stickers(id1, {id2});
-    require(merge_ok.has_value(), "successful merge");
-
-    auto s1_after = **db->sticker_by_id(id1);
-    auto s2_after = **db->sticker_by_id(id2);
-
-    // Counts summed
-    require(s1_after.seen == s1_before.seen + s2_before.seen, "seen summed");
-    require(s1_after.used == s1_before.used + s2_before.used, "used summed");
-    require(s1_after.first_seen == std::min(s1_before.first_seen, s2_before.first_seen), "first_seen min");
-    require(s1_after.last_seen == std::max(s1_before.last_seen, s2_before.last_seen), "last_seen max");
-    require(s1_after.last_used == std::max(s1_before.last_used, s2_before.last_used), "last_used max");
-
-    // usage delta preserved
-    require(s1_after.usage_count == s1_before.usage_count + s2_before.usage_count, "usage_count increased by dup usage_count");
-    require(s1_after.usage_inferred_count == s1_before.usage_inferred_count + s2_before.usage_count,
-            "usage_inferred_count increased by dup usage_count");
-    require(s1_after.usage_count - s1_after.usage_inferred_count == s1_delta_before, "uninferred delta preserved");
-
-    // Tags merged and deduplicated
-    require(s1_after.tags == "猫猫、摇头、可爱、无语", "tags merged and deduplicated: " + s1_after.tags);
-
-    // Usage: target had usage "表示拒绝", so keeps its usage
-    require(s1_after.usage == "表示拒绝", "target usage kept when non-empty");
-
-    // Duplicate status rejected, description prefixed
-    require(s2_after.status == "rejected", "duplicate status rejected");
-    require(s2_after.description == std::format("[duplicate of s{}] {}", id1, s2_before.description),
-            "duplicate description prefixed: " + s2_after.description);
-
-    // Duplicate evidence and boundary wiped
-    auto s2_ev = db->sticker_evidence(id2, 10);
-    require(s2_ev.has_value() && s2_ev->empty(), "duplicate evidence wiped");
-    auto s2_bnd = db->sticker_evidence_boundary(id2);
-    require(s2_bnd.has_value() && *s2_bnd == 0, "duplicate boundary wiped");
-
-    // Target evidence remains intact
-    auto s1_ev = db->sticker_evidence(id1, 10);
-    require(s1_ev.has_value() && !s1_ev->empty(), "target evidence preserved");
-
-    // Test usage adoption when target usage is empty
-    auto id3_res = db->add_sticker({
-        .sha1 = "sha1_s3",
-        .path = "stickers/s3.png",
-        .media_type = "image/png",
-        .status = "registered",
-        .usage = "",
-    });
-    auto id4_res = db->add_sticker({
-        .sha1 = "sha1_s4",
-        .path = "stickers/s4.png",
-        .media_type = "image/png",
-        .status = "registered",
-    });
-    require(id3_res.has_value() && id4_res.has_value(), "add s3 and s4");
-    require(db->edit_sticker_model(*id4_res, "", "当赞同对方时发", "").has_value(), "set usage for s4");
-    require(db->merge_stickers(*id3_res, {*id4_res}).has_value(), "merge s4 into s3");
-    auto s3_after = **db->sticker_by_id(*id3_res);
-    require(s3_after.usage == "当赞同对方时发", "target adopts duplicate usage when target usage empty");
-
-    // Test multi-duplicate vector overload
-    auto id5_res = db->add_sticker({.sha1 = "s5", .path = "s5.png", .media_type = "image/png", .status = "registered", .seen = 1});
-    auto id6_res = db->add_sticker({.sha1 = "s6", .path = "s6.png", .media_type = "image/png", .status = "registered", .seen = 2});
-    auto id7_res = db->add_sticker({.sha1 = "s7", .path = "s7.png", .media_type = "image/png", .status = "registered", .seen = 3});
-    require(db->merge_stickers(*id5_res, std::vector<i64>{*id6_res, *id7_res}).has_value(), "merge multiple duplicates");
-    auto s5_after = **db->sticker_by_id(*id5_res);
-    require(s5_after.seen == 6, "multi-merge seen summed");
-    require((**db->sticker_by_id(*id6_res)).status == "rejected" && (**db->sticker_by_id(*id7_res)).status == "rejected",
-            "both duplicates rejected");
 }
 
 lighter::Task<> test_tagging_backoff() {
@@ -709,7 +583,6 @@ int main() {
         test_finding();
         test_resend();
         test_store_and_pool();
-        test_merge_stickers();
         lighter::EventLoop loop;
         test_usage_helpers();
         test_usage_store();

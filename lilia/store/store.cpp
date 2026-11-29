@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS messages (
     UNIQUE (chat_type, chat_id, message_id)
 );
 CREATE INDEX IF NOT EXISTS messages_by_chat_time ON messages (chat_type, chat_id, time, id);
+CREATE INDEX IF NOT EXISTS messages_by_chat_id ON messages (chat_type, chat_id, id);
 
 CREATE TABLE IF NOT EXISTS llm_calls (
     id INTEGER PRIMARY KEY,
@@ -347,6 +348,14 @@ Result<Store> Store::open_readonly(const std::filesystem::path &path) {
     auto database = Database::open_readonly(path);
     if (database.has_error()) return lighter::outcome_error(std::move(database).error());
     return Store{.database = *std::move(database)};
+}
+
+i64 Store::data_version() {
+    auto statement = database.prepare("PRAGMA data_version");
+    if (statement.has_error()) return 0;
+    auto row = statement->step();
+    if (row.has_error() || !*row) return 0;
+    return statement->column_int(0);
 }
 
 } // namespace lilia::store

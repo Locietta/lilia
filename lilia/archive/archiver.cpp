@@ -218,6 +218,8 @@ Task<std::string> archive_one(Archiver &archiver, const std::shared_ptr<onebot::
     co_return record.description;
 }
 
+bool is_fast_media(MediaKind kind) noexcept { return kind == MediaKind::IMAGE || kind == MediaKind::STICKER; }
+
 /// Returns the archive slot even when the task is cancelled mid-download.
 struct SlotGuard {
     explicit SlotGuard(lighter::Semaphore &slots) : slots(&slots) {}
@@ -373,14 +375,14 @@ Task<> Archiver::archive(std::shared_ptr<onebot::Session> session, store::Stored
         if (auto preview = co_await fetch_forward(session, segments[index]); !preview.empty())
             descriptions.emplace(index, std::move(preview));
     }
-    const auto refs = config.enabled ? collect_media(segments) : std::vector<MediaRef>{};
-    if (!refs.empty()) {
-        co_await slots.acquire();
-        SlotGuard guard(slots);
-        for (const auto &ref : refs) {
-            auto description = co_await archive_one(*this, session, message, ref);
-            if (!description.empty()) descriptions.emplace(ref.segment_index, std::move(description));
-        }
+    auto refs = config.enabled ? collect_media(segments) : std::vector<MediaRef>{};
+    std::ranges::stable_partition(refs, [](const MediaRef &ref) { return is_fast_media(ref.kind); });
+    for (const auto &ref : refs) {
+        auto &lane = is_fast_media(ref.kind) ? fast_slots : bulk_slots;
+        co_await lane.acquire();
+        SlotGuard guard(lane);
+        auto description = co_await archive_one(*this, session, message, ref);
+        if (!description.empty()) descriptions.emplace(ref.segment_index, std::move(description));
     }
     if (descriptions.empty()) co_return;
     if (auto current = store.message(message.chat, message.message_id);

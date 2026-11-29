@@ -668,6 +668,107 @@ lighter::Task<> test_same_picture_twice() {
     std::filesystem::remove_all(root);
 }
 
+lighter::Task<> archive_and_signal(archive::Archiver &archiver, store::StoredMessage message, onebot::Message segments,
+                                   lighter::Event &done) {
+    co_await archiver.archive({}, std::move(message), std::move(segments));
+    done.set();
+}
+
+/// Fast lane (images/stickers, 4 slots) and bulk lane (video/file/voice, 2 slots)
+/// never block each other, and mixed-media messages archive fast items first.
+lighter::Task<> test_dual_lane_concurrency() {
+    const auto root = std::filesystem::temp_directory_path() /
+                      std::format("lilia-archive-lanes-{}", std::chrono::steady_clock::now().time_since_epoch().count());
+    std::filesystem::create_directories(root / "qq");
+    const std::string png = "\x89PNG\r\n\x1a\n" + std::string(16, 'p');
+    const std::string gif = "GIF89a" + std::string(16, 'g');
+    const std::string silk = "#!SILK_V3" + std::string(16, 'a');
+    const std::string mp4 = std::string("\0\0\0\x18"
+                                        "ftypmp42",
+                                        12) +
+                            std::string(16, 'v');
+    std::ofstream(root / "qq" / "photo.png", std::ios::binary) << png;
+    std::ofstream(root / "qq" / "sticker.gif", std::ios::binary) << gif;
+    std::ofstream(root / "qq" / "voice.amr", std::ios::binary) << silk;
+    std::ofstream(root / "qq" / "clip.mp4", std::ios::binary) << mp4;
+
+    const ArchiveConfig config{.container_qq_dir = "/qq", .host_qq_dir = (root / "qq").string()};
+    auto db = store::Store::open_memory();
+    require(db.has_value(), "open");
+    archive::Archiver archiver(config, root / "data", *db);
+    const store::ChatKey chat{.type = "group", .id = 77};
+
+    // 1. Saturate bulk_slots (2 slots): image and sticker still archive immediately on fast_slots.
+    co_await archiver.bulk_slots.acquire();
+    co_await archiver.bulk_slots.acquire();
+    require(!archiver.bulk_slots.try_acquire(), "bulk_slots has 2 slots");
+    {
+        const store::StoredMessage img_msg{.chat = chat, .message_id = 1, .text = "[图片]"};
+        require(db->add_message(img_msg).has_value(), "add img msg");
+        archiver.track(chat, 1);
+        co_await archiver.archive({}, img_msg, {segment("image", {{"file", "photo.png"}, {"path", "/qq/photo.png"}})});
+        const auto rows = db->message_media(chat, 1);
+        require(rows.has_value() && rows->size() == 1 && rows->front().status == "stored" && rows->front().kind == "image",
+                "image archives immediately while bulk_slots are saturated");
+
+        auto sticker_seg = segment("image", {{"file", "sticker.gif"}, {"path", "/qq/sticker.gif"}});
+        sticker_seg.data["sub_type"] = i64{1};
+        const store::StoredMessage sticker_msg{.chat = chat, .message_id = 2, .text = "[表情]"};
+        require(db->add_message(sticker_msg).has_value(), "add sticker msg");
+        archiver.track(chat, 2);
+        co_await archiver.archive({}, sticker_msg, {sticker_seg});
+        const auto srows = db->message_media(chat, 2);
+        require(srows.has_value() && srows->size() == 1 && srows->front().status == "stored" && srows->front().kind == "sticker",
+                "sticker archives immediately while bulk_slots are saturated");
+    }
+
+    // 2. Mixed-media message (video at seg 0 + image at seg 1) while bulk_slots remain saturated:
+    //    image archives immediately on fast_slots; video waits until a bulk_slot frees up.
+    {
+        const store::StoredMessage mixed_msg{.chat = chat, .message_id = 3, .text = "[视频][图片]"};
+        require(db->add_message(mixed_msg).has_value(), "add mixed msg");
+        archiver.track(chat, 3);
+        lighter::Event mixed_done;
+        lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+        tasks.spawn(archive_and_signal(archiver, mixed_msg,
+                                       {segment("video", {{"file", "clip.mp4"}, {"path", "/qq/clip.mp4"}}),
+                                        segment("image", {{"file", "photo.png"}, {"path", "/qq/photo.png"}})},
+                                       mixed_done));
+
+        const auto mid_rows = db->message_media(chat, 3);
+        require(mid_rows.has_value() && mid_rows->size() == 1 && mid_rows->front().segment_index == 1 &&
+                    mid_rows->front().kind == "image" && mid_rows->front().status == "stored" && !mixed_done.is_set(),
+                "mixed message stores image on fast lane while video waits on saturated bulk lane");
+
+        archiver.bulk_slots.release();
+        co_await mixed_done.wait();
+        co_await tasks.join();
+
+        const auto final_rows = db->message_media(chat, 3);
+        require(final_rows.has_value() && final_rows->size() == 2 && (*final_rows)[0].segment_index == 0 &&
+                    (*final_rows)[0].kind == "video" && (*final_rows)[0].status == "stored" && (*final_rows)[1].segment_index == 1 &&
+                    (*final_rows)[1].kind == "image",
+                "video finishes after bulk release and preserves segment_index order");
+    }
+    archiver.bulk_slots.release();
+
+    // 3. Saturate fast_slots (4 slots): bulk voice archives immediately on bulk_slots.
+    for (int i = 0; i < 4; ++i) co_await archiver.fast_slots.acquire();
+    require(!archiver.fast_slots.try_acquire(), "fast_slots has 4 slots");
+    {
+        const store::StoredMessage voice_msg{.chat = chat, .message_id = 4, .text = "[语音]"};
+        require(db->add_message(voice_msg).has_value(), "add voice msg");
+        archiver.track(chat, 4);
+        co_await archiver.archive({}, voice_msg, {segment("record", {{"file", "voice.amr"}, {"path", "/qq/voice.amr"}})});
+        const auto rows = db->message_media(chat, 4);
+        require(rows.has_value() && rows->size() == 1 && rows->front().status == "stored" && rows->front().kind == "voice",
+                "voice archives immediately while fast_slots are saturated");
+    }
+    archiver.fast_slots.release(4);
+
+    std::filesystem::remove_all(root);
+}
+
 } // namespace
 
 int main() {
@@ -683,6 +784,10 @@ int main() {
         loop.schedule(task);
         loop.run();
         std::ignore = task.value();
+        auto lanes = test_dual_lane_concurrency();
+        loop.schedule(lanes);
+        loop.run();
+        std::ignore = lanes.value();
         return 0;
     } catch (const std::exception &e) {
         std::fputs(e.what(), stderr);

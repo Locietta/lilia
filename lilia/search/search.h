@@ -1,5 +1,7 @@
 #pragma once
 
+#include <chrono>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -74,6 +76,8 @@ struct Attempt {
 /// What search_web looks things up with: every engine at once, `results`
 /// of each, merged.
 struct Web {
+    using Wait = std::move_only_function<lighter::Task<>(std::chrono::milliseconds)>;
+
     struct Named {
         std::string kind;
         Engine engine;
@@ -87,17 +91,25 @@ struct Web {
         std::vector<Attempt> attempts; ///< one per engine, in order
     };
 
-    /// Asks every engine at once; one failing leaves the others' results.
+    /// Asks every engine at once; one failing leaves the others' results. Once
+    /// any engine returns non-empty hits, slower engines get `grace` to finish
+    /// before being cancelled.
     lighter::Task<Found> search(std::string query);
 
     std::vector<Named> engines;
     usize results = 5;
+    /// Grace window after the first non-empty hit; <= 0 disables hedging (wait all).
+    std::chrono::milliseconds grace{2500};
+    /// Replaces lighter::sleep(grace) in deterministic tests when set.
+    Wait wait_grace;
 };
 
 /// The engines of `config`, in order.
 Web make_web(const SearchConfig &config);
 
 namespace detail {
+
+inline constexpr std::chrono::seconds k_engine_timeout{10};
 
 /// POSTs `body` (JSON) to `url` with `headers`; the response body, or an
 /// HTTP-status error with the start of what the service said.

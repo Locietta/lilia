@@ -1,5 +1,6 @@
 #include "calls.h"
 
+#include <algorithm>
 #include <format>
 #include <utility>
 #include <variant>
@@ -50,6 +51,16 @@ Task<Result<std::vector<provider::OutputItem>>> call_recorded(provider::Provider
         call.cache_write_tokens = completion->usage.cache_write_tokens;
         call.stop = completion->stop_detail;
         call.request_id = completion->request_id;
+        const bool has_tool_call = std::ranges::any_of(
+            items, [](const provider::OutputItem &item) { return std::holds_alternative<provider::ToolCallItem>(item); });
+        if (completion->stop == provider::StopKind::CONTEXT_EXHAUSTED && !has_tool_call) {
+            auto exhausted =
+                Error::api("context_exhausted", completion->stop_detail.empty() ? "model context window exceeded" : completion->stop_detail,
+                           completion->request_id, false);
+            exhausted.code = ErrorCode::CONTEXT_EXHAUSTED;
+            call.error = exhausted.message();
+            completion = lighter::outcome_error(std::move(exhausted));
+        }
     }
     if (auto recorded = store.add_llm_call(call); recorded.has_error())
         log::error("cannot record model call: {}", recorded.error().message());

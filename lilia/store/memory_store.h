@@ -41,7 +41,7 @@ struct ChatSummary {
     i64 end_time = 0;
     std::string summary;
     std::string cues;
-    std::string kind = std::string(k_rolling_summary);
+    std::string kind = std::string(k_window_summary);
 };
 
 /// A stable fact about a person, quoted from their own message. `fact` is

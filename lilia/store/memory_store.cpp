@@ -226,6 +226,19 @@ Result<std::vector<PersonFact>> read_facts(Statement &statement) {
 
 } // namespace
 
+Result<usize> Store::visible_fact_count(i64 person_id, const ChatKey &chat) {
+    auto statement =
+        database.prepare(chat.type == "private" ? "SELECT COUNT(*) FROM person_facts WHERE person_id = ?1 "
+                                                  "AND (chat_type != 'private' OR (chat_type = 'private' AND chat_id = ?2))" :
+                                                  "SELECT COUNT(*) FROM person_facts WHERE person_id = ?1 AND chat_type != 'private'");
+    if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
+    statement->bind(1, person_id);
+    if (chat.type == "private") statement->bind(2, chat.id);
+    auto row = statement->step();
+    if (row.has_error()) return lighter::outcome_error(std::move(row).error());
+    return static_cast<usize>(*row ? statement->column_int(0) : 0);
+}
+
 Result<std::vector<PersonFact>> Store::facts(i64 person_id, usize limit) {
     auto statement = database.prepare("SELECT id, fact, quote, chat_type, chat_id, message_id, time, person_id FROM person_facts "
                                       "WHERE person_id = ?1 ORDER BY time DESC, id DESC LIMIT ?2");

@@ -91,11 +91,15 @@ call_model(Collector &collector, provider::Provider &provider, const std::string
            const std::vector<provider::ToolDefinition> &tools, std::string_view purpose) {
     store::LlmCall call{
         .time = collector.now(), .chat = {.type = "sticker", .id = sticker_id}, .model = model, .purpose = std::string(purpose)};
+    const auto started = std::chrono::steady_clock::now();
     auto items = co_await call_recorded(provider, history, tools, collector.vision_deadline, collector.store, call);
+    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
     if (items.has_error()) {
-        log::warn("sticker: {} failed: {}", purpose, call.error);
+        log::warn("sticker: {} failed after {} ms: {}", purpose, took, call.error);
         co_return std::nullopt;
     }
+    log::info("sticker: {} for s{} in {} ms: {} in / {} out / {} cache read / {} cache write tokens", purpose, sticker_id, took,
+              call.input_tokens, call.output_tokens, call.cache_read_tokens, call.cache_write_tokens);
     co_return *std::move(items);
 }
 

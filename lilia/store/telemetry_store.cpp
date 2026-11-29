@@ -109,8 +109,9 @@ Result<u64> Store::tokens_since(i64 since, TokenScope scope) {
     const std::string_view filter = scope == TokenScope::CHATS      ? " AND chat_type IN ('group', 'private')" :
                                     scope == TokenScope::BACKGROUND ? " AND chat_type NOT IN ('group', 'private')" :
                                                                       "";
-    auto statement =
-        database.prepare(std::format("SELECT COALESCE(SUM(input_tokens + output_tokens), 0) FROM llm_calls WHERE time >= ?1{}", filter));
+    auto statement = database.prepare(std::format("SELECT COALESCE(SUM(input_tokens + output_tokens + cache_write_tokens), 0) "
+                                                  "+ COALESCE(SUM(cache_read_tokens), 0) / 10 FROM llm_calls WHERE time >= ?1{}",
+                                                  filter));
     if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
     statement->bind(1, since);
     auto row = statement->step();

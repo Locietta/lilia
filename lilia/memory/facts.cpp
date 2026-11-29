@@ -75,9 +75,8 @@ bool Memory::has_scoped_fact(i64 person_id, const store::ChatKey &chat, std::str
 }
 
 usize Memory::visible_fact_count(i64 person_id, const store::ChatKey &chat) {
-    auto facts = store.facts(person_id, 0);
-    if (facts.has_error()) return 0;
-    return static_cast<usize>(std::ranges::count_if(*facts, [&](const store::PersonFact &fact) { return visible_in(fact, chat); }));
+    auto count = store.visible_fact_count(person_id, chat);
+    return count.has_value() ? *count : 0;
 }
 
 std::string Memory::active_speaker_briefs(const store::ChatKey &chat, const std::vector<store::StoredMessage> &rows, i64 self_id,

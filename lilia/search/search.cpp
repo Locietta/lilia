@@ -1,8 +1,12 @@
 #include "search.h"
 
+#include <algorithm>
 #include <chrono>
+#include <optional>
 #include <unordered_set>
 
+#include <lighter/async/io/watcher.h>
+#include <lighter/async/runtime/sync.h>
 #include <lighter/async/runtime/when.h>
 #include <lighter/http/bound_client.h>
 
@@ -16,7 +20,7 @@ Task<Result<std::string>> post_json(lighter::http::Client &http, std::string url
                                     std::vector<std::pair<std::string, std::string>> headers) {
     auto request = http.on().post(std::move(url));
     request.json_text(std::move(body));
-    request.timeout(std::chrono::seconds(20));
+    request.timeout(k_engine_timeout);
     for (auto &[name, value] : headers) request.header(std::move(name), std::move(value));
     auto response = co_await std::move(request).send();
     if (response.has_error()) co_return lighter::outcome_error(Error::http(std::move(response).error()));
@@ -83,6 +87,17 @@ struct Answer {
     i64 milliseconds = 0;
 };
 
+struct EngineSlot {
+    std::optional<Answer> answer;
+    std::chrono::steady_clock::time_point started;
+};
+
+struct HedgeState {
+    std::vector<EngineSlot> slots;
+    lighter::Event first_hits;
+    bool got_hits = false;
+};
+
 Task<Answer> ask(Engine &engine, std::string query, usize count) {
     const auto started = std::chrono::steady_clock::now();
     auto hits = co_await engine->search(std::move(query), count);
@@ -92,18 +107,67 @@ Task<Answer> ask(Engine &engine, std::string query, usize count) {
     };
 }
 
+Task<> run_one_engine(Engine &engine, std::string query, usize count, EngineSlot &slot, HedgeState &state) {
+    slot.started = std::chrono::steady_clock::now();
+    auto answer = co_await ask(engine, std::move(query), count);
+    const bool has_hits = answer.hits.has_value() && !answer.hits->empty();
+    slot.answer = std::move(answer);
+    if (has_hits && !state.got_hits) {
+        state.got_hits = true;
+        state.first_hits.set();
+    }
+}
+
+Task<> run_all_engines(std::vector<Web::Named> &engines, std::string query, usize count, HedgeState &state) {
+    std::vector<Task<>> tasks;
+    tasks.reserve(engines.size());
+    for (usize i = 0; i < engines.size(); ++i) {
+        tasks.push_back(run_one_engine(engines[i].engine, query, count, state.slots[i], state));
+    }
+    co_await lighter::when_all(std::move(tasks));
+}
+
+Task<> wait_grace_window(lighter::Event &first_hits, std::chrono::milliseconds grace, Web::Wait &wait_grace) {
+    co_await first_hits.wait();
+    if (wait_grace) {
+        co_await wait_grace(grace);
+    } else {
+        co_await lighter::sleep(grace);
+    }
+}
+
 } // namespace
 
 Task<Web::Found> Web::search(std::string query) {
-    std::vector<Task<Answer>> asks;
-    asks.reserve(engines.size());
-    for (auto &named : engines) asks.push_back(ask(named.engine, query, results));
-    auto answers = co_await lighter::when_all(std::move(asks));
+    if (engines.empty()) co_return Found{};
 
+    const auto search_started = std::chrono::steady_clock::now();
+    HedgeState state;
+    state.slots.resize(engines.size());
+    for (auto &slot : state.slots) slot.started = search_started;
+
+    if (engines.size() <= 1 || grace <= std::chrono::milliseconds::zero()) {
+        co_await run_all_engines(engines, std::move(query), results, state);
+    } else {
+        std::ignore = co_await lighter::when_any(run_all_engines(engines, std::move(query), results, state),
+                                                 wait_grace_window(state.first_hits, grace, wait_grace));
+    }
+
+    const auto finished = std::chrono::steady_clock::now();
     Found found;
     std::vector<std::vector<Hit>> lists;
     for (usize i = 0; i < engines.size(); ++i) {
-        auto &answer = answers[i];
+        if (!state.slots[i].answer) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(finished - state.slots[i].started).count();
+            found.attempts.push_back(Attempt{
+                .kind = engines[i].kind,
+                .hits = 0,
+                .error = "cancelled after grace window",
+                .milliseconds = std::max<i64>(0, elapsed),
+            });
+            continue;
+        }
+        auto &answer = *state.slots[i].answer;
         auto &attempt = found.attempts.emplace_back(Attempt{.kind = engines[i].kind, .milliseconds = answer.milliseconds});
         if (answer.hits.has_error()) {
             attempt.error = answer.hits.error().message();

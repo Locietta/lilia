@@ -181,21 +181,26 @@ void test_summaries() {
                 memory::summary_texts({.summary = "", .cues = "x"}).empty(),
             "a summary is found by itself and its cues");
 
+    require(store::ChatSummary{}.kind == store::k_window_summary, "ChatSummary defaults to window summary");
     auto db = store::Store::open_memory();
     require(db.has_value(), "open");
     const store::ChatKey chat{.type = "group", .id = 1};
     for (const i64 last : {i64{10}, i64{20}, i64{30}}) {
-        require(db->add_summary({.chat = chat, .first_row = last - 9, .last_row = last, .summary = std::to_string(last)}).has_value(),
-                "add summary");
+        require(db->add_summary({.chat = chat,
+                                 .first_row = last - 9,
+                                 .last_row = last,
+                                 .summary = std::to_string(last),
+                                 .kind = std::string(store::k_rolling_summary)})
+                    .has_value(),
+                "add legacy rolling summary");
     }
     require(*db->last_summary_row(chat, store::k_rolling_summary) == 30, "last summarized row");
     auto newest = db->summaries(chat, 2, store::k_rolling_summary);
     require(newest.has_value() && newest->size() == 2 && newest->front().summary == "20" && newest->back().summary == "30",
             "the newest summaries, oldest first");
     require(db->summaries(chat, 0, store::k_rolling_summary)->size() == 3 && db->all_summaries()->size() == 3, "0 lists all");
-    require(db->add_summary({.chat = chat, .first_row = 31, .last_row = 40, .summary = "w", .kind = std::string(store::k_window_summary)})
-                .has_value(),
-            "add a window summary");
+    require(db->add_summary({.chat = chat, .first_row = 31, .last_row = 40, .summary = "w"}).has_value(),
+            "add a window summary using default kind");
     require(*db->last_summary_row(chat, store::k_rolling_summary) == 30 && *db->last_summary_row(chat, store::k_window_summary) == 40 &&
                 db->summaries(chat, 0, store::k_rolling_summary)->size() == 3 &&
                 db->summaries(chat, 0, store::k_window_summary)->front().summary == "w" && db->all_summaries()->size() == 4,
@@ -388,15 +393,16 @@ Task<> test_memory() {
     hits = co_await memory.search(chat, "MC");
     require(hits.size() == 1 && hits[0].chunk.text.contains("打 MC"), "another topic");
 
-    // Rolling summaries compete in search.
+    // Legacy rolling summaries still compete in search.
     require(db->add_summary({.chat = chat,
                              .first_row = 1,
                              .last_row = 2,
                              .end_time = 1001,
                              .summary = "阿紫说周末去成都",
-                             .cues = "聊到成都\n成都的安排"})
+                             .cues = "聊到成都\n成都的安排",
+                             .kind = std::string(store::k_rolling_summary)})
                 .has_value(),
-            "add summary");
+            "add legacy rolling summary");
     hits = co_await memory.search(chat, "成都");
     require(hits.size() == 1 && hits[0].chunk.id < 0 && hits[0].chunk.text.contains("聊天摘要"), "a summary is a hit too");
 

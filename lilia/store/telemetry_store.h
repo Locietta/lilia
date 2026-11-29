@@ -21,10 +21,12 @@ struct LlmCall {
     i64 time = 0;
     ChatKey chat;
     std::string model;
+    /// Uncached input tokens across all providers (excludes cache_read_tokens
+    /// and cache_write_tokens). Total prompt tokens = input + cache_read + cache_write.
     u64 input_tokens = 0;
     u64 output_tokens = 0;
-    u64 cache_read_tokens = 0;
-    u64 cache_write_tokens = 0;
+    u64 cache_read_tokens = 0;  ///< Cached prompt tokens read (weighted 0.1x in tokens_since).
+    u64 cache_write_tokens = 0; ///< Cached prompt tokens created (weighted 1x in tokens_since).
     std::string stop;
     std::string request_id;
     std::string error;   ///< empty on success

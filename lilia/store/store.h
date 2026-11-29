@@ -65,9 +65,9 @@ struct Store {
     /// not pending in `chat`.
     Result<bool> end_reminder(const ChatKey &chat, i64 id, std::string_view state);
 
-    /// Input plus output tokens of the calls at or after `since` (unix
-    /// seconds): all of them, those made for chats (group and private), or
-    /// the background ones (learning, sticker tagging).
+    /// Billable-equivalent tokens of the calls at or after `since` (unix
+    /// seconds): uncached input + output + cache writes + 0.1x cache reads,
+    /// across all calls, chat calls (group and private), or background calls.
     Result<u64> tokens_since(i64 since, TokenScope scope = TokenScope::ALL);
 
     Result<void> add_media(const MediaRecord &media);
@@ -205,9 +205,6 @@ struct Store {
     /// Machine tags and the status; the tags and description of a sticker a
     /// person or the chat model edited stay as they are.
     Result<void> describe_sticker(i64 id, std::string_view description, std::string_view tags, std::string_view status);
-    /// The chat model's correction of the description, tags and usage; resets
-    /// the evidence window for additive learning.
-    Result<void> edit_sticker_model(i64 id, std::string_view tags, std::string_view usage, std::string_view description);
     /// Adds a sighting's snippet (only the newest `keep` stay) and counts it;
     /// returns the sticker as it is now.
     Result<Sticker> add_sticker_evidence(i64 id, const ChatKey &chat, std::string_view snippet, bool own, i64 time, usize keep);
@@ -222,13 +219,16 @@ struct Store {
     Result<i64> delete_sticker_evidence_of_group(i64 chat_id);
     /// Counts one of her sends.
     Result<void> sticker_used(i64 id, i64 time);
+    /// Whether any sticker with this status exists (covering index check).
+    Result<bool> has_stickers(std::string_view status);
     /// Stickers with this status, most seen first.
     Result<std::vector<Sticker>> stickers(std::string_view status);
-    /// Merges one or more duplicate stickers into a target sticker, setting duplicate
-    /// status to "rejected" and pruning their evidence.
-    Result<void> merge_stickers(i64 target_id, const std::vector<i64> &duplicate_ids);
 
     Result<void> add_fact(const PersonFact &fact);
+
+    /// Number of `person_id`'s facts visible in `chat` (group/public facts plus
+    /// `chat`'s own private facts when `chat` is private).
+    Result<usize> visible_fact_count(i64 person_id, const ChatKey &chat);
 
     /// Facts about `person_id`, newest first; `limit` 0 returns all.
     Result<std::vector<PersonFact>> facts(i64 person_id, usize limit);
@@ -261,9 +261,14 @@ struct Store {
     /// Keeps the `keep` most counted (then most recent) patterns.
     Result<void> prune_expressions(usize keep);
 
+    /// SQLite PRAGMA data_version: increments when another connection commits
+    /// writes to this database (0 on error).
+    i64 data_version();
+
     Database database;
     u64 expression_version = 1;
     u64 jargon_version = 1;
+    u64 sticker_version = 1;
 };
 
 } // namespace lilia::store

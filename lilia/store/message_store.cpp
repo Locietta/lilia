@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <optional>
-#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -228,12 +227,10 @@ Result<std::map<i64, std::vector<MediaRecord>>> Store::messages_media(const Chat
     std::map<i64, std::vector<MediaRecord>> grouped;
     if (message_ids.empty()) return grouped;
 
-    std::vector<i64> unique_ids;
-    unique_ids.reserve(message_ids.size());
-    std::set<i64> seen;
-    for (const i64 id : message_ids) {
-        if (seen.insert(id).second) unique_ids.push_back(id);
-    }
+    std::vector<i64> unique_ids(message_ids.begin(), message_ids.end());
+    std::ranges::sort(unique_ids);
+    const auto dupes = std::ranges::unique(unique_ids);
+    unique_ids.erase(dupes.begin(), dupes.end());
 
     constexpr usize k_batch_size = 500;
     for (usize offset = 0; offset < unique_ids.size(); offset += k_batch_size) {

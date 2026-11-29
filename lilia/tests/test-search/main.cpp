@@ -1,3 +1,4 @@
+#include <chrono>
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -6,6 +7,10 @@
 #include <glaze/json.hpp>
 
 #include <lighter/async/io/loop.h>
+#include <lighter/async/io/watcher.h>
+#include <lighter/async/runtime/sync.h>
+#include <lighter/async/runtime/when.h>
+#include <lighter/async/vocab/cancellation.h>
 
 #include <lilia/search/search.h>
 #include <lilia/tests/support/fake_ws_peer.h>
@@ -126,6 +131,191 @@ lighter::Task<> test_web_merge() {
     require((co_await empty.search("q")).hits.empty(), "no results anywhere: none");
 }
 
+struct GatedEngine {
+    struct State {
+        lighter::Event started;
+        lighter::Event release;
+        bool cancelled = false;
+        std::optional<std::vector<search::Hit>> hits;
+    };
+    std::shared_ptr<State> state;
+
+    lighter::Task<Result<std::vector<search::Hit>>> search(std::string, usize) {
+        struct CancelGuard {
+            bool *flag;
+            bool done = false;
+            ~CancelGuard() {
+                if (!done) *flag = true;
+            }
+        } guard{&state->cancelled};
+        state->started.set();
+        co_await state->release.wait();
+        guard.done = true;
+        if (!state->hits) co_return lighter::outcome_error(Error::http_status(500, "", "down", ""));
+        co_return *state->hits;
+    }
+};
+
+search::Engine gated(std::shared_ptr<GatedEngine::State> state) {
+    return pro::make_proxy<search::EngineFacade, GatedEngine>(GatedEngine{.state = std::move(state)});
+}
+
+struct GraceGate {
+    lighter::Event armed;
+    lighter::Event expire;
+    usize calls = 0;
+    std::chrono::milliseconds seen_grace{0};
+    bool cancelled = false;
+};
+
+lighter::Task<> wait_on_grace_gate(std::shared_ptr<GraceGate> gate, std::chrono::milliseconds grace) {
+    struct CancelGuard {
+        bool *flag;
+        bool done = false;
+        ~CancelGuard() {
+            if (!done) *flag = true;
+        }
+    } guard{&gate->cancelled};
+    ++gate->calls;
+    gate->seen_grace = grace;
+    gate->armed.set();
+    co_await gate->expire.wait();
+    guard.done = true;
+}
+
+lighter::Task<> drive_expire_grace(std::shared_ptr<GatedEngine::State> slow, std::shared_ptr<GraceGate> gate) {
+    co_await slow->started.wait();
+    co_await gate->armed.wait();
+    require(gate->seen_grace == std::chrono::milliseconds(2500), "default grace window is 2500ms");
+    require(!slow->cancelled, "slow engine stays running during grace window");
+    gate->expire.set();
+}
+
+lighter::Task<> drive_slow_beats_grace(std::shared_ptr<GatedEngine::State> slow, std::shared_ptr<GraceGate> gate) {
+    co_await slow->started.wait();
+    co_await gate->armed.wait();
+    slow->release.set();
+}
+
+lighter::Task<> drive_release_without_grace(std::shared_ptr<GatedEngine::State> slow, std::shared_ptr<GraceGate> gate) {
+    co_await slow->started.wait();
+    co_await lighter::yield();
+    require(!gate->armed.is_set() && gate->calls == 0, "grace window must not arm before non-empty hits");
+    slow->release.set();
+}
+
+lighter::Task<> drive_external_cancel(std::shared_ptr<GatedEngine::State> slow, std::shared_ptr<GraceGate> gate,
+                                      lighter::CancellationSource &source) {
+    co_await slow->started.wait();
+    co_await gate->armed.wait();
+    source.cancel();
+}
+
+lighter::Task<> test_hedged_grace() {
+    require(search::detail::k_engine_timeout == std::chrono::seconds(10), "per-engine HTTP timeout lowered to 10s");
+
+    // 1. Fast engine returns hits -> grace expires -> hanging slow engine is cancelled cleanly.
+    {
+        auto calls = std::make_shared<usize>(0);
+        auto slow = std::make_shared<GatedEngine::State>();
+        slow->hits = std::vector<search::Hit>{{.title = "late", .url = "https://late.example/1"}};
+        auto gate = std::make_shared<GraceGate>();
+        search::Web web{.results = 3};
+        web.wait_grace = [gate](std::chrono::milliseconds ms) { return wait_on_grace_gate(gate, ms); };
+        web.engines.push_back(
+            {.kind = "deepseek", .engine = scripted(calls, std::vector<search::Hit>{{.title = "fast", .url = "https://fast.example/1"}})});
+        web.engines.push_back({.kind = "exa", .engine = gated(slow)});
+
+        auto [found, _] = co_await lighter::when_all(web.search("q"), drive_expire_grace(slow, gate));
+        require(titles(found.hits) == std::vector<std::string>{"fast"}, "returns hits from fast engine");
+        require(slow->cancelled && !gate->cancelled, "slow engine cancelled structurally when grace expires");
+        require(found.attempts.size() == 2 && found.attempts[0].kind == "deepseek" && found.attempts[0].hits == 1 &&
+                    found.attempts[0].error.empty() && found.attempts[1].kind == "exa" && found.attempts[1].hits == 0 &&
+                    found.attempts[1].error == "cancelled after grace window",
+                "attempts preserve 1:1 engine order and record grace cancellation");
+    }
+
+    // 2. Slow engine finishes inside the grace window -> both merge and grace wait is cancelled.
+    {
+        auto calls = std::make_shared<usize>(0);
+        auto slow = std::make_shared<GatedEngine::State>();
+        slow->hits = std::vector<search::Hit>{{.title = "second", .url = "https://second.example/1"}};
+        auto gate = std::make_shared<GraceGate>();
+        search::Web web{.results = 3};
+        web.wait_grace = [gate](std::chrono::milliseconds ms) { return wait_on_grace_gate(gate, ms); };
+        web.engines.push_back({.kind = "deepseek",
+                               .engine = scripted(calls, std::vector<search::Hit>{{.title = "first", .url = "https://first.example/1"}})});
+        web.engines.push_back({.kind = "exa", .engine = gated(slow)});
+
+        auto [found, _] = co_await lighter::when_all(web.search("q"), drive_slow_beats_grace(slow, gate));
+        require(titles(found.hits) == std::vector<std::string>{"first", "second"}, "merges both engines when slow finishes in grace");
+        require(!slow->cancelled && gate->cancelled, "finishing early cancels grace wait cleanly");
+        require(found.attempts.size() == 2 && found.attempts[0].hits == 1 && found.attempts[1].hits == 1 && found.attempts[1].error.empty(),
+                "both attempts succeed");
+    }
+
+    // 3. Error and 0-hit engines do NOT trigger grace window.
+    {
+        auto calls = std::make_shared<usize>(0);
+        auto slow = std::make_shared<GatedEngine::State>();
+        slow->hits = std::vector<search::Hit>{{.title = "saved", .url = "https://saved.example/1"}};
+        auto gate = std::make_shared<GraceGate>();
+        search::Web web{.results = 3};
+        web.wait_grace = [gate](std::chrono::milliseconds ms) { return wait_on_grace_gate(gate, ms); };
+        web.engines.push_back({.kind = "deepseek", .engine = scripted(calls, std::nullopt)});
+        web.engines.push_back({.kind = "tavily", .engine = scripted(calls, std::vector<search::Hit>{})});
+        web.engines.push_back({.kind = "exa", .engine = gated(slow)});
+
+        auto [found, _] = co_await lighter::when_all(web.search("q"), drive_release_without_grace(slow, gate));
+        require(titles(found.hits) == std::vector<std::string>{"saved"}, "slow engine returns hits when earlier ones errored/empty");
+        require(!slow->cancelled && found.attempts.size() == 3 && found.attempts[2].hits == 1, "no premature cancellation");
+    }
+
+    // 4. grace <= 0ms disables hedging (wait all), and single-engine skips wait_grace.
+    {
+        auto calls = std::make_shared<usize>(0);
+        auto slow = std::make_shared<GatedEngine::State>();
+        slow->hits = std::vector<search::Hit>{{.title = "slow", .url = "https://slow.example/1"}};
+        auto gate = std::make_shared<GraceGate>();
+        search::Web web{.results = 3, .grace = std::chrono::milliseconds(0)};
+        web.wait_grace = [gate](std::chrono::milliseconds ms) { return wait_on_grace_gate(gate, ms); };
+        web.engines.push_back(
+            {.kind = "deepseek", .engine = scripted(calls, std::vector<search::Hit>{{.title = "fast", .url = "https://fast.example/1"}})});
+        web.engines.push_back({.kind = "exa", .engine = gated(slow)});
+
+        auto [found, _] = co_await lighter::when_all(web.search("q"), drive_release_without_grace(slow, gate));
+        require(titles(found.hits) == std::vector<std::string>{"fast", "slow"} && gate->calls == 0,
+                "grace <= 0 disables hedging and waits for all engines");
+
+        search::Web single{.results = 3};
+        single.wait_grace = [gate](std::chrono::milliseconds ms) { return wait_on_grace_gate(gate, ms); };
+        single.engines.push_back(
+            {.kind = "deepseek", .engine = scripted(calls, std::vector<search::Hit>{{.title = "only", .url = "https://only.example/1"}})});
+        const auto single_found = co_await single.search("q");
+        require(titles(single_found.hits) == std::vector<std::string>{"only"} && gate->calls == 0,
+                "single-engine search short-circuits grace wait");
+    }
+
+    // 5. External cancellation propagates structurally to both engines and grace wait.
+    {
+        auto calls = std::make_shared<usize>(0);
+        auto slow = std::make_shared<GatedEngine::State>();
+        slow->hits = std::vector<search::Hit>{{.title = "never", .url = "https://never.example/1"}};
+        auto gate = std::make_shared<GraceGate>();
+        search::Web web{.results = 3};
+        web.wait_grace = [gate](std::chrono::milliseconds ms) { return wait_on_grace_gate(gate, ms); };
+        web.engines.push_back(
+            {.kind = "deepseek", .engine = scripted(calls, std::vector<search::Hit>{{.title = "fast", .url = "https://fast.example/1"}})});
+        web.engines.push_back({.kind = "exa", .engine = gated(slow)});
+
+        lighter::CancellationSource cancel_source;
+        auto outcome = co_await lighter::when_all(lighter::with_token(web.search("q"), cancel_source.token()),
+                                                  drive_external_cancel(slow, gate, cancel_source));
+        require(outcome.is_cancelled() && slow->cancelled && gate->cancelled,
+                "external cancellation drains both engine tasks and grace wait");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -139,6 +329,10 @@ int main() {
         loop.schedule(task);
         loop.run();
         std::ignore = task.value();
+        auto hedged = test_hedged_grace();
+        loop.schedule(hedged);
+        loop.run();
+        std::ignore = hedged.value();
         return 0;
     } catch (const std::exception &e) {
         std::fputs(e.what(), stderr);

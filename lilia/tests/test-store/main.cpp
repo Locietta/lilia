@@ -4,10 +4,15 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
+#include <lighter/async/io/loop.h>
+
+#include <lilia/calls.h>
 #include <lilia/config.h>
 #include <lilia/store/sqlite.h>
 #include <lilia/store/store.h>
+#include <lilia/tests/support/fake_provider.h>
 #include <lilia/tests/support/fake_ws_peer.h>
 
 namespace {
@@ -102,6 +107,29 @@ void test_llm_calls() {
     require(*db->tokens_since(0, store::TokenScope::CHATS) == 130 && *db->tokens_since(0, store::TokenScope::BACKGROUND) == 8 &&
                 *db->tokens_since(0) == 138,
             "chats and background are counted apart");
+
+    // Cache-weighted accounting: uncached input (1x) + output (1x) + cache_write (1x) + cache_read (0.1x, summed before /10).
+    require(db->add_llm_call({.time = 50,
+                              .chat = {.type = "group", .id = 1},
+                              .model = "gemini-4-neon",
+                              .input_tokens = 200,
+                              .output_tokens = 50,
+                              .cache_read_tokens = 1'005,
+                              .cache_write_tokens = 0})
+                .has_value(),
+            "cached gemini call");
+    require(db->add_llm_call({.time = 60,
+                              .chat = {.type = "group", .id = 1},
+                              .model = "claude-sonnet",
+                              .input_tokens = 100,
+                              .output_tokens = 40,
+                              .cache_read_tokens = 95,
+                              .cache_write_tokens = 300})
+                .has_value(),
+            "cached claude call");
+    // Since t=50: (200+50+0) + (100+40+300) + (1005+95)/10 = 250 + 440 + 110 = 800.
+    require(*db->tokens_since(50, store::TokenScope::CHATS) == 800,
+            "tokens_since weights cache_read at 0.1x and includes cache_write at 1x");
 
     require(db->learn_expression({.type = "group", .id = 1}, "觉得离谱", "用\"笑死\"", 1).has_value(), "an expression");
     require(*db->expression_styles() == std::vector<std::string>{"用\"笑死\""}, "styles alone");
@@ -453,6 +481,154 @@ void test_messages_media_batch() {
     require(grouped->at(20).size() == 1 && grouped->at(20)[0].sha1 == "s2", "message 20 media returned");
 }
 
+void test_hot_path_primitives() {
+    auto db = store::Store::open_memory();
+    require(db.has_value(), "open hot path store");
+
+    // 1. messages_by_chat_id index exists on schema v24.
+    {
+        auto stmt = db->database.prepare("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'messages_by_chat_id'");
+        require(stmt.has_value() && *stmt->step() && stmt->column_int(0) == 1, "messages_by_chat_id index exists");
+    }
+
+    // 2. has_stickers + sticker_version bump rules.
+    require(!*db->has_stickers("registered") && !*db->has_stickers("pending"), "empty sticker pool");
+    const u64 sv0 = db->sticker_version;
+    const auto pending_id = *db->add_sticker({.sha1 = "p1", .path = "stickers/p1.png", .media_type = "image/png", .status = "pending"});
+    require(db->sticker_version == sv0, "adding pending sticker does not churn sticker_version");
+    require(!*db->has_stickers("registered") && *db->has_stickers("pending"), "has_stickers reflects pending status");
+
+    const auto reg_id = *db->add_sticker({.sha1 = "r1", .path = "stickers/r1.png", .media_type = "image/png", .status = "registered"});
+    require(db->sticker_version == sv0 + 1 && *db->has_stickers("registered"),
+            "adding registered sticker bumps sticker_version and flips has_stickers");
+
+    const u64 sv1 = db->sticker_version;
+    require(db->sticker_seen(reg_id, 100).has_value() && db->sticker_version == sv1, "sticker_seen does not bump sticker_version");
+    require(db->add_sticker_evidence(reg_id, {.type = "group", .id = 1}, "snip", false, 100, 10).has_value() && db->sticker_version == sv1,
+            "add_sticker_evidence does not bump sticker_version");
+    require(db->delete_sticker_evidence_of_group(1).has_value() && db->sticker_version == sv1,
+            "delete_sticker_evidence_of_group does not bump sticker_version");
+
+    require(db->describe_sticker(pending_id, "猫", "无语", "registered").has_value() && db->sticker_version == sv1 + 1,
+            "describe_sticker bumps sticker_version");
+    const u64 sv2 = db->sticker_version;
+    require(db->set_sticker_usage(pending_id, "当无语时发", "无语", 3).has_value() && db->sticker_version == sv2 + 1,
+            "set_sticker_usage bumps sticker_version");
+    const u64 sv3 = db->sticker_version;
+    require(db->sticker_used(pending_id, 200).has_value() && db->sticker_version == sv3 + 1, "sticker_used bumps sticker_version");
+
+    // 3. Store::visible_fact_count matches public/private scoping directly in SQL.
+    const store::ChatKey group_a{.type = "group", .id = 1};
+    const store::ChatKey group_b{.type = "group", .id = 2};
+    const store::ChatKey priv_a{.type = "private", .id = 10};
+    const store::ChatKey priv_b{.type = "private", .id = 20};
+    require(db->add_fact({.person_id = 7, .fact = "pub1", .chat = group_a, .time = 1}).has_value(), "pub1");
+    require(db->add_fact({.person_id = 7, .fact = "pub2", .chat = group_b, .time = 2}).has_value(), "pub2");
+    require(db->add_fact({.person_id = 7, .fact = "privA", .chat = priv_a, .time = 3}).has_value(), "privA");
+    require(db->add_fact({.person_id = 7, .fact = "privB", .chat = priv_b, .time = 4}).has_value(), "privB");
+    require(*db->visible_fact_count(7, group_a) == 2 && *db->visible_fact_count(7, priv_a) == 3 &&
+                *db->visible_fact_count(7, priv_b) == 3 && *db->visible_fact_count(999, group_a) == 0,
+            "visible_fact_count respects group/private scope");
+
+    // 4. Store::data_version on :memory:, file-backed, and open_readonly across external writes.
+    const i64 mem_dv = db->data_version();
+    require(mem_dv >= 1 && db->data_version() == mem_dv, ":memory: data_version is positive and stable");
+
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("lilia-test-dv-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto path = dir / "lilia.db";
+    {
+        auto reader = store::Store::open(path);
+        require(reader.has_value(), "open file store");
+        auto ro = store::Store::open_readonly(path);
+        require(ro.has_value(), "open readonly store");
+        auto external = store::Store::open(path);
+        require(external.has_value(), "open second connection");
+
+        const i64 reader_dv0 = reader->data_version();
+        const i64 ro_dv0 = ro->data_version();
+        require(reader_dv0 >= 1 && ro_dv0 >= 1, "initial file data_version >= 1");
+
+        // Same-connection write does not increment reader's own data_version.
+        require(reader->add_sticker({.sha1 = "s_in", .path = "s.png", .media_type = "image/png", .status = "registered"}).has_value(),
+                "same connection write");
+        require(reader->data_version() == reader_dv0, "same-connection write keeps data_version unchanged");
+        require(ro->data_version() > ro_dv0, "open_readonly observes external commit via data_version");
+
+        const i64 ro_dv1 = ro->data_version();
+        require(external->add_sticker({.sha1 = "s_ext", .path = "s2.png", .media_type = "image/png", .status = "registered"}).has_value(),
+                "external connection write");
+        require(reader->data_version() > reader_dv0, "reader observes external commit via data_version");
+        require(ro->data_version() > ro_dv1, "open_readonly observes second external commit");
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+struct StubCompletionProvider {
+    provider::ProviderCallCompletion completion;
+    std::vector<provider::OutputItem> items;
+
+    lighter::Task<provider::ProviderCallCompletion, Error> complete(const provider::History &,
+                                                                    const std::vector<provider::ToolDefinition> &,
+                                                                    const provider::StreamCallbacks &callbacks,
+                                                                    const provider::CallContext &) {
+        for (const auto &item : items) {
+            if (callbacks.on_item_completed) callbacks.on_item_completed(item);
+        }
+        co_return completion;
+    }
+};
+
+lighter::Task<> test_call_recorded_context_exhausted() {
+    auto db = store::Store::open_memory();
+    require(db.has_value(), "open store for call_recorded");
+
+    // 1. StopKind::CONTEXT_EXHAUSTED with no ToolCallItem -> ErrorCode::CONTEXT_EXHAUSTED, telemetry + error recorded.
+    {
+        auto p = pro::make_proxy<provider::ProviderFacade, StubCompletionProvider>(StubCompletionProvider{
+            .completion = {.stop = provider::StopKind::CONTEXT_EXHAUSTED,
+                           .stop_detail = "model_context_window_exceeded",
+                           .usage = {.input_tokens = 900, .output_tokens = 12, .cache_read_tokens = 5000, .cache_write_tokens = 100},
+                           .model = "claude-test",
+                           .request_id = "req_ctx_1"},
+            .items = {test::text_answer("partial text")},
+        });
+        store::LlmCall call{.time = 100, .chat = {.type = "group", .id = 1}, .model = "fallback", .purpose = "planner"};
+        auto result = co_await call_recorded(p, {}, {}, std::chrono::seconds(5), *db, call);
+        require(result.has_error() && result.error().code == ErrorCode::CONTEXT_EXHAUSTED,
+                "StopKind::CONTEXT_EXHAUSTED without tool call returns ErrorCode::CONTEXT_EXHAUSTED");
+        require(call.model == "claude-test" && call.input_tokens == 900 && call.output_tokens == 12 && call.cache_read_tokens == 5000 &&
+                    call.cache_write_tokens == 100 && call.stop == "model_context_window_exceeded" && call.request_id == "req_ctx_1" &&
+                    !call.error.empty(),
+                "telemetry fields and error message are populated before recording");
+        auto row = db->database.prepare(
+            "SELECT model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, stop, request_id, error "
+            "FROM llm_calls ORDER BY id DESC LIMIT 1");
+        require(row.has_value() && *row->step() && row->column_text(0) == "claude-test" && row->column_int(1) == 900 &&
+                    row->column_int(2) == 12 && row->column_int(3) == 5000 && row->column_int(4) == 100 &&
+                    row->column_text(5) == "model_context_window_exceeded" && row->column_text(6) == "req_ctx_1" &&
+                    !row->column_text(7).empty(),
+                "llm_calls persists usage, stop_detail, and error");
+    }
+
+    // 2. StopKind::CONTEXT_EXHAUSTED when a ToolCallItem WAS emitted -> succeeds normally.
+    {
+        auto p = pro::make_proxy<provider::ProviderFacade, StubCompletionProvider>(StubCompletionProvider{
+            .completion = {.stop = provider::StopKind::CONTEXT_EXHAUSTED,
+                           .stop_detail = "model_context_window_exceeded",
+                           .usage = {.input_tokens = 100, .output_tokens = 20},
+                           .model = "claude-test",
+                           .request_id = "req_ctx_2"},
+            .items = {test::tool_call("stay_silent", R"({"reason":"done"})")},
+        });
+        store::LlmCall call{.time = 101, .chat = {.type = "group", .id = 1}, .model = "fallback", .purpose = "planner"};
+        auto result = co_await call_recorded(p, {}, {}, std::chrono::seconds(5), *db, call);
+        require(result.has_value() && result->size() == 1 && call.error.empty(),
+                "StopKind::CONTEXT_EXHAUSTED with a ToolCallItem succeeds");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -466,6 +642,12 @@ int main() {
         test_config();
         test_jargon_store_and_versions();
         test_messages_media_batch();
+        test_hot_path_primitives();
+        lighter::EventLoop loop;
+        auto ctx_task = test_call_recorded_context_exhausted();
+        loop.schedule(ctx_task);
+        loop.run();
+        std::ignore = ctx_task.value();
         return 0;
     } catch (const std::exception &e) {
         std::fputs(e.what(), stderr);
