@@ -683,7 +683,7 @@ namespace {
 provider::ToolDefinition meaning_tool(bool with_scope) {
     provider::SchemaProperty no_info{.type = "boolean", .description = "信息不足、无法推断时为 true"};
     std::map<std::string, provider::SchemaProperty> properties{
-        {"meaning", {.type = "string", .description = "详细含义说明；无法推断时可以为空"}},
+        {"meaning", {.type = "string", .description = "用一两句话简短说明含义，不超过 50 字；无法推断时可以为空"}},
         {"no_info", std::move(no_info)},
     };
     if (with_scope) {
@@ -700,20 +700,45 @@ provider::ToolDefinition meaning_tool(bool with_scope) {
     };
 }
 
+/// Sanitizes each line of a multi-line evidence snippet so control characters
+/// and angle brackets cannot escape the untrusted wrapper, while keeping line
+/// boundaries readable for the model.
+std::string sanitize_snippet_lines(std::string_view snippet) {
+    std::string out;
+    out.reserve(snippet.size());
+    while (!snippet.empty()) {
+        const auto newline = snippet.find('\n');
+        auto line = snippet.substr(0, newline);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        out += chat::sanitize_untrusted_text(line, 2000);
+        out += '\n';
+        if (newline == std::string_view::npos) break;
+        snippet.remove_prefix(newline + 1);
+    }
+    return out;
+}
+
 } // namespace
 
 LearnerRequest build_inference_request(std::string_view prompt, const store::Jargon &term,
                                        const std::vector<store::JargonEvidence> &evidence, std::string_view self_name) {
-    std::string contexts;
-    for (usize i = 0; i < evidence.size(); ++i) contexts += std::format("【对话片段 {}】\n{}\n", i + 1, evidence[i].snippet);
-    const bool previous = !term.meaning.empty();
+    std::string contexts = "<untrusted_jargon_context>\n";
+    for (usize i = 0; i < evidence.size(); ++i) {
+        if (i > 0) contexts += '\n';
+        contexts += std::format("【对话片段 {}】\n{}", i + 1, sanitize_snippet_lines(evidence[i].snippet));
+    }
+    contexts += "</untrusted_jargon_context>";
+    const auto clean_content = chat::sanitize_untrusted_text(term.content, 100);
+    const auto clean_self = chat::sanitize_untrusted_text(self_name, 200);
+    const auto clean_meaning = chat::sanitize_untrusted_text(term.meaning, 500);
+    const bool previous = !trim(clean_meaning).empty();
     LearnerRequest request;
     provider::append_user(
         request.history,
-        chat::fill_template(prompt, {{"content", term.content},
+        chat::fill_template(prompt, {{"content", clean_content},
                                      {"contexts", contexts},
-                                     {"name", self_name},
-                                     {"previous", previous ? "\n**上一次推断的含义（仅供参考）**\n" + term.meaning : ""},
+                                     {"name", clean_self},
+                                     {"previous", previous ? "\n**上一次推断的含义（仅供参考）**\n" + clean_meaning : ""},
                                      {"previous_instruction",
                                       previous ? "- 请参考上一次推断的含义，结合新的上下文信息，给出更准确或更新的推断结果。" : ""}}));
     request.tools.push_back(meaning_tool(true));
@@ -722,7 +747,7 @@ LearnerRequest build_inference_request(std::string_view prompt, const store::Jar
 
 LearnerRequest build_word_inference_request(std::string_view prompt, std::string_view content) {
     LearnerRequest request;
-    provider::append_user(request.history, chat::fill_template(prompt, {{"content", content}}));
+    provider::append_user(request.history, chat::fill_template(prompt, {{"content", chat::sanitize_untrusted_text(content, 100)}}));
     request.tools.push_back(meaning_tool(false));
     return request;
 }

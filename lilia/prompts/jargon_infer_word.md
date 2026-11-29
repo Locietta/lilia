@@ -6,4 +6,4 @@
 - 如果这是一个黑话、俚语或网络用语，请推断它的含义。
 - 如果含义明确（常规词汇），也请说明。
 
-调用 record_meaning 提交，meaning 写含义说明，no_info 填 false。
+调用 record_meaning 提交，meaning 用一两句话简短说明含义（不超过 50 字），no_info 填 false。
