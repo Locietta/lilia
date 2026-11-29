@@ -113,13 +113,15 @@ std::string query_text(std::string_view task, std::string_view text) {
 }
 
 std::vector<Match> fuse(const std::vector<std::optional<double>> &dense, const std::vector<double> &boosts,
-                        const std::vector<double> &lexical, const Options &options, const std::vector<const Vector *> &vectors) {
+                        const std::vector<double> &lexical, const Options &options, const std::vector<const Vector *> &vectors,
+                        const std::vector<usize> &best_texts) {
     const usize count = dense.size();
     const auto passes = [&](usize i) { return !dense[i] || *dense[i] >= options.min_similarity; };
     // Each leg ranks a few times what is wanted (MMR picks among those, as
     // MaiBot's expression index does).
     const usize pool = options.top_k * k_leg_factor;
     const auto boost = [&](usize i) { return i < boosts.size() ? boosts[i] : 0.0; };
+    const auto best_text_of = [&](usize i) { return i < best_texts.size() ? best_texts[i] : usize{0}; };
 
     std::vector<usize> by_meaning;
     for (usize i = 0; i < count; ++i) {
@@ -147,7 +149,7 @@ std::vector<Match> fuse(const std::vector<std::optional<double>> &dense, const s
     }
     std::vector<Match> candidates;
     for (usize i = 0; i < count; ++i) {
-        if (found[i]) candidates.push_back({.index = i, .similarity = dense[i], .score = scores[i]});
+        if (found[i]) candidates.push_back({.index = i, .similarity = dense[i], .score = scores[i], .best_text = best_text_of(i)});
     }
     std::ranges::stable_sort(candidates, [](const Match &a, const Match &b) {
         if (a.score != b.score) return a.score > b.score;
@@ -426,6 +428,7 @@ Task<std::vector<Match>> Retriever::search(std::string_view task, std::string qu
     if (documents.empty()) co_return std::vector<Match>{};
     std::vector<std::optional<double>> dense(documents.size());
     std::vector<const Vector *> firsts(documents.size(), nullptr);
+    std::vector<usize> best_texts(documents.size(), 0);
     if (const auto asked = co_await this->query(task, query)) {
         std::vector<std::string> texts;
         std::vector<std::string> hashes;
@@ -446,7 +449,10 @@ Task<std::vector<Match>> Retriever::search(std::string_view task, std::string qu
                 if (!found[at]) continue;
                 if (!firsts[i]) firsts[i] = found[at];
                 const double similarity = dot(*asked, *found[at]);
-                dense[i] = dense[i] ? std::max(*dense[i], similarity) : similarity;
+                if (!dense[i] || similarity > *dense[i]) {
+                    dense[i] = similarity;
+                    best_texts[i] = k;
+                }
             }
         }
     }
@@ -459,7 +465,7 @@ Task<std::vector<Match>> Retriever::search(std::string_view task, std::string qu
     }
     std::vector<double> boosts;
     for (const auto &document : documents) boosts.push_back(document.boost);
-    co_return fuse(dense, boosts, lexical, options, firsts);
+    co_return fuse(dense, boosts, lexical, options, firsts, best_texts);
 }
 
 Task<std::optional<std::vector<double>>> Retriever::similarities(std::string text, std::vector<std::string> others) {

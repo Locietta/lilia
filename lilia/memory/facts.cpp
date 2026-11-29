@@ -24,9 +24,13 @@ bool shares_scope(const store::ChatKey &a, const store::ChatKey &b) {
 
 bool visible_in(const store::PersonFact &fact, const store::ChatKey &chat) { return fact.chat.type != "private" || fact.chat == chat; }
 
+std::string short_date(i64 unix_seconds, i32 utc_offset_minutes) {
+    return lilia::chat::format_local_time(unix_seconds, utc_offset_minutes).substr(5, 5);
+}
+
 } // namespace
 
-std::string render_facts(const std::vector<store::PersonFact> &facts, bool with_ids) {
+std::string render_facts(const std::vector<store::PersonFact> &facts, bool with_ids, std::optional<i32> utc_offset_minutes) {
     std::string out;
     for (const auto &fact : facts) {
         std::string_view text = fact.fact;
@@ -34,6 +38,9 @@ std::string render_facts(const std::vector<store::PersonFact> &facts, bool with_
         if (!out.empty()) out += "；";
         if (with_ids && fact.id > 0) {
             out += std::format("[f{}] ", fact.id);
+        }
+        if (utc_offset_minutes && fact.time > 0) {
+            out += std::format("[{}] ", short_date(fact.time, *utc_offset_minutes));
         }
         out += text;
     }
@@ -48,16 +55,23 @@ Task<bool> Memory::remember(store::PersonFact fact, bool replace) {
     }
     std::erase_if(*existing, [&](const store::PersonFact &known) { return !shares_scope(fact.chat, known.chat); });
     if (std::ranges::any_of(*existing, [&](const store::PersonFact &known) { return known.fact == fact.fact; })) co_return false;
-    std::vector<std::string> known_texts;
-    for (const auto &known : *existing) known_texts.push_back(known.fact);
-    // Without a vector there is no telling a rephrased duplicate apart.
-    const auto alike = co_await retriever.similarities(fact.fact, std::move(known_texts));
-    if (!alike) co_return false;
-    for (usize i = 0; i < existing->size(); ++i) {
-        if ((*alike)[i] < config.duplicate_fact_score) continue;
-        if (!replace) co_return false;
-        log::info("memory: {} replaces \"{}\"", fact.fact, (*existing)[i].fact);
-        std::ignore = store.delete_fact((*existing)[i].id);
+    if (!existing->empty()) {
+        std::vector<std::string> known_texts;
+        known_texts.reserve(existing->size());
+        for (const auto &known : *existing) known_texts.push_back(known.fact);
+        const auto alike = co_await retriever.similarities(fact.fact, std::move(known_texts));
+        if (alike) {
+            for (usize i = 0; i < existing->size(); ++i) {
+                if ((*alike)[i] < config.duplicate_fact_score) continue;
+                if (!replace) co_return false;
+                log::info("memory: {} replaces \"{}\"", fact.fact, (*existing)[i].fact);
+                std::ignore = store.delete_fact((*existing)[i].id);
+            }
+        } else {
+            // Embedding outage: degrade to the exact-match check above rather
+            // than silently discarding what the user just told her.
+            log::warn("memory: embedding unavailable while remembering fact for {}; falling back to exact dedup", fact.person_id);
+        }
     }
     if (auto added = store.add_fact(fact); added.has_error()) {
         log::error("memory: {}", added.error().message());
@@ -80,10 +94,12 @@ usize Memory::visible_fact_count(i64 person_id, const store::ChatKey &chat) {
 }
 
 std::string Memory::active_speaker_briefs(const store::ChatKey &chat, const std::vector<store::StoredMessage> &rows, i64 self_id,
-                                          usize max_speakers, usize facts_per_speaker, usize max_bytes) {
+                                          usize max_speakers, usize facts_per_speaker, usize max_bytes,
+                                          std::map<i64, usize> *shown_counts) {
     std::string out;
+    if (shown_counts) shown_counts->clear();
     std::vector<i64> speakers;
-    if (facts_per_speaker == 0 || max_bytes == 0) return out;
+    if (max_speakers == 0 || facts_per_speaker == 0 || max_bytes == 0) return out;
     for (auto it = rows.rbegin(); it != rows.rend() && speakers.size() < max_speakers; ++it) {
         if (it->from_self || it->sender_id == self_id || lilia::chat::is_notice(*it) || std::ranges::contains(speakers, it->sender_id))
             continue;
@@ -103,15 +119,47 @@ std::string Memory::active_speaker_briefs(const store::ChatKey &chat, const std:
             auto clean_body = std::string(trim(lilia::chat::sanitize_untrusted_text(body, max_bytes)));
             if (clean_body.empty()) continue;
             const std::string_view separator = count == 0 ? "" : "；";
+            const std::string date_prefix = fact.time > 0 ? std::format("[{}] ", short_date(fact.time, utc_offset_minutes)) : std::string();
             const usize remaining = max_bytes - out.size() - line.size() - 1;
-            if (remaining <= separator.size()) break;
-            auto part = bounded_utf8(clean_body, remaining - separator.size());
+            if (remaining <= separator.size() + date_prefix.size()) break;
+            auto part = bounded_utf8(clean_body, remaining - separator.size() - date_prefix.size());
             if (part.empty()) break;
             line += separator;
+            line += date_prefix;
             line += part;
             if (++count >= facts_per_speaker || part.size() < clean_body.size()) break;
         }
-        if (count > 0) out += line + '\n';
+        if (count > 0) {
+            out += line + '\n';
+            if (shown_counts) (*shown_counts)[it->sender_id] = count;
+        }
+    }
+    return out;
+}
+
+std::string Memory::self_briefs(const store::ChatKey &chat, i64 self_id, usize max_facts, usize max_bytes) {
+    std::string out;
+    if (max_facts == 0 || max_bytes == 0) return out;
+    auto known = store.facts(self_id, 0); // newest first
+    if (!known || known->empty()) return out;
+
+    usize count = 0;
+    for (const auto &fact : *known) {
+        if (!visible_in(fact, chat)) continue;
+        auto clean_body = std::string(trim(lilia::chat::sanitize_untrusted_text(fact.fact, max_bytes)));
+        if (clean_body.empty()) continue;
+        std::string prefix = "- ";
+        if (fact.id > 0) prefix += std::format("[f{}] ", fact.id);
+        if (fact.time > 0) prefix += std::format("[{}] ", short_date(fact.time, utc_offset_minutes));
+        if (out.size() >= max_bytes) break;
+        const usize remaining = max_bytes - out.size();
+        if (remaining <= prefix.size() + 1) break;
+        auto part = bounded_utf8(clean_body, remaining - prefix.size() - 1);
+        if (part.empty()) break;
+        out += prefix;
+        out += part;
+        out += '\n';
+        if (++count >= max_facts || part.size() < clean_body.size()) break;
     }
     return out;
 }
@@ -139,10 +187,9 @@ Task<std::string> Memory::self_notes(i64 self_id, store::ChatKey chat, std::stri
     for (const auto i : picked) {
         const auto &fact = (*facts)[i];
         if (fact.id > 0) {
-            notes += std::format("- [f{}] [{}] {}\n", fact.id, lilia::chat::format_local_time(fact.time, utc_offset_minutes).substr(5, 5),
-                                 fact.fact);
+            notes += std::format("- [f{}] [{}] {}\n", fact.id, short_date(fact.time, utc_offset_minutes), fact.fact);
         } else {
-            notes += std::format("- [{}] {}\n", lilia::chat::format_local_time(fact.time, utc_offset_minutes).substr(5, 5), fact.fact);
+            notes += std::format("- [{}] {}\n", short_date(fact.time, utc_offset_minutes), fact.fact);
         }
     }
     co_return notes;
@@ -158,7 +205,7 @@ Task<std::string> Memory::person_notes(i64 person_id, store::ChatKey chat, std::
     const bool with_ids = !context.empty();
     if (facts->size() <= limit || context.empty()) {
         if (facts->size() > limit) facts->resize(limit);
-        co_return render_facts(*facts, with_ids);
+        co_return render_facts(*facts, with_ids, utc_offset_minutes);
     }
 
     const usize newest = std::min<usize>(k_newest_self_facts, limit);
@@ -182,7 +229,7 @@ Task<std::string> Memory::person_notes(i64 person_id, store::ChatKey chat, std::
     std::vector<store::PersonFact> selected;
     selected.reserve(picked.size());
     for (const auto i : picked) selected.push_back((*facts)[i]);
-    co_return render_facts(selected, with_ids);
+    co_return render_facts(selected, with_ids, utc_offset_minutes);
 }
 
 } // namespace lilia::memory

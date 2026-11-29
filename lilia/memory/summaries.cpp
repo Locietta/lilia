@@ -259,10 +259,15 @@ Task<std::optional<RecallCue>> Memory::recall(store::ChatKey chat, std::vector<s
     const auto matches = co_await retriever.search(retrieval::k_recall_task, recent_recall_query(log, self_name, config.recall_messages),
                                                    documents, {.top_k = 1, .min_similarity = config.recall_score, .embed_missing = false});
     if (matches.empty()) co_return std::nullopt;
-    const auto &best = summaries[matches.front().index];
-    log::info("memory: recalled a summary of {}:{} ({:.2f})", chat.type, chat.id, matches.front().similarity.value_or(0));
+    const auto &match = matches.front();
+    const auto &best = summaries[match.index];
+    log::info("memory: recalled a summary of {}:{} ({:.2f})", chat.type, chat.id, match.similarity.value_or(0));
     const auto texts = summary_texts(best);
-    co_return RecallCue{.start_time = best.start_time, .cue = short_cue(texts.size() > 1 ? texts[1] : texts[0])};
+    // Prefer the specific recall cue that won dense matching (texts[1..]); when
+    // the summary body itself won or tied (best_text == 0), still fall back to
+    // the first cue if available since cues are phrased as concise hint labels.
+    const usize cue_index = match.best_text > 0 && match.best_text < texts.size() ? match.best_text : (texts.size() > 1 ? 1 : 0);
+    co_return RecallCue{.start_time = best.start_time, .cue = short_cue(texts[cue_index])};
 }
 
 } // namespace lilia::memory

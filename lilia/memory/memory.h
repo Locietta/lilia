@@ -54,7 +54,10 @@ struct FactRequest {
 };
 
 /// "对芒果过敏；住在杭州": facts about TA, newest first, joined.
-std::string render_facts(const std::vector<store::PersonFact> &facts, bool with_ids = false);
+/// When `utc_offset_minutes` is given, facts with `time > 0` get a "[MM-DD] "
+/// prefix in that offset.
+std::string render_facts(const std::vector<store::PersonFact> &facts, bool with_ids = false,
+                         std::optional<i32> utc_offset_minutes = std::nullopt);
 
 // Window summaries preserve departing context; legacy rolling summaries remain searchable.
 
@@ -67,7 +70,7 @@ struct SummaryResult {
     std::vector<std::string> cues;
 };
 
-/// A recalled summary's start time and its first cue (at most 20 code points).
+/// A recalled summary's start time and its matched cue (at most 20 code points).
 struct RecallCue {
     i64 start_time = 0;
     std::string cue;
@@ -122,9 +125,16 @@ struct Memory {
 
     /// Concise visible facts for the newest distinct speakers in `rows`
     /// (excluding `self_id` and notices), bounded by speaker count, facts per
-    /// speaker and total UTF-8 bytes; empty when none.
+    /// speaker and total UTF-8 bytes; empty when none. When `shown_counts` is
+    /// given, records how many facts were actually rendered for each speaker.
     std::string active_speaker_briefs(const store::ChatKey &chat, const std::vector<store::StoredMessage> &rows, i64 self_id,
-                                      usize max_speakers = 4, usize facts_per_speaker = 2, usize max_bytes = 600);
+                                      usize max_speakers = 4, usize facts_per_speaker = 2, usize max_bytes = 600,
+                                      std::map<i64, usize> *shown_counts = nullptr);
+
+    /// Concise recent visible facts about herself (stored under `self_id`)
+    /// without retrieval, bounded by fact count and total UTF-8 bytes; each
+    /// line carries `[f<id>]` and `[MM-DD]` when present; empty when none.
+    std::string self_briefs(const store::ChatKey &chat, i64 self_id, usize max_facts = 3, usize max_bytes = 240);
 
     /// What she has said about herself (facts stored under `self_id`) that can
     /// be shown in `chat` (private-chat facts stay in their own private chat) and

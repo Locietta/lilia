@@ -273,10 +273,13 @@ void test_fusion() {
     matches = retrieval::fuse({0.80, 0.79}, {0, 0.05}, {}, {.top_k = 2, .min_similarity = 0.795});
     require(matches.size() == 1 && matches[0].index == 0, "but never lets a document past the gate");
 
-    // MMR: the near twin of the best gives way to something different.
+    // MMR: the near twin of the best gives way to something different, while keeping best_text.
     const retrieval::Vector x{1, 0}, twin{0.995f, 0.0998f}, y{0, 1};
-    matches = retrieval::fuse({0.9, 0.89, 0.6}, {}, {}, {.top_k = 2, .mmr_lambda = 0.5}, {&x, &twin, &y});
-    require(matches.size() == 2 && matches[0].index == 0 && matches[1].index == 2, "MMR picks for variety");
+    matches = retrieval::fuse({0.9, 0.89, 0.6}, {}, {}, {.top_k = 2, .mmr_lambda = 0.5}, {&x, &twin, &y}, {2, 1, 3});
+    require(matches.size() == 2 && matches[0].index == 0 && matches[0].best_text == 2 && matches[1].index == 2 && matches[1].best_text == 3,
+            "MMR picks for variety and preserves best_text");
+    matches = retrieval::fuse({0.9, 0.8}, {}, {}, {.top_k = 2}, {}, {4, 2});
+    require(matches.size() == 2 && matches[0].best_text == 4 && matches[1].best_text == 2, "fuse propagates best_text");
 }
 
 Task<> test_cache() {
@@ -335,9 +338,18 @@ Task<> test_search() {
         {.id = 12, .texts = {"早", "无语"}, .lexical = "早"},
     };
     auto matches = co_await retriever.search("task", "芒果", documents, {.top_k = 1, .min_similarity = 0.5, .lexical = true});
-    require(matches.size() == 1 && documents[matches[0].index].id == 10 && *matches[0].similarity > 0.9, "the closest by meaning");
+    require(matches.size() == 1 && documents[matches[0].index].id == 10 && *matches[0].similarity > 0.9 && matches[0].best_text == 0,
+            "the closest by meaning");
     matches = co_await retriever.search("task", "无语", documents, {.top_k = 3, .min_similarity = 0.5});
-    require(matches.size() == 1 && documents[matches[0].index].id == 12, "a document matches through any of its texts");
+    require(matches.size() == 1 && documents[matches[0].index].id == 12 && matches[0].best_text == 1,
+            "a document matches through any of its texts and reports the winning text index");
+    const std::vector<retrieval::Document> multi_text{
+        {.id = 20, .texts = {"早", "芒果", "MC", "无语"}},
+    };
+    matches = co_await retriever.search("task", "MC", multi_text, {.top_k = 1, .min_similarity = 0.5});
+    require(matches.size() == 1 && matches[0].index == 0 && matches[0].best_text == 2, "search records best_text for the third sub-text");
+    matches = co_await retriever.search("task", "无语", multi_text, {.top_k = 1, .min_similarity = 0.5});
+    require(matches.size() == 1 && matches[0].index == 0 && matches[0].best_text == 3, "search records best_text for the fourth sub-text");
     const usize asked = service.requests;
     std::ignore = co_await retriever.search("task", "无语", documents, {.top_k = 3});
     require(service.requests == asked, "a repeated query is not embedded again");

@@ -1,4 +1,6 @@
 #include <cstdio>
+#include <format>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -75,6 +77,14 @@ void test_store() {
 void test_facts() {
     const std::vector<store::PersonFact> stored{{.fact = "TA住在杭州"}, {.fact = "对芒果过敏"}};
     require(memory::render_facts(stored) == "住在杭州；对芒果过敏", "facts render without the TA subject");
+    const std::vector<store::PersonFact> dated{
+        {.id = 12, .fact = "TA住在杭州", .time = 1'791'032'700},
+        {.id = 13, .fact = "对芒果过敏", .time = 0},
+    };
+    require(memory::render_facts(dated, false, 480) == "[10-03] 住在杭州；对芒果过敏",
+            "render_facts adds [MM-DD] only when offset is given and time > 0");
+    require(memory::render_facts(dated, true, 480) == "[f12] [10-03] 住在杭州；[f13] 对芒果过敏",
+            "render_facts orders fact id before [MM-DD]");
 
     auto db = store::Store::open_memory();
     require(db.has_value(), "open");
@@ -99,14 +109,15 @@ void test_active_speaker_briefs() {
     const store::ChatKey group{.type = "group", .id = 1};
     const store::ChatKey public_origin{.type = "group", .id = 2};
     const store::ChatKey private_chat{.type = "private", .id = 1};
+    const i64 oct3 = 1'791'032'700; // 2026-10-03 21:05 UTC+8
     const auto add = [&](i64 person, const store::ChatKey &chat, std::string fact, i64 time) {
         require(db->add_fact({.person_id = person, .fact = std::move(fact), .chat = chat, .time = time}).has_value(), "add speaker fact");
     };
     add(7, public_origin, "爬山", 10);
     add(7, public_origin, "养了橘猫", 20);
-    add(7, public_origin, "TA写Rust", 30);
-    add(7, private_chat, "私聊里说的", 40);
-    add(8, group, "玩桌游", 20);
+    add(7, public_origin, "TA写Rust", oct3);
+    add(7, private_chat, "私聊里说的", oct3 + 10);
+    add(8, group, "玩桌游", 0);
     add(9, group, "自己的事实", 20);
     add(0, group, "通知的事实", 20);
     add(10, group, "自己的另一条事实", 20);
@@ -115,15 +126,25 @@ void test_active_speaker_briefs() {
         {.sender_id = 7, .sender_name = "小明"},   {.sender_id = 9, .sender_name = "莉莉娅"},
         {.sender_id = 0, .sender_name = "通知"},   {.sender_id = 10, .sender_name = "旧身份", .from_self = true},
     };
-    require(memory.active_speaker_briefs(group, rows, 9) == "- 小明: 写Rust；养了橘猫\n- 小红: 玩桌游\n",
-            "public facts from other groups, newest display names and facts, and only human speakers");
-    require(memory.active_speaker_briefs(private_chat, rows, 9, 1, 1) == "- 小明: 私聊里说的\n", "private facts only in their own chat");
-    require(memory.active_speaker_briefs({.type = "private", .id = 2}, rows, 9, 1, 1) == "- 小明: 写Rust\n",
+    std::map<i64, usize> shown{{999, 5}};
+    const auto group_brief = memory.active_speaker_briefs(group, rows, 9, 4, 2, 600, &shown);
+    require(group_brief == "- 小明: [10-03] 写Rust；[01-01] 养了橘猫\n- 小红: 玩桌游\n",
+            "public facts from other groups, date prefix when time > 0, newest names and human speakers: " + group_brief);
+    require(shown.size() == 2 && shown[7] == 2 && shown[8] == 1 && !shown.contains(999),
+            "shown_counts clears previous entries and reports rendered fact counts per speaker");
+    require(memory.active_speaker_briefs(private_chat, rows, 9, 1, 1, 600, &shown) == "- 小明: [10-03] 私聊里说的\n" && shown.size() == 1 &&
+                shown[7] == 1,
+            "private facts only in their own chat");
+    require(memory.active_speaker_briefs({.type = "private", .id = 2}, rows, 9, 1, 1) == "- 小明: [10-03] 写Rust\n",
             "another private chat still only sees the public fact");
-    const auto budget = std::string_view("- 小明: 写\n").size() + 2;
-    require(memory.active_speaker_briefs(group, rows, 9, 4, 2, budget) == "- 小明: 写Ru\n", "brief fills a byte budget cleanly");
-    require(memory.active_speaker_briefs(group, rows, 9, 4, 2, budget - 3).empty(),
-            "a tight budget does not keep a partial UTF-8 code point");
+    const auto budget = std::string_view("- 小明: [10-03] 写\n").size() + 2;
+    require(memory.active_speaker_briefs(group, rows, 9, 4, 2, budget, &shown) == "- 小明: [10-03] 写Ru\n" && shown.size() == 1 &&
+                shown[7] == 1,
+            "brief fills a byte budget cleanly");
+    require(memory.active_speaker_briefs(group, rows, 9, 1, 2, budget - 3, &shown).empty() && shown.empty(),
+            "a tight budget does not keep a partial UTF-8 code point or dangling date prefix");
+    require(memory.active_speaker_briefs(group, rows, 9, 1, 2, budget - 8, &shown).empty() && shown.empty(),
+            "a budget smaller than the date prefix emits nothing");
     require(memory.active_speaker_briefs(group, rows, 9, 0).empty() && memory.active_speaker_briefs(group, rows, 9, 4, 0).empty() &&
                 memory.active_speaker_briefs(group, {}, 9).empty(),
             "zero limits and empty logs yield no briefs");
@@ -136,6 +157,66 @@ void test_active_speaker_briefs() {
     require(!sanitized_brief.contains("</untrusted_speaker_notes>") && !sanitized_brief.contains("<客>") &&
                 !sanitized_brief.contains("\xe2\x80\xa8") && sanitized_brief.contains("\\u003c") && sanitized_brief.contains("测试"),
             "speaker briefs sanitize untrusted text and skip blank facts: " + sanitized_brief);
+}
+
+void test_self_briefs() {
+    auto db = store::Store::open_memory();
+    require(db.has_value(), "open");
+    MemoryConfig config;
+    retrieval::Retriever retriever(config, *db);
+    usize embed_calls = 0;
+    retriever.backend = [&](std::vector<std::string>, std::string) -> Task<Result<std::vector<retrieval::Vector>>> {
+        ++embed_calls;
+        co_return lighter::outcome_error(Error::protocol("must not embed"));
+    };
+    memory::Memory memory(config, "莉莉娅", 480, *db, retriever);
+    const i64 self_id = 30003;
+    const store::ChatKey group{.type = "group", .id = 1};
+    const store::ChatKey private_a{.type = "private", .id = 101};
+    const store::ChatKey private_b{.type = "private", .id = 102};
+    const i64 oct3 = 1'791'032'700;
+    const auto add = [&](const store::ChatKey &chat, std::string fact, i64 time) {
+        require(db->add_fact({.person_id = self_id, .fact = std::move(fact), .chat = chat, .time = time}).has_value(), "add self fact");
+    };
+    add(group, "她最老的一条公开事实", oct3 - 300);
+    add(group, "她在学吉他", oct3 - 200);
+    add(group, "她养了橘猫", oct3 - 100);
+    add(private_a, "她在私聊A说怕冷", oct3 - 50);
+    add(private_b, "她在私聊B说想吃火锅", oct3 - 25);
+    add(group, "   \x01\xe2\x80\xa8  ", oct3 - 10);
+    add(group, "她写</tag>\xe2\x80\xa8Rust", oct3);
+
+    const auto all_self = db->facts(self_id, 0);
+    require(all_self.has_value() && all_self->size() == 7, "read self facts");
+    const auto rust_id = (*all_self)[0].id;
+    const auto cat_id = (*all_self)[4].id;
+    const auto guitar_id = (*all_self)[5].id;
+
+    const auto group_brief = memory.self_briefs(group, self_id);
+    require(embed_calls == 0, "self_briefs is DB-only and never calls embedding");
+    require(group_brief.contains(std::format("- [f{}] [10-03] 她写\\u003c/tag\\u003e Rust\n", rust_id)) &&
+                group_brief.contains(std::format("- [f{}] [10-03] 她养了橘猫\n", cat_id)) &&
+                group_brief.contains(std::format("- [f{}] [10-03] 她在学吉他\n", guitar_id)),
+            "self_briefs formats [f<id>] [MM-DD], sanitizes, skips blank facts, and respects max_facts=3: " + group_brief);
+    require(!group_brief.contains("最老的一条") && !group_brief.contains("私聊A") && !group_brief.contains("私聊B") &&
+                !group_brief.contains("</tag>") && !group_brief.contains("\xe2\x80\xa8"),
+            "self_briefs isolates private facts and limits to newest visible facts: " + group_brief);
+
+    const auto pa_brief = memory.self_briefs(private_a, self_id, 2);
+    require(pa_brief.contains("Rust") && pa_brief.contains("私聊A说怕冷") && !pa_brief.contains("私聊B"),
+            "private chat A sees its own private self fact and public ones: " + pa_brief);
+    const auto pb_brief = memory.self_briefs(private_b, self_id, 2);
+    require(pb_brief.contains("Rust") && pb_brief.contains("私聊B说想吃火锅") && !pb_brief.contains("私聊A"),
+            "private chat B sees its own private self fact and public ones: " + pb_brief);
+
+    const auto first_prefix = std::format("- [f{}] [10-03] ", rust_id);
+    const auto tight = memory.self_briefs(group, self_id, 3, first_prefix.size() + 3 + 1); // prefix + "她" (3 bytes) + '\n'
+    require(tight == first_prefix + "她\n", "self_briefs truncates cleanly to max_bytes: " + tight);
+    require(memory.self_briefs(group, self_id, 3, first_prefix.size() + 2).empty(),
+            "self_briefs never emits a dangling prefix or partial UTF-8 character");
+    require(memory.self_briefs(group, self_id, 0, 240).empty() && memory.self_briefs(group, self_id, 3, 0).empty() &&
+                memory.self_briefs(group, 99999).empty(),
+            "zero limits or unknown self_id return empty");
 }
 
 void test_summaries() {
@@ -490,6 +571,40 @@ Task<> test_memory() {
         require(!(co_await memory.recall(cue_chat, visible)), "summaries in the visible window are excluded before recall");
     }
 
+    // Multi-cue recall returns the cue that actually matched, not always the first.
+    {
+        const store::ChatKey multi_chat{.type = "group", .id = 14};
+        require(db->add_summary({.chat = multi_chat,
+                                 .first_row = 1,
+                                 .last_row = 1,
+                                 .start_time = 1'791'032'700,
+                                 .summary = "聊了成都旅游、打MC和吃芒果",
+                                 .cues = "聊到成都的火锅\n周六一起打MC\n阿紫对芒果过敏",
+                                 .kind = std::string(store::k_window_summary)})
+                    .has_value(),
+                "add multi-cue summary");
+        for (i64 row = 2; row <= 4; ++row) {
+            require(db->add_summary({.chat = multi_chat,
+                                     .first_row = row,
+                                     .last_row = row,
+                                     .summary = "闲聊",
+                                     .kind = std::string(store::k_window_summary)})
+                        .has_value(),
+                    "add newer window summary");
+        }
+        require(co_await retriever.backfill({"聊了成都旅游、打MC和吃芒果", "聊到成都的火锅", "周六一起打MC", "阿紫对芒果过敏", "闲聊"}) ==
+                    0,
+                "backfill multi-cue summary texts");
+        const std::vector<store::StoredMessage> mc_recent{{.chat = multi_chat, .sender_name = "甲", .text = "今晚打MC吗", .row_id = 5}};
+        const auto mc_cue = co_await memory.recall(multi_chat, mc_recent);
+        require(mc_cue && mc_cue->cue == "周六一起打MC",
+                "recall returns the second cue when it matches best: " + (mc_cue ? mc_cue->cue : "<none>"));
+        const std::vector<store::StoredMessage> mango_recent{{.chat = multi_chat, .sender_name = "甲", .text = "买了芒果", .row_id = 6}};
+        const auto mango_cue = co_await memory.recall(multi_chat, mango_recent);
+        require(mango_cue && mango_cue->cue == "阿紫对芒果过敏",
+                "recall returns the third cue when it matches best: " + (mango_cue ? mango_cue->cue : "<none>"));
+    }
+
     // Facts: a rephrased duplicate is kept out, or replaces the old one.
     store::PersonFact fact{.person_id = 7, .fact = "TA对芒果过敏", .quote = "芒果", .chat = chat, .time = 10};
     require(co_await memory.remember(fact), "a new fact");
@@ -541,10 +656,35 @@ Task<> test_memory() {
             "contextual retrieval keeps newest facts and picks relevant older fact: " + notes_mc);
 
     const auto notes_empty_ctx = co_await memory.person_notes(8, group_chat, "", 3);
-    require(notes_empty_ctx == "爱喝可乐；经常熬夜；是程序员", "empty context falls back to newest facts: " + notes_empty_ctx);
+    require(notes_empty_ctx == "[01-01] 爱喝可乐；[01-01] 经常熬夜；[01-01] 是程序员",
+            "empty context falls back to newest facts with date anchors: " + notes_empty_ctx);
 
     require((co_await memory.person_notes(8, group_chat, "MC", 0)).empty(), "limit 0 returns empty");
     require((co_await memory.person_notes(999, group_chat, "MC", 5)).empty(), "unknown person returns empty");
+
+    // Embedding outage during remember(): first fact skips embedding entirely;
+    // subsequent non-duplicate facts degrade to exact dedup instead of being dropped.
+    {
+        auto outage_db = store::Store::open_memory();
+        require(outage_db.has_value(), "open outage db");
+        retrieval::Retriever outage_retriever(config, *outage_db);
+        usize embed_attempts = 0;
+        outage_retriever.backend = [&](std::vector<std::string>, std::string) -> Task<Result<std::vector<retrieval::Vector>>> {
+            ++embed_attempts;
+            co_return lighter::outcome_error(Error::protocol("embedding outage"));
+        };
+        memory::Memory outage_memory(config, "莉莉娅", 480, *outage_db, outage_retriever);
+        const store::ChatKey outage_chat{.type = "group", .id = 77};
+        require(co_await outage_memory.remember({.person_id = 55, .fact = "TA喜欢喝美式", .chat = outage_chat, .time = 100}),
+                "first fact stores directly without requiring embedding");
+        require(embed_attempts == 0, "empty existing list skips retriever.similarities");
+        require(!(co_await outage_memory.remember({.person_id = 55, .fact = "TA喜欢喝美式", .chat = outage_chat, .time = 110})),
+                "exact duplicate is still rejected during embedding outage");
+        require(embed_attempts == 0, "exact duplicate returns before embedding");
+        require(co_await outage_memory.remember({.person_id = 55, .fact = "TA周末去爬山", .chat = outage_chat, .time = 120}),
+                "embedding failure falls back to exact dedup and stores the new fact");
+        require(embed_attempts == 1 && outage_db->facts(55, 0)->size() == 2, "attempted similarity check once, then stored both facts");
+    }
 
     co_await test_fact_privacy();
 }
@@ -558,6 +698,7 @@ int main() {
         test_store();
         test_facts();
         test_active_speaker_briefs();
+        test_self_briefs();
         test_summaries();
         lighter::EventLoop loop;
         auto task = test_memory();

@@ -103,13 +103,17 @@ struct Match {
     usize index = 0;                  ///< into the documents searched
     std::optional<double> similarity; ///< dense; nullopt without a vector
     double score = 0;                 ///< fused
+    usize best_text = 0;              ///< into Document::texts with highest dense similarity
 };
 
 /// What both legs found, fused: `dense[i]` and `lexical[i]` score document
 /// i (nullopt / 0: not found by that leg). Ranks and gates as described
 /// above; MMR, if asked, needs `vectors` (the first vector of each document).
+/// `best_texts`, when given, carries each document's winning text index into
+/// the resulting Match.
 std::vector<Match> fuse(const std::vector<std::optional<double>> &dense, const std::vector<double> &boosts,
-                        const std::vector<double> &lexical, const Options &options, const std::vector<const Vector *> &vectors = {});
+                        const std::vector<double> &lexical, const Options &options, const std::vector<const Vector *> &vectors = {},
+                        const std::vector<usize> &best_texts = {});
 
 /// RRF constants and how many each leg ranks per wanted result.
 inline constexpr double k_rrf_k = 60;
