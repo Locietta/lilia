@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <chrono>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <utility>
+#include <variant>
 
 #include <glaze/json.hpp>
 
@@ -174,6 +176,7 @@ Task<> catch_up(Responder *r, i64 group, i64 since) {
         ++added;
         const auto reason = classify(message, r->self.user_id, replies_to_self, r->config.chat);
         auto &state = r->chats[chat];
+        if (state.sender_names && !stored.sender_name.empty()) state.sender_names->insert(stored.sender_name);
         if ((reason == TriggerReason::MENTION || reason == TriggerReason::REPLY) && r->now() - message.time <= k_late_answer_seconds &&
             !muted(r, chat)) {
             state.flow.addressed = message.message_id;
@@ -255,39 +258,246 @@ void Responder::attach(std::shared_ptr<onebot::Session> live, onebot::LoginInfo 
     if (!std::exchange(reminders_watched, true)) spawn(watch_reminders(this));
 }
 
-std::vector<store::StoredMessage> Responder::log_window(const store::ChatKey &chat) {
-    auto &state = chats[chat];
-    const auto &settings = config.chat;
-    constexpr usize k_row_overhead_bytes = 24;
-    const auto size = [](const store::StoredMessage &message) {
-        return message.text.size() + message.sender_name.size() + k_row_overhead_bytes;
-    };
-    // Count only other speakers toward context_messages; all rows cost bytes.
-    const auto newest = [&]() -> std::vector<store::StoredMessage> {
-        auto recent = store.recent_messages(chat, settings.context_messages, true);
-        if (!recent.has_value()) {
-            log::error("cannot read chat log: {}", recent.error().message());
-            return {};
+namespace {
+
+constexpr usize k_row_overhead_bytes = 24;
+constexpr usize k_record_image_bytes = 2'000;
+
+usize row_size(const store::StoredMessage &message) { return message.text.size() + message.sender_name.size() + k_row_overhead_bytes; }
+
+usize json_approx_bytes(const glz::generic &value) {
+    if (value.is_string()) return value.get_string().size() + 2;
+    if (value.is_array()) {
+        usize sum = 2;
+        for (const auto &item : value.get_array()) sum += json_approx_bytes(item) + 1;
+        return sum;
+    }
+    if (value.is_object()) {
+        usize sum = 2;
+        for (const auto &[k, v] : value.get_object()) sum += k.size() + 4 + json_approx_bytes(v);
+        return sum;
+    }
+    return 8;
+}
+
+struct RecordsWeight {
+    usize bytes = 0;
+    usize images = 0;
+    usize effective_bytes() const noexcept { return bytes + images * k_record_image_bytes; }
+};
+
+RecordsWeight records_weight(const std::deque<TurnRecord> &records) {
+    RecordsWeight w;
+    for (const auto &record : records) {
+        for (const auto &item : record.output) {
+            if (const auto *msg = std::get_if<provider::AssistantMessageItem>(&item)) {
+                for (const auto &part : msg->parts) w.bytes += part.text.size();
+            } else if (const auto *call = std::get_if<provider::ToolCallItem>(&item)) {
+                w.bytes += call->call.name.size() + call->call.id.size() + json_approx_bytes(call->call.input);
+            }
+            // Deliberately exclude ProviderOpaqueItem::payload so encrypted Gemini
+            // thoughtSignature blobs do not trigger premature cache resets.
         }
-        usize bytes = 0;
-        usize kept = 0;
-        for (auto it = recent->rbegin(); it != recent->rend(); ++it, ++kept) {
-            if (kept > 0 && bytes + size(*it) > settings.context_bytes) break;
-            bytes += size(*it);
+        for (const auto &outcome : record.outcomes) {
+            w.bytes += outcome.receipt.size() + outcome.payload.size();
         }
-        recent->erase(recent->begin(), recent->end() - static_cast<std::ptrdiff_t>(kept));
-        return *std::move(recent);
-    };
-    const bool summarizing = memory && memory->summarizer;
-    const auto move_anchor = [&](i64 anchor) {
+        for (const auto &part : record.extra) {
+            if (const auto *text = std::get_if<provider::TextPart>(&part)) {
+                w.bytes += text->text.size();
+            } else if (std::holds_alternative<provider::ImagePart>(part)) {
+                ++w.images;
+            }
+        }
+    }
+    return w;
+}
+
+/// Newest `max_messages` human rows within `max_bytes` (all rows cost bytes).
+std::vector<store::StoredMessage> newest_window_rows(Responder *r, const store::ChatKey &chat, usize max_messages, usize max_bytes) {
+    auto recent = r->store.recent_messages(chat, max_messages, true);
+    if (!recent.has_value()) {
+        log::error("cannot read chat log: {}", recent.error().message());
+        return {};
+    }
+    usize bytes = 0;
+    usize kept = 0;
+    for (auto it = recent->rbegin(); it != recent->rend(); ++it, ++kept) {
+        if (kept > 0 && bytes + row_size(*it) > max_bytes) break;
+        bytes += row_size(*it);
+    }
+    recent->erase(recent->begin(), recent->end() - static_cast<std::ptrdiff_t>(kept));
+    return *std::move(recent);
+}
+
+void apply_move_anchor(Responder::ChatState &state, const ChatConfig &settings, i64 anchor, u64 active_cycle) {
+    if (active_cycle == 0) {
         // The model's rounds about lines no longer shown go with them; older
         // turns are removed with their complete call/result pairs.
         trim_records(state.records, anchor, k_kept_turns);
-        state.log_anchor = anchor;
-        state.pending_anchor.reset();
-        state.window_earlier.reset();
-        state.image_anchor_row.reset();
+        auto weight = records_weight(state.records);
+        const bool over_images = settings.context_images > 0 && weight.images > settings.context_images;
+        if (weight.effective_bytes() > settings.context_bytes || over_images) {
+            // Strip heavy extra image attachments first; if 1 retained turn still exceeds
+            // the 1x budget, clear records so subsequent turns never enter a trim loop.
+            for (auto &record : state.records) {
+                if (std::ranges::any_of(record.extra, [](const auto &p) { return std::holds_alternative<provider::ImagePart>(p); })) {
+                    record.extra.clear();
+                }
+            }
+            weight = records_weight(state.records);
+            if (weight.effective_bytes() > settings.context_bytes) state.records.clear();
+        }
+    } else {
+        // Mid-turn: never drop the running turn's records (they carry tool results for the next round).
+        std::erase_if(state.records, [&](const TurnRecord &record) { return record.cycle != active_cycle && record.after_row <= anchor; });
+        std::set<u64> past_cycles;
+        for (const auto &record : state.records) {
+            if (record.cycle != active_cycle) past_cycles.insert(record.cycle);
+        }
+        while (past_cycles.size() > k_kept_turns) past_cycles.erase(past_cycles.begin());
+        std::erase_if(state.records,
+                      [&](const TurnRecord &record) { return record.cycle != active_cycle && !past_cycles.contains(record.cycle); });
+    }
+    state.log_anchor = anchor;
+    state.pending_anchor.reset();
+    state.window_earlier.reset();
+    state.image_anchor_row.reset();
+    state.frozen_rows.clear();
+}
+
+} // namespace
+
+namespace detail {
+
+bool sync_window_images(Responder *r, const store::ChatKey &chat, std::vector<store::StoredMessage> &rows) {
+    const auto &settings = r->config.chat;
+    if (settings.context_images == 0 || rows.empty()) return false;
+    auto &state = r->chats[chat];
+    if (!state.image_anchor_row) return false;
+
+    std::vector<i64> unfrozen_ids;
+    for (const auto &row : rows) {
+        if (row.row_id > *state.image_anchor_row && !state.frozen_rows.contains(row.row_id)) {
+            unfrozen_ids.push_back(row.message_id);
+        }
+    }
+    std::map<i64, std::vector<store::MediaRecord>> unfrozen_media;
+    if (!unfrozen_ids.empty()) {
+        if (auto res = r->store.messages_media(chat, unfrozen_ids); res.has_value()) unfrozen_media = *std::move(res);
+    }
+    const auto row_images = [&](const store::StoredMessage &row) -> usize {
+        if (const auto frozen = state.frozen_rows.find(row.row_id); frozen != state.frozen_rows.end()) {
+            return frozen->second.media.size();
+        }
+        const auto it = unfrozen_media.find(row.message_id);
+        if (it == unfrozen_media.end()) return 0;
+        usize count = 0;
+        for (const auto &record : it->second) {
+            if (is_shown_chat_media(record)) ++count;
+        }
+        return count;
     };
+    usize shown = 0;
+    for (const auto &row : rows) {
+        if (row.row_id > *state.image_anchor_row) shown += row_images(row);
+    }
+    if (shown <= 2 * settings.context_images) return false;
+
+    usize msg_bytes = 0;
+    for (const auto &row : rows) msg_bytes += row_size(row);
+    const auto others = static_cast<usize>(std::ranges::count(rows, false, &store::StoredMessage::from_self));
+    const bool past_sync_threshold = others * 10 >= 13 * settings.context_messages || msg_bytes * 10 >= 13 * settings.context_bytes;
+    if (!past_sync_threshold) return false;
+
+    const auto kept = newest_window_rows(r, chat, settings.context_messages, settings.context_bytes);
+    if (kept.empty()) return false;
+    const i64 next_anchor = kept.front().row_id - 1;
+    if (state.log_anchor && next_anchor <= *state.log_anchor) return false;
+
+    const bool summarizing = r->memory && r->memory->summarizer;
+    if (summarizing) {
+        if (!state.pending_anchor) {
+            state.pending_anchor = next_anchor;
+            r->spawn(r->memory->summarize_window(chat, *state.pending_anchor, 2 * settings.context_messages,
+                                                 render_rounds(state.records, *state.pending_anchor)));
+        }
+        const auto through = r->store.last_summary_row(chat, store::k_window_summary);
+        const bool written = through.has_value() && *through >= *state.pending_anchor;
+        const usize image_grace = std::max<usize>(2 * settings.context_images + 1, 5 * settings.context_images / 2);
+        if (!written && shown <= image_grace) return false;
+        apply_move_anchor(state, settings, *state.pending_anchor, 0);
+        const usize most_bytes = 5 * settings.context_bytes / 2;
+        if (auto reloaded = r->store.messages_after(chat, *state.log_anchor, most_bytes / k_row_overhead_bytes + 1);
+            reloaded.has_value() && !reloaded->empty()) {
+            rows = *std::move(reloaded);
+            return true;
+        }
+    } else {
+        apply_move_anchor(state, settings, next_anchor, 0);
+        if (r->memory) r->spawn(r->memory->summarize_window(chat, *state.log_anchor, 2 * settings.context_messages));
+        rows = kept;
+        return true;
+    }
+    return false;
+}
+
+void force_trim_context(Responder *r, const store::ChatKey &chat, u64 cycle, std::vector<store::StoredMessage> &rows) {
+    auto &state = r->chats[chat];
+    const auto &settings = r->config.chat;
+
+    const usize target_messages = std::max<usize>(1, settings.context_messages / 2);
+    const usize target_bytes = std::max<usize>(1, settings.context_bytes / 2);
+    auto kept = newest_window_rows(r, chat, target_messages, target_bytes);
+    if (kept.empty() && !rows.empty()) kept.push_back(rows.back());
+    if (!kept.empty()) {
+        const i64 next_anchor = kept.front().row_id - 1;
+        const bool anchor_moves = !state.log_anchor || next_anchor > *state.log_anchor;
+        if (anchor_moves && r->memory && r->memory->summarizer) {
+            r->spawn(
+                r->memory->summarize_window(chat, next_anchor, 2 * settings.context_messages, render_rounds(state.records, next_anchor)));
+        }
+        state.log_anchor = next_anchor;
+        rows = std::move(kept);
+    }
+
+    state.pending_anchor.reset();
+    state.window_earlier.reset();
+    state.frozen_rows.clear();
+    if (!rows.empty()) {
+        std::erase_if(state.edges, [&](const auto &entry) { return entry.first < rows.front().row_id; });
+        state.image_anchor_row = rows.back().row_id;
+    } else {
+        state.image_anchor_row.reset();
+    }
+
+    constexpr usize k_recovery_max_current_records = 2;
+    constexpr usize k_recovery_outcome_bytes = 2'048;
+    constexpr std::string_view k_truncated_suffix = "…";
+    std::erase_if(state.records, [&](const TurnRecord &record) { return cycle == 0 || record.cycle != cycle; });
+    while (state.records.size() > k_recovery_max_current_records) state.records.pop_front();
+    for (auto &record : state.records) {
+        record.extra.clear();
+        for (auto &outcome : record.outcomes) {
+            if (outcome.receipt.size() > k_recovery_outcome_bytes) {
+                outcome.receipt =
+                    bounded_utf8(outcome.receipt, k_recovery_outcome_bytes - k_truncated_suffix.size()) + std::string(k_truncated_suffix);
+            }
+            if (outcome.payload.size() > k_recovery_outcome_bytes) {
+                outcome.payload =
+                    bounded_utf8(outcome.payload, k_recovery_outcome_bytes - k_truncated_suffix.size()) + std::string(k_truncated_suffix);
+                outcome.payload_truncated = true;
+            }
+        }
+    }
+}
+
+} // namespace detail
+
+std::vector<store::StoredMessage> Responder::log_window(const store::ChatKey &chat, u64 active_cycle) {
+    auto &state = chats[chat];
+    const auto &settings = config.chat;
+    const auto newest = [&] { return newest_window_rows(this, chat, settings.context_messages, settings.context_bytes); };
+    const bool summarizing = memory && memory->summarizer;
     if (state.log_anchor) {
         // While the lines the window would drop are being summarised, it keeps
         // showing them, up to this far: they are never neither shown nor summarised.
@@ -296,23 +506,65 @@ std::vector<store::StoredMessage> Responder::log_window(const store::ChatKey &ch
         // Each row costs at least the overhead; one extra detects byte overflow
         // without putting a raw-row cap on the number of human messages.
         if (auto window = store.messages_after(chat, *state.log_anchor, most_bytes / k_row_overhead_bytes + 1); window.has_value()) {
-            usize bytes = 0;
-            for (const auto &message : *window) bytes += size(message);
+            // Finalize a pending anchor move (including one armed by synchronized image overflow)
+            // as soon as its window summary has landed.
+            if (summarizing && state.pending_anchor) {
+                const auto through = store.last_summary_row(chat, store::k_window_summary);
+                if (through.has_value() && *through >= *state.pending_anchor) {
+                    apply_move_anchor(state, settings, *state.pending_anchor, active_cycle);
+                    if (auto shown = store.messages_after(chat, *state.log_anchor, most_bytes / k_row_overhead_bytes + 1);
+                        shown.has_value() && !shown->empty()) {
+                        return *std::move(shown);
+                    }
+                }
+            }
+            usize msg_bytes = 0;
+            for (const auto &message : *window) msg_bytes += row_size(message);
             const auto others = static_cast<usize>(std::ranges::count(*window, false, &store::StoredMessage::from_self));
-            if (others <= 2 * settings.context_messages && bytes <= 2 * settings.context_bytes) return *std::move(window);
+            const auto rec = active_cycle == 0 ? records_weight(state.records) : RecordsWeight{};
+            const usize total_bytes = msg_bytes + rec.effective_bytes();
+            const bool msg_over_2x = others > 2 * settings.context_messages || msg_bytes > 2 * settings.context_bytes;
+            const bool rec_over_2x = active_cycle == 0 && (total_bytes > 2 * settings.context_bytes ||
+                                                           (settings.context_images > 0 && rec.images > 2 * settings.context_images));
+            if (!msg_over_2x && !rec_over_2x) return *std::move(window);
+
+            const auto can_shrink_records = [&] {
+                if (state.records.empty()) return false;
+                std::set<u64> cycles;
+                for (const auto &record : state.records) cycles.insert(record.cycle);
+                if (cycles.size() > k_kept_turns) return true;
+                if (rec.effective_bytes() > settings.context_bytes) return true;
+                return settings.context_images > 0 && rec.images > settings.context_images;
+            };
+
+            if (!msg_over_2x) {
+                const auto kept = newest();
+                const i64 next_anchor = kept.empty() ? *state.log_anchor : kept.front().row_id - 1;
+                if (next_anchor <= *state.log_anchor) {
+                    if (!can_shrink_records()) return *std::move(window);
+                    apply_move_anchor(state, settings, *state.log_anchor, active_cycle);
+                    return *std::move(window);
+                }
+            }
+
             if (summarizing) {
                 if (!state.pending_anchor) {
                     const auto kept = newest();
                     if (kept.empty()) return *std::move(window);
                     state.pending_anchor = kept.front().row_id - 1;
-                    spawn(memory->summarize_window(chat, *state.pending_anchor, 2 * settings.context_messages,
-                                                   render_rounds(state.records, *state.pending_anchor)));
+                    if (*state.pending_anchor > *state.log_anchor) {
+                        spawn(memory->summarize_window(chat, *state.pending_anchor, 2 * settings.context_messages,
+                                                       render_rounds(state.records, *state.pending_anchor)));
+                    }
                 }
                 const auto through = store.last_summary_row(chat, store::k_window_summary);
-                const bool written = through.has_value() && *through >= *state.pending_anchor;
-                if (!written && others <= most && bytes <= most_bytes) return *std::move(window);
+                const bool written =
+                    *state.pending_anchor <= *state.log_anchor || (through.has_value() && *through >= *state.pending_anchor);
+                const bool rec_over_grace = active_cycle == 0 && settings.context_images > 0 &&
+                                            rec.images > std::max<usize>(2 * settings.context_images + 1, 5 * settings.context_images / 2);
+                if (!written && others <= most && total_bytes <= most_bytes && !rec_over_grace) return *std::move(window);
                 // Written (or too slow: the window cannot wait longer).
-                move_anchor(*state.pending_anchor);
+                apply_move_anchor(state, settings, *state.pending_anchor, active_cycle);
                 if (auto shown = store.messages_after(chat, *state.log_anchor, most_bytes / k_row_overhead_bytes + 1);
                     shown.has_value() && !shown->empty()) {
                     return *std::move(shown);
@@ -325,6 +577,7 @@ std::vector<store::StoredMessage> Responder::log_window(const store::ChatKey &ch
         state.log_anchor.reset();
         state.window_earlier.reset();
         state.image_anchor_row.reset();
+        state.frozen_rows.clear();
         return {};
     }
     const bool first = !state.log_anchor;
@@ -333,6 +586,7 @@ std::vector<store::StoredMessage> Responder::log_window(const store::ChatKey &ch
         state.log_anchor = recent.front().row_id - 1;
         state.window_earlier.reset();
         state.image_anchor_row.reset();
+        state.frozen_rows.clear();
         // After a restart her rounds about the shown lines come back from
         // planner_turns, so she still knows why she said what she said.
         if (state.records.empty()) {
@@ -343,7 +597,7 @@ std::vector<store::StoredMessage> Responder::log_window(const store::ChatKey &ch
             }
         }
     } else {
-        move_anchor(recent.front().row_id - 1);
+        apply_move_anchor(state, settings, recent.front().row_id - 1, active_cycle);
     }
     // What it no longer shows is summarised for it (after a restart too: the
     // lines before the first anchor may never have been).
@@ -379,6 +633,7 @@ Result<void> Responder::reload_persona() {
     std::ostringstream buffer;
     buffer << file.rdbuf();
     auto text = buffer.str();
+    std::erase(text, '\r'); // edited on Windows: keep prompt line endings uniform
     if (text.find_first_not_of(" \t\r\n") == std::string::npos) {
         return lighter::outcome_error(Error::config(persona_path.string() + " is empty"));
     }
@@ -401,6 +656,7 @@ std::optional<store::ChatKey> Responder::ingest(const onebot::MessageEvent &mess
     }
     if (!chat_allowed(message, config.chat)) return std::nullopt;
     auto &state = chats[stored.chat];
+    if (state.sender_names && !stored.sender_name.empty()) state.sender_names->insert(stored.sender_name);
     if (message.is_group()) {
         if (message.group_name && !message.group_name->empty()) state.name = *message.group_name;
     } else {

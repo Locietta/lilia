@@ -382,7 +382,7 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
                              .required = {"query"}},
         });
     }
-    if (set.people) {
+    if (set.facts) {
         tools.push_back({
             .name = "look_up_person",
             .description = "想想你以前记下的关于自己或某个群友的事。结果会告诉你，然后你再决定下一步",
@@ -973,8 +973,8 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                 co_return Step{.receipt = "你刚发过表情包，隔一会儿再发；可以用文字回应，或者不说话。"};
             std::optional<store::Sticker> chosen;
             if (const auto id = sticker::parse_handle(plan.sticker)) {
-                if (auto pool = ctx.responder->store.stickers("registered"); pool.has_value()) {
-                    if (const auto it = std::ranges::find(*pool, *id, &store::Sticker::id); it != pool->end()) chosen = *it;
+                if (auto found = ctx.responder->store.sticker_by_id(*id); found.has_value() && *found && (*found)->status == "registered") {
+                    chosen = **found;
                 }
             }
             if (!chosen) co_return Step{.receipt = "没有这个编号的表情包；编号要用 find_sticker 找到的，比如 s12。"};
@@ -1120,7 +1120,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
     handlers.push_back(ToolHandler{
         // MaiBot's person profiles, on request: herself or whoever wrote the line.
         .name = "look_up_person",
-        .available = offered.people,
+        .available = offered.facts,
         .limit = k_max_look_ups,
         .effect = ToolEffect::QUERY,
         .run = [&ctx](const provider::ToolCall &, Plan plan, i64) -> Task<Step> {
@@ -1171,7 +1171,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
 
     handlers.push_back(ToolHandler{
         .name = "remember",
-        .available = offered.facts || offered.people,
+        .available = offered.facts,
         .limit = k_max_facts_remember,
         .effect = ToolEffect::HOUSEKEEPING,
         .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
@@ -1218,7 +1218,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
 
     handlers.push_back(ToolHandler{
         .name = "update_fact",
-        .available = offered.facts || offered.people,
+        .available = offered.facts,
         .limit = k_max_facts_update,
         .effect = ToolEffect::HOUSEKEEPING,
         .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
@@ -1238,7 +1238,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
 
     handlers.push_back(ToolHandler{
         .name = "forget_fact",
-        .available = offered.facts || offered.people,
+        .available = offered.facts,
         .limit = k_max_facts_forget,
         .effect = ToolEffect::HOUSEKEEPING,
         .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {

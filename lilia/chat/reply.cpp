@@ -263,13 +263,27 @@ Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vecto
         segments.push_back({.text = clean, .clean_text = clean});
     }
     if (segments.empty()) co_return Delivered{.refused = "这句话修完什么都不剩了（只剩名字、引号、括号或者表情），没有发；换个说法再写。"};
-    if (plan.style != ReplyStyle::LONG) {
+    if (plan.style != ReplyStyle::LONG && settings.typos.enabled) {
         auto names = settings.aliases;
         names.push_back(settings.name);
         names.push_back(info.self_name);
         names.push_back(r->self.nickname);
-        if (auto known = r->store.sender_names(chat); known.has_value()) names.insert(names.end(), known->begin(), known->end());
-        for (const auto &line : log_lines) names.push_back(line.sender_name);
+        auto &state = r->chats[chat];
+        if (!state.sender_names) {
+            if (auto known = r->store.sender_names(chat); known.has_value()) {
+                state.sender_names.emplace(known->begin(), known->end());
+            }
+        }
+        if (state.sender_names) {
+            for (const auto &line : log_lines) {
+                if (!line.sender_name.empty()) state.sender_names->insert(line.sender_name);
+            }
+            names.insert(names.end(), state.sender_names->begin(), state.sender_names->end());
+        } else {
+            for (const auto &line : log_lines) {
+                if (!line.sender_name.empty()) names.push_back(line.sender_name);
+            }
+        }
         segments = add_typos(std::move(segments), settings.typos, r->rng, names);
     }
     std::vector<std::string> bubbles;

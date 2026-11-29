@@ -53,9 +53,22 @@ call_model(Responder *r, provider::Provider &provider, std::string model, std::s
            const provider::History &history, const std::vector<provider::ToolDefinition> &tools, Error *failure = nullptr);
 
 /// A chat model call, then each model fallback in turn while they fail.
-lighter::Task<std::optional<std::vector<provider::OutputItem>>> call_chat(Responder *r, std::string_view purpose,
-                                                                          const store::ChatKey &chat, const provider::History &history,
-                                                                          const std::vector<provider::ToolDefinition> &tools);
+/// Returns the completed output items, or the terminal Error (preferring any
+/// ErrorCode::CONTEXT_EXHAUSTED encountered so callers can force-trim and retry).
+lighter::Task<Result<std::vector<provider::OutputItem>>> call_chat(Responder *r, std::string_view purpose, const store::ChatKey &chat,
+                                                                   const provider::History &history,
+                                                                   const std::vector<provider::ToolDefinition> &tools);
+
+/// Synchronizes a 2x inline-image overflow with a `log_anchor` slide when the
+/// window is already past 1.3x of `context_messages` or `context_bytes` so
+/// prefix caches reset once instead of twice. Returns true when `rows` was
+/// trimmed and replaced.
+bool sync_window_images(Responder *r, const store::ChatKey &chat, std::vector<store::StoredMessage> &rows);
+
+/// Force-trims `log_anchor`, `image_anchor_row`, `state.records` (keeping at
+/// most 2 bounded current-cycle records without extra attachments), and frozen
+/// snapshots after `ErrorCode::CONTEXT_EXHAUSTED`, updating `rows` in-place.
+void force_trim_context(Responder *r, const store::ChatKey &chat, u64 cycle, std::vector<store::StoredMessage> &rows);
 
 /// Text after the last non-text item; earlier text is narration such as
 /// "let me search for that".

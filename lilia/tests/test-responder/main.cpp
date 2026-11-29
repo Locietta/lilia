@@ -663,6 +663,10 @@ Task<> test_voice_examples() {
     h.responder->persona_path = dir / "persona.md";
     require(h.responder->reload_persona().has_value(), "a missing persona with examples present still loads");
     require(h.responder->voice_examples.starts_with("<dialogue_examples>"), "the examples are trimmed");
+    std::ofstream(dir / "persona.md", std::ios::binary) << "你是测试人设。\r\n第二行。\r\n";
+    require(h.responder->reload_persona().has_value(), "CRLF persona.md loads cleanly");
+    require(!h.responder->persona.contains('\r') && h.responder->persona.contains("你是测试人设。\n第二行。"),
+            "persona.md strips CR line endings");
     std::ignore = h.say(2, 20002, "小红", {onebot::text_segment("hello")});
     co_await h.responder->run_turn(k_chat);
     require(prompt().contains("莉莉娅：样例回复\n</dialogue_examples>"), "voice_examples.md reaches the prompt, CRLF normalised");
@@ -2228,6 +2232,53 @@ Task<> test_batching() {
     require(chat::debounce_wait(flow, settings, 909) == 8, "burst does not override configured called quiet");
     settings.debounce_quiet_seconds = 0;
     require(chat::debounce_wait(flow, settings, 909) == 0, "zero normal quiet disables debounce even when called");
+
+    // Adaptive called debounce: substantive @/reply -> 1s; bare @/short fragments/URLs/placeholders -> 3s; reminder -> 0s.
+    ChatConfig adaptive;
+    const auto called_wait = [&](std::string text, bool is_named_only = false, bool is_reminder = false, bool is_poke = false) {
+        chat::Flow f;
+        store::StoredMessage msg{.message_id = 42,
+                                 .sender_id = (is_reminder || is_poke) ? i64{0} : i64{20001},
+                                 .sender_name = is_reminder ? std::string(chat::k_reminder_sender) :
+                                                is_poke     ? std::string(chat::k_notice_sender) :
+                                                              std::string("小明"),
+                                 .text = std::move(text)};
+        f.arrive(std::move(msg), 1000);
+        if (is_named_only)
+            f.named = 42;
+        else
+            f.addressed = 42;
+        return chat::debounce_wait(f, adaptive, 1000);
+    };
+    require(called_wait("@莉莉娅") == 3, "bare @ keeps full called quiet");
+    require(called_wait("@莉莉娅 在吗") == 3, "short ping keeps full called quiet");
+    require(called_wait("@莉莉娅 在吗？") == 3, "very short question keeps full called quiet");
+    require(called_wait("@莉莉娅 帮我看下") == 3, "short request fragment keeps full called quiet");
+    require(called_wait("@莉莉娅 帮我看看这个") == 3, "medium lead-in without terminal punct keeps full called quiet");
+    require(called_wait("@莉莉娅 帮我看看这个报错：") == 3, "trailing colon continuation keeps full called quiet");
+    require(called_wait("@莉莉娅 ?????") == 3, "punctuation-only call keeps full called quiet");
+    require(called_wait("@莉莉娅 https://example.com/some/very/long/url/path") == 3, "bare URL keeps full called quiet");
+    require(called_wait("@莉莉娅 [图片]") == 3, "bare image placeholder keeps full called quiet");
+    require(called_wait("@莉莉娅 [聊天记录: 小明: 一二三四五六七八九十（共5条）]") == 3,
+            "bare forward placeholder keeps full called quiet");
+    require(called_wait("@莉莉娅 [文件: architecture-design-2026.pdf]") == 3, "bare file placeholder keeps full called quiet");
+    require(called_wait("小明戳了戳莉莉娅", false, false, true) == 3, "poke keeps full called quiet");
+    require(called_wait("莉莉娅明天杭州西湖区下雨吗？", true) == 3, "named-only mention keeps full called quiet");
+    require(called_wait("你 10:00 定的提醒到了：开会", false, true, false) == 0, "due reminder fires immediately");
+    require(called_wait("@莉莉娅 明天杭州下雨吗？") == 1, "complete question shortens called quiet to 1s");
+    require(called_wait("@莉莉娅 你睡了吗？") == 1, "4-char question with terminal punct shortens called quiet to 1s");
+    require(called_wait("@莉莉娅 帮我查一下这个报错是什么意思") == 1, "substantive 12+ cp sentence shortens called quiet to 1s");
+    require(called_wait("[回复 莉莉娅: 晚上吃啥] 哪家火锅好吃啊？") == 1, "substantive quoted reply shortens called quiet to 1s");
+    require(called_wait("[图片] 帮我看看这个报错为什么会编译失败") == 1, "placeholder plus substantive text shortens to 1s");
+    require(called_wait("@莉莉娅 https://example.com 这个网页讲的是什么？") == 1, "URL plus question shortens to 1s");
+    {
+        chat::Flow multi;
+        multi.arrive({.message_id = 1, .sender_id = 20001, .text = "@莉莉娅"}, 1000);
+        multi.addressed = 1;
+        require(chat::debounce_wait(multi, adaptive, 1000) == 3, "bare @ waits 3s before follow-up");
+        multi.arrive({.message_id = 2, .sender_id = 20001, .text = "明天杭州下雨吗？"}, 1001);
+        require(chat::debounce_wait(multi, adaptive, 1001) == 1, "substantive follow-up from caller shortens wait to 1s");
+    }
     co_return;
 }
 
@@ -2593,6 +2644,7 @@ Task<> test_self_state_snapshot() {
     state.records.push_back(
         recorded("reply", R"({"target":"#2","style":"short","text":"回一句"})", "call_sent", "你回复了 #2，说的话在上面的聊天记录里。"));
     state.records.push_back(recorded("call_tool", R"({"name":"poke","arguments":{"target":"#1"}})", "call_poke", "没戳成。"));
+    state.records.push_back(recorded("react", R"({"target":"#1","emoji":"👍"})", "call_react", "你对 #1 贴了表情（👍）。"));
     const store::StoredMessage unseen{.chat = k_chat, .message_id = 503, .sender_id = 20002, .text = "UNSEEN_BODY"};
     state.flow.unseen = {unseen, unseen};
     // The records are this turn's past; the snapshot may exclude the cycle
@@ -2612,6 +2664,7 @@ Task<> test_self_state_snapshot() {
     require(snapshot.contains("没发出去。") && snapshot.contains("你回复了 #2"),
             "a failed send and a sent reply stay distinguishable: " + snapshot);
     require(snapshot.contains("tool: poke") && snapshot.contains("没戳成。"), "a dispatched poke remains in the action history");
+    require(snapshot.contains("tool: react") && snapshot.contains("你对 #1 贴了表情"), "react remains in the action history");
     require(contains_any(snapshot, {"simulated", "模拟", "outbox"}), "the fake outbox reads as simulated: " + snapshot);
     require(!snapshot.contains("INCOMING_BODY_MUST_NOT_LEAK") && !snapshot.contains("SENT_BODY_MUST_NOT_LEAK") &&
                 !snapshot.contains("UNSEEN_BODY"),
@@ -3444,29 +3497,41 @@ Task<> test_jargon_scoping_and_none_sharing() {
     h.responder->memory = &memory;
     h.responder->spawn = [](Task<>) {};
 
-    require(
-        h.store.add_message({.chat = k_chat, .message_id = 1, .sender_id = 20001, .sender_name = "小明", .time = h.clock, .text = "旧消息"})
-            .has_value(),
-        "add old message");
-    const auto saved = h.store.message(k_chat, 1);
-    const i64 last_row = (*saved)->row_id;
-    require(h.store
-                .add_summary({.chat = k_chat,
-                              .first_row = last_row,
-                              .last_row = last_row,
-                              .start_time = 1'791'032'700,
-                              .summary = "芒果摘要",
-                              .cues = "聊到芒果",
-                              .kind = std::string(store::k_window_summary)})
-                .has_value(),
-            "add summary");
+    i64 last_row = 0;
+    for (int s = 0; s < 4; ++s) {
+        require(h.store
+                    .add_message({.chat = k_chat,
+                                  .message_id = s + 1,
+                                  .sender_id = 20001,
+                                  .sender_name = "小明",
+                                  .time = h.clock + s,
+                                  .text = std::format("旧消息{}", s)})
+                    .has_value(),
+                "add old message");
+        const auto saved = h.store.message(k_chat, s + 1);
+        const i64 row_id = (*saved)->row_id;
+        last_row = row_id;
+        // Seed > k_earlier_summaries (3) window summaries with distinct ascending last_row
+        // so recall_note() genuinely executes and shares 1 singleflight query with expression_notes().
+        require(h.store
+                    .add_summary({.chat = k_chat,
+                                  .first_row = row_id,
+                                  .last_row = row_id,
+                                  .start_time = 1'791'032'700 + s * 60,
+                                  .summary = s == 0 ? "芒果摘要" : std::format("更近摘要{}", s),
+                                  .cues = s == 0 ? "聊到芒果" : std::format("闲聊{}", s),
+                                  .kind = std::string(store::k_window_summary)})
+                    .has_value(),
+                "add summary");
+    }
     h.responder->chats[k_chat].log_anchor = last_row;
     h.model->answer = [](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         return std::vector{test::tool_call("stay_silent", R"({"reason":"ok"})")};
     };
-    std::ignore = h.say(2, 20001, "小明", {onebot::text_segment("聊聊芒果")});
+    std::ignore = h.say(5, 20001, "小明", {onebot::text_segment("聊聊芒果")});
     co_await h.responder->run_turn(k_chat);
-    require(query_calls == 1, std::format("none-mode shares 1 query embedding across recall & expressions (got {})", query_calls));
+    require(query_calls == 1 && text_of(h.model->requests.back().back()).contains("可能有关的旧聊天"),
+            std::format("none-mode shares 1 query embedding across recall & expressions (got {})", query_calls));
 
     co_await tasks.join();
 }
@@ -3701,6 +3766,522 @@ Task<> test_window_image_hysteresis_and_earlier_snapshot() {
     std::filesystem::remove_all(dir, ec);
 }
 
+Task<> test_context_exhausted_recovery() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("lilia-test-ctx-recover-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir / "media");
+    const auto png = *net::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nVQAAAAASUVORK5CYII=");
+    const auto sha1 = net::sha1_hex(png);
+    std::ofstream(dir / "media" / "p.png", std::ios::binary) << png;
+    h.config.data_dir = dir.string();
+    h.config.chat.context_messages = 6;
+    h.config.chat.context_images = 4;
+
+    const auto count_images = [](const provider::History &history) -> usize {
+        usize n = 0;
+        for (const auto &item : history)
+            for (const auto &part : item.parts)
+                if (std::holds_alternative<provider::ImagePart>(part)) ++n;
+        return n;
+    };
+
+    Error ctx_err = Error::http_status(400, "INVALID_ARGUMENT", "The input token count exceeds the maximum", "");
+    ctx_err.code = ErrorCode::CONTEXT_EXHAUSTED;
+    h.model->failure = ctx_err;
+
+    // 1. Round-0 recovery: force-trims to half window, drops prior records & inline images,
+    //    clamps first_new_row (> 0) to rows.front().row_id, invalidates picture cache, and retries once.
+    for (i64 id = 1; id <= 8; ++id) {
+        std::ignore = h.say(id, 20001, "小明", {onebot::text_segment(std::format("历史消息{}", id))});
+        require(
+            h.store.add_media({.chat = k_chat, .message_id = id, .kind = "image", .status = "stored", .sha1 = sha1, .path = "media/p.png"})
+                .has_value(),
+            "store recovery test media");
+    }
+    h.responder->chats[k_chat].records.push_back(recorded("stay_silent", R"({"reason":"old"})", "old_call", "好。", "旧思考"));
+    h.responder->chats[k_chat].cycles = 1;
+    int calls = 0;
+    h.model->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (++calls == 1) return std::nullopt; // triggers CONTEXT_EXHAUSTED
+        return std::vector{test::tool_call("reply", R"({"target":")" + line_number(history, "历史消息8") +
+                                                        R"(","to_her":"called","style":"short","messages":["恢复了"]})")};
+    };
+    co_await h.responder->run_turn(k_chat);
+    require(calls == 2 && h.sent == std::vector<std::string>{"恢复了"}, "round-0 CONTEXT_EXHAUSTED trims and retries once");
+    const auto &retry_req = h.model->requests.back();
+    require(count_images(retry_req) == 0 && !stable_text(retry_req).contains("旧思考") && !stable_text(retry_req).contains("历史消息1") &&
+                stable_text(retry_req).contains("历史消息8") && text_of(retry_req.back()).contains("起是新消息"),
+            "recovery drops old rows, prior records and inline images while preserving clamped first_new_row");
+
+    // 2. Round-1 mid-turn recovery: preserves current-cycle tool_use/tool_result pairing,
+    //    strips record.extra images, truncates oversized receipt to <= 2 KiB, and retries once.
+    h.sent.clear();
+    h.model->requests.clear();
+    auto &state = h.responder->chats[k_chat];
+    state.records.clear();
+    h.config.model.web_search = true;
+    h.helper->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        return std::vector{test::text_answer(std::string(5'000, 'z'))};
+    };
+    int round1_attempts = 0;
+    h.model->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (!after_tool_result(history)) {
+            return std::vector{test::tool_call("search_web", R"({"query":"big"})", "sw1")};
+        }
+        // Inject a large extra image + receipt directly into the current cycle record before round 1 fails.
+        if (++round1_attempts == 1) {
+            state.records.back().outcomes.front().receipt = std::string(6'000, 'r');
+            state.records.back().extra.push_back(provider::ImagePart{.media_type = "image/png", .data = "UE5H"});
+            return std::nullopt;
+        }
+        return std::vector{test::tool_call("stay_silent", R"({"reason":"ok"})")};
+    };
+    std::ignore = h.say(9, 20001, "小明", {onebot::text_segment("查个大结果")});
+    co_await h.responder->run_turn(k_chat);
+    require(round1_attempts == 2, "round-1 CONTEXT_EXHAUSTED retries once");
+    const auto &r1_retry = h.model->requests.back();
+    usize call_count = 0;
+    usize outcome_count = 0;
+    usize max_receipt = 0;
+    for (const auto &item : r1_retry) {
+        for (const auto &part : item.parts) {
+            if (std::holds_alternative<provider::ToolCall>(part)) ++call_count;
+            if (const auto *out = std::get_if<ToolOutcome>(&part)) {
+                ++outcome_count;
+                max_receipt = std::max(max_receipt, out->receipt.size());
+            }
+        }
+    }
+    require(call_count == 1 && outcome_count == 1 && count_images(r1_retry) == 0 && max_receipt <= 2'048,
+            "mid-turn recovery keeps tool pairing, strips extra images, and bounds oversized receipts");
+
+    // 3. Fallback preservation: primary hits CONTEXT_EXHAUSTED, larger-context fallback succeeds without trimming.
+    h.model->requests.clear();
+    auto fb_state = std::make_shared<test::FakeProvider::State>();
+    fb_state->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        return std::vector{test::tool_call("stay_silent", R"({"reason":"fallback ok"})")};
+    };
+    h.responder->fallbacks.clear();
+    h.responder->fallbacks.push_back({.model = "big-ctx-fallback", .provider = test::fake_provider(fb_state)});
+    h.model->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> { return std::nullopt; };
+    const auto anchor_before_fb = state.log_anchor;
+    std::ignore = h.say(10, 20001, "小明", {onebot::text_segment("测试回退")});
+    co_await h.responder->run_turn(k_chat);
+    require(h.model->requests.size() == 1 && fb_state->requests.size() == 1 && state.log_anchor == anchor_before_fb,
+            "larger-context fallback handles primary CONTEXT_EXHAUSTED without premature trim");
+
+    // 4. Retry cap: when all links still fail with CONTEXT_EXHAUSTED after trim, stop after 1 retry (2 attempts total).
+    h.responder->fallbacks.clear();
+    h.model->requests.clear();
+    std::ignore = h.say(11, 20001, "小明", {onebot::text_segment("重试上限")});
+    co_await h.responder->run_turn(k_chat);
+    require(h.model->requests.size() == 2, "CONTEXT_EXHAUSTED recovery retries at most once per round");
+
+    // 5. must_still_speak() forced-call recovery on CONTEXT_EXHAUSTED.
+    h.sent.clear();
+    h.model->requests.clear();
+    h.responder->must_speak = true;
+    int forced_calls = 0;
+    h.model->answer = [&](const provider::History &history,
+                          const std::vector<provider::ToolDefinition> &offered_tools) -> std::optional<std::vector<provider::OutputItem>> {
+        if (offered_tools.size() > 1) return std::vector{test::tool_call("stay_silent", R"({"reason":"pass"})")};
+        if (++forced_calls == 1) return std::nullopt; // forced call hits CONTEXT_EXHAUSTED
+        return std::vector{test::tool_call("reply", R"({"target":")" + line_number(history, "强制回复") +
+                                                        R"(","to_her":"called","style":"short","messages":["补发成功"]})")};
+    };
+    std::ignore = h.say(12, 20001, "小明", {onebot::text_segment("强制回复")});
+    co_await h.responder->run_turn(k_chat);
+    require(forced_calls == 2 && h.sent == std::vector<std::string>{"补发成功"},
+            "must_still_speak forced call recovers from CONTEXT_EXHAUSTED once");
+
+    co_await tasks.join();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+Task<> test_records_weight_and_anti_thrash() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    h.config.chat.context_messages = 20;
+    h.config.chat.context_bytes = 2'000; // 2x = 4000 bytes
+    h.config.chat.context_images = 2;
+
+    for (i64 id = 1; id <= 4; ++id) std::ignore = h.say(id, 20001, "小明", {onebot::text_segment(std::format("短消息{}", id))});
+    auto rows = h.responder->log_window(k_chat);
+    require(rows.size() == 4, "initial small window keeps all 4 rows");
+    auto &state = h.responder->chats[k_chat];
+    const i64 initial_anchor = *state.log_anchor;
+
+    // 1. Large ProviderOpaqueItem payload does NOT trigger premature trim.
+    chat::TurnRecord opaque_rec{.after_row = rows.back().row_id, .cycle = 1};
+    opaque_rec.output.push_back(provider::ProviderOpaqueItem{.part = {.provider_tag = "google", .payload = std::string(10'000, 'o')}});
+    opaque_rec.output.push_back(test::tool_call("stay_silent", R"({"reason":"ok"})", "op1"));
+    opaque_rec.outcomes.push_back({.call_id = "op1", .receipt = "好。"});
+    state.records.push_back(std::move(opaque_rec));
+    rows = h.responder->log_window(k_chat);
+    require(state.records.size() == 1, "large ProviderOpaqueItem payload does not trigger premature trim");
+
+    // 2. Heavy single-turn outcomes (> 2x context_bytes) trigger trim at turn start (active_cycle == 0)
+    //    AND clear the oversized record so the next turn does NOT thrash!
+    state.records.back().outcomes.front().receipt = std::string(4'500, 'w');
+    // Mid-turn (active_cycle == 1) must NOT evict current-turn records!
+    rows = h.responder->log_window(k_chat, 1);
+    require(state.records.size() == 1 && state.records.front().outcomes.front().receipt.size() == 4'500,
+            "mid-turn log_window(chat, active_cycle) never evicts current-turn tool results");
+    // Turn start (active_cycle == 0) trims and clears the single oversized cycle cleanly.
+    rows = h.responder->log_window(k_chat, 0);
+    require(state.records.empty() && *state.log_anchor == initial_anchor,
+            "turn-start log_window clears single oversized cycle to prevent infinite trim loop");
+
+    // 3. Heavy record.extra images (> context_images) get stripped on trim while keeping the light text turn.
+    chat::TurnRecord img_rec{.after_row = rows.back().row_id, .cycle = 2};
+    img_rec.output.push_back(test::tool_call("search_history", R"({"query":"cat"})", "sh1"));
+    img_rec.outcomes.push_back({.call_id = "sh1", .receipt = "找到一条"});
+    for (int i = 0; i < 5; ++i) img_rec.extra.push_back(provider::ImagePart{.media_type = "image/png", .data = "UE5H"});
+    state.records.push_back(std::move(img_rec));
+    rows = h.responder->log_window(k_chat, 0);
+    require(state.records.size() == 1 && state.records.front().extra.empty(),
+            "record-driven trim strips heavy extra images while retaining light turn record");
+
+    co_await tasks.join();
+}
+
+Task<> test_synchronized_image_and_log_trim() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("lilia-test-sync-img-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir / "media");
+    const auto png = *net::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nVQAAAAASUVORK5CYII=");
+    const auto sha1 = net::sha1_hex(png);
+    std::ofstream(dir / "media" / "p.png", std::ios::binary) << png;
+
+    const auto count_images = [](const provider::History &history) -> usize {
+        usize n = 0;
+        for (const auto &item : history)
+            for (const auto &part : item.parts)
+                if (std::holds_alternative<provider::ImagePart>(part)) ++n;
+        return n;
+    };
+
+    // Case A: Without summarizer — past 1.3x context_messages + > 2x context_images triggers 1 unified reset.
+    {
+        Harness h(tasks);
+        h.config.data_dir = dir.string();
+        h.config.chat.context_messages = 6;
+        h.config.chat.context_images = 2; // 2x = 4, 1.3x messages = 7.8 -> 8 messages
+        h.model->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+            return std::vector{test::tool_call("stay_silent", R"({"reason":"ok"})")};
+        };
+        const auto add_img = [&](i64 id) {
+            std::ignore = h.say(id, 20001, "小明", {onebot::text_segment(std::format("图{} [图片]", id))});
+            require(
+                h.store
+                    .add_media({.chat = k_chat, .message_id = id, .kind = "image", .status = "stored", .sha1 = sha1, .path = "media/p.png"})
+                    .has_value(),
+                "add sync media");
+        };
+        for (i64 id = 1; id <= 4; ++id) add_img(id);
+        co_await h.responder->run_turn(k_chat);
+        const i64 anchor1 = *h.responder->chats[k_chat].log_anchor;
+        require(count_images(h.model->requests.back()) == 2, "initial turn keeps 2 images");
+        // Grow to 8 messages (>= 1.3x of 6) and 5 shown images (> 2*2 = 4).
+        for (i64 id = 5; id <= 7; ++id) std::ignore = h.say(id, 20001, "小明", {onebot::text_segment(std::format("文字{}", id))});
+        add_img(8);
+        add_img(9);
+        add_img(10);
+        co_await h.responder->run_turn(k_chat);
+        require(*h.responder->chats[k_chat].log_anchor > anchor1 && count_images(h.model->requests.back()) == 2,
+                "past 1.3x messages + >2x images slides log_anchor and image_anchor_row together in one reset");
+    }
+
+    // Case B: With summarizer — past 1.3x messages + 5 images (within 2.5x grace = 5) arms pending_anchor
+    // without breaking cache prematurely; once summary lands, next turn resets both together with fresh window_earlier.
+    {
+        Harness h(tasks);
+        h.config.data_dir = dir.string();
+        h.config.chat.context_messages = 6;
+        h.config.chat.context_images = 2;
+        retrieval::Retriever retriever(h.config.memory, h.store);
+        retriever.backend = [](std::vector<std::string>, std::string) -> Task<Result<std::vector<retrieval::Vector>>> {
+            co_return lighter::outcome_error(Error::protocol("no embeddings"));
+        };
+        memory::Memory mem(h.config.memory, "莉莉娅", 480, h.store, retriever);
+        auto sum_provider = std::make_shared<test::FakeProvider::State>();
+        sum_provider->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+            return std::vector{test::tool_call("record_summary", R"({"summary":"同步摘要内容","recall_cues":["图"]})")};
+        };
+        mem.summarizer = test::fake_provider(sum_provider);
+        h.responder->memory = &mem;
+        std::vector<Task<>> spawned;
+        h.responder->spawn = [&spawned](Task<> task) { spawned.push_back(std::move(task)); };
+        h.model->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+            return std::vector{test::tool_call("stay_silent", R"({"reason":"ok"})")};
+        };
+        const auto add_img = [&](i64 id) {
+            std::ignore = h.say(id, 20001, "小明", {onebot::text_segment(std::format("图{} [图片]", id))});
+            require(
+                h.store
+                    .add_media({.chat = k_chat, .message_id = id, .kind = "image", .status = "stored", .sha1 = sha1, .path = "media/p.png"})
+                    .has_value(),
+                "add sync summary media");
+        };
+        for (i64 id = 1; id <= 4; ++id) add_img(id);
+        co_await h.responder->run_turn(k_chat);
+        spawned.clear();
+        const auto prefix_before = stable_text(h.model->requests.back());
+        const i64 anchor_before = *h.responder->chats[k_chat].log_anchor;
+        // 8 messages total (4+4), 5 shown images (2 kept + 3 new = 5 == grace 5).
+        std::ignore = h.say(5, 20001, "小明", {onebot::text_segment("文字5")});
+        add_img(6);
+        add_img(7);
+        add_img(8);
+        co_await h.responder->run_turn(k_chat);
+        require(h.responder->chats[k_chat].pending_anchor.has_value() && *h.responder->chats[k_chat].log_anchor == anchor_before &&
+                    count_images(h.model->requests.back()) == 5 && stable_text(h.model->requests.back()).starts_with(prefix_before),
+                "summarizing sync arms pending_anchor without breaking cache during 2.5x grace");
+        // Drain spawned summarize_window; next turn resets both anchors together with the new summary!
+        while (!spawned.empty()) {
+            auto t = std::move(spawned.back());
+            spawned.pop_back();
+            co_await std::move(t);
+        }
+        std::ignore = h.say(9, 20001, "小明", {onebot::text_segment("文字9")});
+        co_await h.responder->run_turn(k_chat);
+        require(!h.responder->chats[k_chat].pending_anchor.has_value() && *h.responder->chats[k_chat].log_anchor > anchor_before &&
+                    count_images(h.model->requests.back()) == 2 && stable_text(h.model->requests.back()).contains("同步摘要内容"),
+                "once summary lands, log_anchor and image_anchor_row reset together with fresh window_earlier");
+    }
+
+    co_await tasks.join();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+Task<> test_frozen_rows_and_gate_unfrozen() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("lilia-test-frozen-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir / "media");
+    const auto png = *net::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nVQAAAAASUVORK5CYII=");
+    const auto sha1 = net::sha1_hex(png);
+    std::ofstream(dir / "media" / "p.png", std::ios::binary) << png;
+    h.config.data_dir = dir.string();
+    h.config.decision.enabled = true;
+    h.config.decision.speaking_gate = true;
+
+    auto dec_state = std::make_shared<test::FakeDecisionClient::State>();
+    dec_state->answer = [](const provider::DecisionRequest &) { return gate_result(0.05, "others", 0.01); };
+    h.responder->decision = test::fake_decision_client(dec_state);
+
+    const auto count_images = [](const provider::History &history) -> usize {
+        usize n = 0;
+        for (const auto &item : history)
+            for (const auto &part : item.parts)
+                if (std::holds_alternative<provider::ImagePart>(part)) ++n;
+        return n;
+    };
+
+    // 1. Gate-dropped turn must NOT freeze row 1: late Archiver text + media update arrives BEFORE main model runs.
+    std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("[图片]")});
+    co_await h.responder->run_turn(k_chat);
+    require(h.model->requests.empty() && h.responder->chats[k_chat].frozen_rows.empty(), "gate_silent does not freeze rows");
+    require(h.store.update_message_text(k_chat, 1, "[图片: 晚到的描述]").has_value(), "simulate late archiver text");
+    require(h.store.add_media({.chat = k_chat, .message_id = 1, .kind = "image", .status = "stored", .sha1 = sha1, .path = "media/p.png"})
+                .has_value(),
+            "simulate late archiver media");
+
+    // 2. Main model runs on Turn 1 -> sees enriched text and image for row 1, and freezes row 1 & row 2.
+    dec_state->answer = [](const provider::DecisionRequest &) { return gate_result(0.90, "group", 0.50); };
+    h.model->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        return std::vector{test::tool_call("stay_silent", R"({"reason":"ok"})")};
+    };
+    std::ignore = h.say(2, 20002, "小红", {onebot::text_segment("[聊天记录]")});
+    co_await h.responder->run_turn(k_chat);
+    const auto prefix1 = stable_text(h.model->requests.back());
+    require(prefix1.contains("[图片: 晚到的描述]") && prefix1.contains("[聊天记录]") && count_images(h.model->requests.back()) == 1,
+            "first main-model render sees updates that landed after gate_silent");
+
+    // 3. After Turn 1 rendered row 2, simulate late Archiver text+media update AND late recall of row 2:
+    //    prefix MUST remain byte-for-byte immutable, while reply_to STILL refuses the recalled row!
+    require(h.store.update_message_text(k_chat, 2, "[聊天记录: 晚到的转发预览]").has_value(), "late archiver text update");
+    require(h.store.add_media({.chat = k_chat, .message_id = 2, .kind = "image", .status = "stored", .sha1 = sha1, .path = "media/p.png"})
+                .has_value(),
+            "late archiver media insert");
+    h.responder->recall(k_chat, 2);
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"recalled"})")};
+        return std::vector{test::tool_call("reply", R"({"target":")" + line_number(history, "[聊天记录]") +
+                                                        R"(","to_her":"called","style":"short","messages":["回一句"]})")};
+    };
+    std::ignore = h.say(3, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 看看")});
+    co_await h.responder->run_turn(k_chat);
+    const auto &t2_round0 = h.model->requests[1];
+    require(stable_text(t2_round0).starts_with(prefix1) && !stable_text(t2_round0).contains("晚到的转发预览") &&
+                count_images(t2_round0) == 1,
+            "frozen row keeps prefix byte-for-byte immutable despite late text/media updates and recall");
+    require(h.sent.empty() && h.model->requests.size() == 3 && text_of(h.model->requests[2].back()).contains("撤回"),
+            "reply_to still checks live SQLite recall even when rendered prefix is frozen");
+
+    co_await tasks.join();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+Task<> test_gate_bypass_window_and_refresh_no_embed() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+
+    // 1. Config parsing for decision.gate_bypass_window_seconds.
+    {
+        auto def_cfg = parse_config("{}");
+        require(def_cfg.has_value() && def_cfg->decision.gate_bypass_window_seconds == 120,
+                "decision.gate_bypass_window_seconds defaults to 120");
+        auto zero_cfg = parse_config(R"({"decision":{"gate_bypass_window_seconds":0}})");
+        require(zero_cfg.has_value() && zero_cfg->decision.gate_bypass_window_seconds == 0,
+                "decision.gate_bypass_window_seconds accepts 0");
+        auto custom_cfg = parse_config(R"({"decision":{"gate_bypass_window_seconds":60}})");
+        require(custom_cfg.has_value() && custom_cfg->decision.gate_bypass_window_seconds == 60,
+                "decision.gate_bypass_window_seconds accepts custom override");
+    }
+
+    // 2. Split gate_bypass_window_seconds (120s) from active_window_seconds (300s).
+    {
+        Harness h(tasks);
+        h.config.decision.enabled = true;
+        h.config.decision.speaking_gate = true;
+        h.config.decision.gate_bypass_window_seconds = 120;
+        h.config.chat.active_window_seconds = 300;
+        auto dec_state = std::make_shared<test::FakeDecisionClient::State>();
+        dec_state->answer = [](const provider::DecisionRequest &) { return gate_result(0.85, "group", 0.30); };
+        h.responder->decision = test::fake_decision_client(dec_state);
+        h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+            return std::vector{test::tool_call("reply", R"({"target":")" + line_number(history, "消息") +
+                                                            R"(","to_her":"called","style":"short","messages":["在的"]})")};
+        };
+        std::ignore = h.say(1, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 消息1")});
+        co_await h.responder->run_turn(k_chat);
+        require(dec_state->requests.empty(), "called turn bypasses gate");
+
+        // At +100s (<= 120s): gate still bypassed.
+        h.clock += 95; // +5 in say() = +100s
+        std::ignore = h.say(2, 20002, "小红", {onebot::text_segment("消息2")});
+        co_await h.responder->run_turn(k_chat);
+        require(dec_state->requests.empty(), "within gate_bypass_window_seconds (120s), gate is bypassed");
+
+        // At +130s (> 120s, <= 300s): gate RUNS, while active_window_seconds (300s) still marks active chat!
+        h.clock += 125; // +5 in say() = +130s
+        std::ignore = h.say(3, 20002, "小红", {onebot::text_segment("消息3")});
+        co_await h.responder->run_turn(k_chat);
+        require(dec_state->requests.size() == 1 && text_of(h.model->requests.back().back()).contains("你正在这段对话里"),
+                "past 120s gate runs while 300s active_window_seconds still applies to rhythm/active chat");
+
+        // With gate_bypass_window_seconds = 0: never bypass gate even immediately after reply.
+        h.config.decision.gate_bypass_window_seconds = 0;
+        std::ignore = h.say(4, 20002, "小红", {onebot::text_segment("消息4")});
+        co_await h.responder->run_turn(k_chat);
+        require(dec_state->requests.size() == 2, "gate_bypass_window_seconds=0 never bypasses speaking gate");
+    }
+
+    // 3. refresh() mid-turn does NOT call expression_notes() / embedding backend again.
+    {
+        Harness h(tasks);
+        h.config.learning.enabled = true;
+        h.config.memory.enabled = true;
+        require(h.store.learn_expression(k_chat, "聊天气", "说好冷", 10).has_value(), "seed expression");
+        usize embed_calls = 0;
+        retrieval::Retriever retriever(h.config.memory, h.store);
+        retriever.backend = [&](std::vector<std::string> texts, std::string) -> Task<Result<std::vector<retrieval::Vector>>> {
+            ++embed_calls;
+            co_return std::vector<retrieval::Vector>(texts.size(), retrieval::Vector{1, 0});
+        };
+        require(co_await retriever.backfill({learn::expression_text("聊天气", "说好冷")}) == 0, "backfill expression");
+        embed_calls = 0;
+        memory::Memory mem(h.config.memory, "莉莉娅", 480, h.store, retriever);
+        h.responder->memory = &mem;
+        h.responder->spawn = [](Task<>) {};
+        h.responder->pause = [&](const store::ChatKey &, i64) -> Task<> {
+            std::ignore = h.say(2, 20002, "小红", {onebot::text_segment("补充一句新消息")});
+            co_return;
+        };
+        int rounds = 0;
+        h.model->answer = [&](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+            if (++rounds == 1) return std::vector{test::tool_call("wait", R"({"seconds":5,"reason":"等下文"})")};
+            return std::vector{test::tool_call("stay_silent", R"({"reason":"done"})")};
+        };
+        std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("今天好冷")});
+        co_await h.responder->run_turn(k_chat);
+        require(rounds == 2 && embed_calls == 1,
+                std::format("refresh() does not re-call expression_notes() embedding backend (got {} calls)", embed_calls));
+    }
+
+    co_await tasks.join();
+}
+
+Task<> test_sender_names_cache_and_send_sticker_by_id() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("lilia-test-cache-sticker-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir / "stickers");
+    const auto png = *net::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nVQAAAAASUVORK5CYII=");
+    std::ofstream(dir / "stickers" / "a.png", std::ios::binary) << png;
+    h.config.data_dir = dir.string();
+    h.config.stickers.enabled = true;
+    sticker::Collector collector(h.config.stickers, dir, h.store, [&](Task<> task) { tasks.spawn(std::move(task)); });
+    h.responder->stickers = &collector;
+
+    // 1. sender_names cache skipped when typos.enabled == false, lazily seeded once when enabled, updated on ingest.
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        return std::vector{test::tool_call("reply", R"({"target":")" + line_number(history, "你好") +
+                                                        R"(","to_her":"called","style":"short","messages":["收到"]})")};
+    };
+    std::ignore = h.say(1, 20001, "阿紫", {onebot::at_segment(k_self), onebot::text_segment(" 你好")});
+    co_await h.responder->run_turn(k_chat);
+    require(!h.responder->chats[k_chat].sender_names.has_value(), "typos disabled skips seeding sender_names cache");
+
+    h.config.chat.typos.enabled = true;
+    std::ignore = h.say(2, 20002, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 你好")});
+    co_await h.responder->run_turn(k_chat);
+    const auto &cached_names = h.responder->chats[k_chat].sender_names;
+    require(cached_names.has_value() && cached_names->contains("阿紫") && cached_names->contains("小明"),
+            "casual reply lazily seeds ChatState::sender_names once from SQLite");
+    std::ignore = h.say(3, 20003, "新群友", {onebot::text_segment("来了")});
+    require(h.responder->chats[k_chat].sender_names->contains("新群友"), "ingest incrementally updates ChatState::sender_names");
+
+    // 2. send_sticker via sticker_by_id: accepts registered, rejects pending and rejected.
+    const auto reg_id = *h.store.add_sticker({.sha1 = "reg1", .path = "stickers/a.png", .media_type = "image/png", .first_seen = 1});
+    std::ignore = h.store.describe_sticker(reg_id, "笑死", "笑死", "registered");
+    const auto pend_id = *h.store.add_sticker({.sha1 = "pend1", .path = "stickers/a.png", .media_type = "image/png", .first_seen = 1});
+    const auto rej_id = *h.store.add_sticker({.sha1 = "rej1", .path = "stickers/a.png", .media_type = "image/png", .first_seen = 1});
+    std::ignore = h.store.describe_sticker(rej_id, "坏图", "", "rejected");
+
+    h.model->requests.clear();
+    h.outgoing.clear();
+    h.model->answer = [pend_id, rej_id, reg_id](const provider::History &history,
+                                                const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) {
+            if (text_of(history.back()).contains("没有这个编号的表情包")) {
+                return std::vector{test::tool_call("send_sticker", std::format(R"({{"sticker":"s{}"}})", reg_id), "ss3")};
+            }
+            return std::vector{test::tool_call("stay_silent", R"({"reason":"done"})")};
+        }
+        return std::vector{
+            test::tool_call("send_sticker", std::format(R"({{"sticker":"s{}"}})", pend_id), "ss1"),
+            test::tool_call("send_sticker", std::format(R"({{"sticker":"s{}"}})", rej_id), "ss2"),
+        };
+    };
+    std::ignore = h.say(4, 20001, "阿紫", {onebot::at_segment(k_self), onebot::text_segment(" 发个表情")});
+    co_await h.responder->run_turn(k_chat);
+    require(h.outgoing.size() == 1 && h.outgoing.front().front().type == "image",
+            "send_sticker rejects pending/rejected and sends registered sticker via sticker_by_id");
+
+    co_await tasks.join();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -3762,7 +4343,13 @@ int main() {
                            &test_speaking_gate,
                            &test_auto_stop_and_combos,
                            &test_gate_passed_skips_unsure_drop,
-                           &test_window_image_hysteresis_and_earlier_snapshot}) {
+                           &test_window_image_hysteresis_and_earlier_snapshot,
+                           &test_context_exhausted_recovery,
+                           &test_records_weight_and_anti_thrash,
+                           &test_synchronized_image_and_log_trim,
+                           &test_frozen_rows_and_gate_unfrozen,
+                           &test_gate_bypass_window_and_refresh_no_embed,
+                           &test_sender_names_cache_and_send_sticker_by_id}) {
             lighter::EventLoop loop;
             auto task = test();
             loop.schedule(task);

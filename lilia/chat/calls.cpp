@@ -108,15 +108,18 @@ Task<std::optional<std::vector<provider::OutputItem>>> call_model(Responder *r, 
     co_return *std::move(items);
 }
 
-Task<std::optional<std::vector<provider::OutputItem>>> call_chat(Responder *r, std::string_view purpose, const store::ChatKey &chat,
-                                                                 const provider::History &history,
-                                                                 const std::vector<provider::ToolDefinition> &tools) {
+Task<Result<std::vector<provider::OutputItem>>> call_chat(Responder *r, std::string_view purpose, const store::ChatKey &chat,
+                                                          const provider::History &history,
+                                                          const std::vector<provider::ToolDefinition> &tools) {
     const usize link_count = 1 + r->fallbacks.size();
     const auto plan = r->chat_breaker.select(link_count);
     if (plan.candidates.empty()) {
         log::warn("all chat models cooling down for {}; earliest retry in {}s", describe(chat), plan.retry_in_seconds);
-        co_return std::nullopt;
+        co_return lighter::outcome_error(
+            Error::api("cooldown", std::format("all chat models cooling down; earliest retry in {}s", plan.retry_in_seconds), "", true));
     }
+    std::optional<Error> context_error;
+    std::optional<Error> last_error;
     for (const usize idx : plan.candidates) {
         auto guard = r->chat_breaker.begin_attempt(idx);
         provider::Provider &provider = idx == 0 ? r->model : r->fallbacks[idx - 1].provider;
@@ -127,15 +130,18 @@ Task<std::optional<std::vector<provider::OutputItem>>> call_chat(Responder *r, s
         if (items) {
             r->chat_breaker.record_success(idx);
             guard.release();
-            co_return items;
+            co_return *std::move(items);
         }
         const auto rested = r->chat_breaker.record_failure(idx, failure);
         guard.release();
         if (rested > 0) {
             log::warn("model {} is resting for {}s; other links answer meanwhile", model, rested);
         }
+        if (failure.code == ErrorCode::CONTEXT_EXHAUSTED && !context_error) context_error = failure;
+        last_error = std::move(failure);
     }
-    co_return std::nullopt;
+    if (context_error) co_return lighter::outcome_error(*std::move(context_error));
+    co_return lighter::outcome_error(last_error ? *std::move(last_error) : Error::protocol("chat model call failed"));
 }
 
 std::string final_text(const std::vector<provider::OutputItem> &items) {

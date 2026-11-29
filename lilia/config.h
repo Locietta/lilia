@@ -138,8 +138,9 @@ struct ChatConfig {
     TypoConfig typos;
     /// How long a turn waits for the pictures of new messages to be fetched.
     u32 image_wait_seconds = 5;
-    /// Input plus output tokens per local calendar day across all chats
-    /// (calls made for them; learning has its own budget).
+    /// Billable-equivalent tokens (uncached input, output, cache writes, and
+    /// 0.1x cache reads) per local calendar day across all chats (calls made
+    /// for them; learning has its own budget).
     u64 daily_token_budget = 2'000'000;
     usize max_reply_bytes = 1'500;
     /// Safety limits (characters) per model style, about twice what the
@@ -284,11 +285,11 @@ struct SearchEngineConfig {
 
 /// How search_web looks things up: every engine at once, their results
 /// merged (engines fail differently: on 2026-10-23 DeepSeek's was best for
-/// fresh Chinese news, Exa's for official pages), and a helper model sums up
-/// what they found.
+/// fresh Chinese news, Exa's for official pages) and returned directly to
+/// the chat model in bounded excerpts.
 struct SearchConfig {
     std::vector<SearchEngineConfig> engines;
-    /// Results asked of each engine and shown to the summing-up call.
+    /// Results asked of each engine.
     u32 results = 3;
     /// When no engine found anything, a model searches with its host's own
     /// web_search tool (DeepSeek's and Claude's have one; OpenCode drops
@@ -370,6 +371,10 @@ struct DecisionConfig {
     /// speaking_gate: when p(mid_burst) >= threshold, pause briefly once before re-evaluating.
     double gate_mid_burst_threshold = 0.75;
     u32 gate_mid_burst_wait_seconds = 4;
+    /// Seconds after lilia's last reply during which unaddressed group turns
+    /// bypass the speaking gate (keeps fast follow-ups while prompt cache is
+    /// warm); 0 means never bypass the gate when unaddressed.
+    u32 gate_bypass_window_seconds = 120;
     /// Include archived images of new messages in speaking_gate input.
     bool gate_images = true;
 };

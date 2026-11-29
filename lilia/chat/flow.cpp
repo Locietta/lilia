@@ -1,12 +1,14 @@
 #include "flow.h"
 
 #include <algorithm>
+#include <array>
 #include <format>
 #include <set>
 #include <utility>
 
 #include <lilia/chat/context.h>
 #include <lilia/chat/delivery.h>
+#include <lilia/text.h>
 
 namespace lilia::chat {
 
@@ -16,6 +18,78 @@ constexpr usize k_repeat_max_code_points = 20;
 constexpr i64 k_burst_span_seconds = 12;
 constexpr i64 k_seconds_per_minute = 60;
 constexpr usize k_burst_messages = 3;
+constexpr u32 k_called_substantive_quiet_seconds = 1;
+constexpr usize k_called_substantive_min_code_points = 12;
+constexpr usize k_called_terminal_min_code_points = 4;
+
+constexpr std::array<std::string_view, 8> k_media_placeholders{
+    "[图片", "[表情", "[语音", "[视频", "[文件", "[聊天记录", "[转发", "[卡片",
+};
+
+constexpr std::array<std::string_view, 16> k_continuation_suffixes{
+    ":", "：", ",", "，", "、", "..", "……", "—", "-", "(", "（", "[", "「", "『", "“", "\"",
+};
+
+constexpr std::array<std::string_view, 7> k_terminal_suffixes{
+    "?", "？", "!", "！", "。", "~", "～",
+};
+
+std::string strip_media_placeholders(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (usize i = 0; i < text.size();) {
+        const auto rest = text.substr(i);
+        const bool is_placeholder =
+            std::ranges::any_of(k_media_placeholders, [&](std::string_view prefix) { return rest.starts_with(prefix); });
+        if (is_placeholder) {
+            if (const auto close = text.find(']', i + 1); close != std::string_view::npos) {
+                i = close + 1;
+                continue;
+            }
+        }
+        out.push_back(text[i++]);
+    }
+    return out;
+}
+
+bool is_substantive_called_text(std::string_view raw) {
+    auto body = without_quote(raw);
+    while (body.starts_with('@')) {
+        const auto space = body.find_first_of(" \t\r\n");
+        if (space == std::string_view::npos) return false;
+        body = trim(body.substr(space + 1));
+    }
+    if (body.empty()) return false;
+    // Bare URLs often precede a follow-up question in the next bubble.
+    if ((body.starts_with("http://") || body.starts_with("https://")) && body.find_first_of(" \t\r\n") == std::string_view::npos) {
+        return false;
+    }
+    const std::string stripped = strip_media_placeholders(body);
+    auto clean = trim(stripped);
+    if (clean.empty()) return false;
+    if ((clean.starts_with("http://") || clean.starts_with("https://")) && clean.find_first_of(" \t\r\n") == std::string_view::npos) {
+        return false;
+    }
+    for (const auto suffix : k_continuation_suffixes) {
+        if (clean.ends_with(suffix)) return false;
+    }
+    bool has_terminal = false;
+    for (;;) {
+        bool stripped_one = false;
+        for (const auto suffix : k_terminal_suffixes) {
+            if (clean.ends_with(suffix)) {
+                clean.remove_suffix(suffix.size());
+                clean = trim(clean);
+                has_terminal = true;
+                stripped_one = true;
+                break;
+            }
+        }
+        if (!stripped_one) break;
+    }
+    if (has_terminal) return count_code_points(clean) >= k_called_terminal_min_code_points;
+    return count_code_points(clean) >= k_called_substantive_min_code_points;
+}
 
 } // namespace
 
@@ -40,6 +114,25 @@ i64 debounce_wait(const Flow &flow, const ChatConfig &settings, i64 now) {
     auto quiet = called ? settings.called_quiet_seconds : active ? settings.active_quiet_seconds : settings.debounce_quiet_seconds;
     auto age = called ? settings.called_max_seconds : active ? settings.active_max_seconds : settings.debounce_max_seconds;
     if (quiet == 0 || age == 0) return 0;
+    if (flow.addressed) {
+        const auto addr_it = std::ranges::find(flow.unseen, *flow.addressed, &store::StoredMessage::message_id);
+        if (addr_it != flow.unseen.end()) {
+            if (is_notice(*addr_it)) {
+                if (addr_it->sender_name == k_reminder_sender) return 0;
+            } else {
+                const store::StoredMessage *latest_caller = &*addr_it;
+                for (auto it = flow.unseen.rbegin(); it != flow.unseen.rend(); ++it) {
+                    if (!it->from_self && !is_notice(*it) && it->sender_id == addr_it->sender_id) {
+                        latest_caller = &*it;
+                        break;
+                    }
+                }
+                if (is_substantive_called_text(latest_caller->text)) {
+                    quiet = std::min<u32>(quiet, k_called_substantive_quiet_seconds);
+                }
+            }
+        }
+    }
     const i64 first = flow.first_arrival.value_or(flow.last_arrival);
     if (!called && count >= k_burst_messages && flow.last_arrival >= first && flow.last_arrival - first <= k_burst_span_seconds) {
         quiet = std::min<u32>(quiet, 4);

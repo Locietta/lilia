@@ -149,8 +149,19 @@ struct Responder {
         /// Only rows with `row_id > *image_anchor_row` attach inline images;
         /// initialized on window start/trim and advanced monotonically on 2x-then-1x image overflow.
         std::optional<i64> image_anchor_row;
+        /// Frozen per-row text and attached inline media captured on first
+        /// main-model render so late Archiver updates or recalls never mutate
+        /// earlier cached prefix rows in-place; cleared on anchor move.
+        struct FrozenRow {
+            std::string text;
+            std::vector<store::MediaRecord> media;
+        };
+        std::map<i64, FrozenRow> frozen_rows;
         /// Whom each shown row is said to, by row; a row's never change.
         std::map<i64, LineEdges> edges;
+        /// Cached display names/cards seen in this chat (for typo name
+        /// protection); lazily seeded once from SQLite and updated on ingest.
+        std::optional<std::unordered_set<std::string>> sender_names;
         /// Set when a message comes in; ends a model wait in a private chat.
         std::shared_ptr<lighter::Event> arrival = std::make_shared<lighter::Event>();
     };
@@ -158,13 +169,15 @@ struct Responder {
     /// The chat log a turn shows, oldest first: everything after the chat's
     /// anchor. Between trims it only grows, so the prompts built on it share
     /// a cacheable prefix (MaiBot's 2x-then-1x trimming). Past twice
-    /// `context_messages` or `context_bytes` the anchor moves to keep the
-    /// newest `context_messages` within `context_bytes`, and what it passed
-    /// is summarised (memory::Memory::summarize_window). With a summarizer
-    /// the summary comes first: the window keeps growing until it is stored
-    /// (at most 2.5x), so the dropped lines are never neither shown nor
-    /// summarised.
-    std::vector<store::StoredMessage> log_window(const store::ChatKey &chat);
+    /// `context_messages` or `context_bytes` (including `state.records` weight
+    /// at turn start) the anchor moves to keep the newest `context_messages`
+    /// within `context_bytes`, and what it passed is summarised
+    /// (memory::Memory::summarize_window). With a summarizer the summary comes
+    /// first: the window keeps growing until it is stored (at most 2.5x), so
+    /// the dropped lines are never neither shown nor summarised. Pass the
+    /// running `active_cycle` mid-turn so current-turn tool results are never
+    /// evicted before the next round sees them.
+    std::vector<store::StoredMessage> log_window(const store::ChatKey &chat, u64 active_cycle = 0);
 
     const Config &config;
     store::Store &store;

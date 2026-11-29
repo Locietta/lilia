@@ -105,7 +105,6 @@ std::deque<TurnRecord> restore_records(const std::vector<store::PlannerTurn> &tu
 /// Which model tools a chat offers.
 struct TurnToolSet {
     bool memory = false;      ///< search_history
-    bool people = false;      ///< look_up_person
     bool web = false;         ///< search_web
     bool stickers = false;    ///< find_sticker and send_sticker
     bool archive = false;     ///< view_sticker for archived message media
@@ -113,7 +112,7 @@ struct TurnToolSet {
     bool expressions = false; ///< find_expressions
     bool react = false;       ///< react (groups only)
     bool onebot = false;      ///< read-only OneBot actions and recall_own_message
-    bool facts = false;       ///< remember, update_fact, forget_fact
+    bool facts = false;       ///< look_up_person, remember, update_fact, forget_fact
     bool scripts = false;     ///< sandboxed scratch computations
     bool jargon = false;      ///< look_up_term
 };

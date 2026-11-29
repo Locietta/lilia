@@ -114,7 +114,7 @@ std::string self_state(Responder *r, const store::ChatKey &chat, std::string_vie
                 if (!inner) continue;
                 const auto &call = *inner;
                 if (call.name != "reply" && call.name != "stay_silent" && call.name != "wait" && call.name != "repeat" &&
-                    call.name != "send_sticker" && call.name != "poke") {
+                    call.name != "send_sticker" && call.name != "poke" && call.name != "react") {
                     continue;
                 }
 
