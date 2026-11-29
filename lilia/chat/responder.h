@@ -143,6 +143,12 @@ struct Responder {
         /// Where the anchor moves once the window summary of the lines up to
         /// it is stored; nullopt: no move waiting.
         std::optional<i64> pending_anchor;
+        /// Cached `memory->earlier(chat)` snapshot for the current `log_anchor`,
+        /// keeping `contents[0]` immutable between window trims for prefix caching.
+        std::optional<std::string> window_earlier;
+        /// Only rows with `row_id > *image_anchor_row` attach inline images;
+        /// initialized on window start/trim and advanced monotonically on 2x-then-1x image overflow.
+        std::optional<i64> image_anchor_row;
         /// Whom each shown row is said to, by row; a row's never change.
         std::map<i64, LineEdges> edges;
         /// Set when a message comes in; ends a model wait in a private chat.

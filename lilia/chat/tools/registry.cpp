@@ -256,17 +256,22 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
     {
         tools.push_back({
             .name = "reply",
-            .description = "开口说话，回应其中一条消息：messages 每项是你按一次发送的 QQ 气泡，通常只发一条",
+            .description =
+                "开口说话，回应其中一条消息：messages 每项是你按一次发送的 QQ 气泡，简短接话发 1 条，想展开或推进话题时可自然连发 2-3 条",
             .input_schema =
                 {.properties = {{"target", property("string", "要回应的消息编号，例如 \"#18345\"")},
                                 {"to_her", property("string", "那条消息是不是在对你说：called | likely | group | unsure | no")},
                                 {"quote", property("boolean", "是否引用那条消息")},
                                 {"at", property("boolean", "是否 @ 对方（群聊中有效）")},
-                                {"style", property("string", "short：一个气泡，几个词到一句短话，闲聊默认；normal：最多三个短气泡；long：一"
-                                                             "个长气泡，认真回答、解释或长段子。to_her 为 group/no/unsure 时只发 short")},
+                                {"style",
+                                 property(
+                                     "string",
+                                     "short：一个短气泡，简短接话或第一反应；normal：最多三个短气泡，聊得起劲或想顺着推进话题时用；long：一"
+                                     "个长气泡，认真回答、解释或长段子。to_her 为 no（或不在对话中的 unsure）时只发 short，为 group "
+                                     "或对话中的 unsure 时最多发 normal")},
                                 {"messages",
                                  {.type = "array",
-                                  .description = "1-3 条字符串，每项是一个 QQ 气泡；通常只发一条",
+                                  .description = "1-3 条字符串，每项是一个 QQ 气泡",
                                   .items = glz::read_json<glz::generic>(R"({"type":"string"})").value()}}},
                  .required = {"target", "to_her", "style", "messages"}},
         });
@@ -752,6 +757,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
 
     handlers.push_back(ToolHandler{
         .name = "reply",
+        .effect = ToolEffect::ACTION,
         .run = [&ctx](const provider::ToolCall &, Plan plan, i64 turn_id) -> Task<Step> {
             // A reply must contain the text to send.
             if (plan.messages.empty()) co_return Step{.receipt = "没有发：messages 是空的，把你要说的话写进 messages。"};
@@ -777,6 +783,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
         .name = "find_sticker",
         .available = offered.stickers,
         .limit = k_max_sticker_finds,
+        .effect = ToolEffect::QUERY,
         .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
             const auto feeling = string_field(call.input, "feeling");
             const auto candidates = co_await detail::find_stickers(ctx.responder, feeling);
@@ -795,10 +802,19 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
         .name = "view_sticker",
         .available = offered.stickers || offered.archive,
         .limit = k_max_sticker_views,
+        .effect = ToolEffect::QUERY,
         .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
             const auto unavailable = [] { return Step{.receipt = "这枚表情的图现在看不了（文件缺失或格式/大小不支持）"}; };
+            const auto to_cached = [](const image::Picture &raw) {
+                return CachedPicture{
+                    .media_type = raw.media_type,
+                    .base64 = net::base64_encode(raw.bytes),
+                    .animation_note = image::animation_note(raw),
+                    .animated = raw.animated,
+                };
+            };
             std::optional<store::Sticker> chosen;
-            std::optional<image::Picture> picture;
+            std::optional<CachedPicture> picture;
             std::string prefix;
             std::string label;
             const auto *sticker_arg = field(call.input, "sticker");
@@ -830,8 +846,15 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                 } else {
                     const auto bytes = ctx.responder->stickers->read(*chosen);
                     if (bytes) {
-                        picture = image::for_model(*bytes, 1024, 400 * 1024, true);
-                        cache.remember(chosen->sha1, picture, true);
+                        if (const auto raw = image::for_model(*bytes, 1024, 400 * 1024, true)) {
+                            if (raw->media_type == "image/webp")
+                                co_return Step{.receipt = "这是 WebP 表情；当前查看工具只支持 GIF/PNG/JPEG，WebP 看不了。"};
+                            if (const auto *stored = cache.remember(chosen->sha1, raw, true)) {
+                                picture = *stored;
+                            } else {
+                                picture = to_cached(*raw);
+                            }
+                        }
                     }
                 }
                 label = sticker::handle(*chosen) + " 的画面：";
@@ -882,8 +905,17 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                             attempted_paths.insert(record.path);
                             std::ostringstream buffer;
                             buffer << file.rdbuf();
-                            picture = image::for_model(buffer.str(), 1024, 400 * 1024, true);
-                            ctx.responder->picture_cache.remember(record.sha1, picture, true);
+                            const auto raw = image::for_model(buffer.str(), 1024, 400 * 1024, true);
+                            if (!raw) continue;
+                            if (raw->media_type == "image/webp") {
+                                reason = "WebP 暂不支持查看";
+                                continue;
+                            }
+                            if (const auto *stored = ctx.responder->picture_cache.remember(record.sha1, raw, true)) {
+                                picture = *stored;
+                            } else {
+                                picture = to_cached(*raw);
+                            }
                         }
                         if (!picture) continue;
                         if (picture->media_type == "image/webp") {
@@ -920,8 +952,9 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                                              current(chosen->description), current(chosen->usage)),
                       .ok = true};
             step.extra.push_back(provider::TextPart{.text = std::move(label)});
-            if (picture->animated) step.extra.push_back(provider::TextPart{.text = image::animation_note(*picture)});
-            step.extra.push_back(provider::ImagePart{.media_type = picture->media_type, .data = net::base64_encode(picture->bytes)});
+            if (picture->animated && !picture->animation_note.empty())
+                step.extra.push_back(provider::TextPart{.text = picture->animation_note});
+            step.extra.push_back(provider::ImagePart{.media_type = picture->media_type, .data = picture->base64});
             // Ending on text keeps the stable part of the history explicitly cached.
             step.extra.push_back(provider::TextPart{.text = "（以上是表情画面，结合上面的描述、标签和用法看。）"});
             log::info("{} viewed sticker {}", detail::describe(ctx.chat), chosen->id);
@@ -933,6 +966,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
         // Any registered sticker by its number, usually one find_sticker showed.
         .name = "send_sticker",
         .available = offered.stickers,
+        .effect = ToolEffect::ACTION,
         .run = [&ctx](const provider::ToolCall &, Plan plan, i64) -> Task<Step> {
             auto &state = ctx.responder->chats[ctx.chat];
             if (ctx.responder->now() - state.last_sticker < ctx.responder->config.stickers.cooldown_seconds)
@@ -953,6 +987,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
     handlers.push_back(ToolHandler{
         // 复读: the message again, as it is (a sticker too).
         .name = "repeat",
+        .effect = ToolEffect::ACTION,
         .run = [&ctx](const provider::ToolCall &, Plan plan, i64) -> Task<Step> {
             const auto target = std::ranges::find(ctx.rows, plan.target, &store::StoredMessage::message_id);
             const auto again = target != ctx.rows.end() && !target->from_self ? sticker_again(*target) : std::nullopt;
@@ -979,6 +1014,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
     handlers.push_back(ToolHandler{
         .name = "wait",
         .stops = true,
+        .effect = ToolEffect::CONTROL,
         .run = [&ctx](const provider::ToolCall &, Plan plan, i64) -> Task<Step> {
             // MaiBot allows three waits in a row, then the turn rests.
             if (++ctx.waits > k_max_waits)
@@ -1023,6 +1059,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
     handlers.push_back(ToolHandler{
         .name = "poke",
         .available = offered.poke,
+        .effect = ToolEffect::ACTION,
         .run = [&ctx](const provider::ToolCall &, Plan plan, i64) -> Task<Step> {
             const i64 user = author_of(ctx, plan.target);
             if (user == 0 || user == ctx.responder->self.user_id) co_return Step{.receipt = "这条找不到可以戳的人。"};
@@ -1045,33 +1082,36 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
         .name = "search_history",
         .available = offered.memory,
         .limit = ctx.responder->config.memory.max_searches,
+        .effect = ToolEffect::QUERY,
         .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
             const auto hits = co_await ctx.responder->memory->search(ctx.chat, string_field(call.input, "query"));
             Step step{.receipt = memory::render_hits(hits), .ok = true};
-            // Every picture in the returned history segments is shown; the
-            // receipt names them as [图片], so keep the images and their labels.
-            bool any = false;
-            for (usize i = 0; i < hits.size(); ++i) {
+            // Attach up to k_max_search_history_images pictures in hit-relevance order
+            // so a photo-heavy search cannot bloat TurnRecord::extra for the rest of the window.
+            constexpr usize k_max_search_history_images = 4;
+            usize attached = 0;
+            for (usize i = 0; i < hits.size() && attached < k_max_search_history_images; ++i) {
                 auto messages = ctx.responder->store.messages_between(ctx.chat, hits[i].chunk.first_row, hits[i].chunk.last_row);
                 if (messages.has_error() || messages->empty()) continue;
                 auto found = pictures_of(ctx.responder->store, ctx.responder->config.data_dir, *messages, ctx.responder->picture_cache);
                 if (found.empty()) continue;
                 bool heading = false;
                 for (auto &[row, attachment] : found) {
-                    for (usize p = 0; p < attachment.parts.size(); ++p) {
+                    for (usize p = 0; p < attachment.parts.size() && attached < k_max_search_history_images; ++p) {
                         if (!heading) {
                             step.extra.push_back(provider::TextPart{.text = std::format("结果 {} 的图片：", i + 1)});
                             heading = true;
-                            any = true;
                         }
                         step.extra.push_back(provider::TextPart{.text = std::format("#{} 的图片：", row)});
                         if (p < attachment.notes.size() && !attachment.notes[p].empty())
                             step.extra.push_back(provider::TextPart{.text = std::move(attachment.notes[p])});
                         step.extra.push_back(std::move(attachment.parts[p]));
+                        ++attached;
                     }
+                    if (attached >= k_max_search_history_images) break;
                 }
             }
-            if (!any) co_return step;
+            if (attached == 0) co_return step;
             step.extra.push_back(provider::TextPart{.text = "（以上是搜索结果里的历史图片，结合上面的文字看。）"});
             co_return step;
         },
@@ -1082,6 +1122,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
         .name = "look_up_person",
         .available = offered.people,
         .limit = k_max_look_ups,
+        .effect = ToolEffect::QUERY,
         .run = [&ctx](const provider::ToolCall &, Plan plan, i64) -> Task<Step> {
             const i64 user = plan.self_target ? ctx.responder->self.user_id : author_of(ctx, plan.target);
             if (user == 0 && !plan.self_target) co_return Step{.receipt = "这条找不到是谁发的。"};
@@ -1107,6 +1148,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
         .name = "look_up_term",
         .available = offered.jargon,
         .limit = k_max_jargon_look_ups,
+        .effect = ToolEffect::QUERY,
         .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
             constexpr usize k_receipt_bytes = 600;
             const auto bounded = [&](std::string text) {
@@ -1131,6 +1173,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
         .name = "remember",
         .available = offered.facts || offered.people,
         .limit = k_max_facts_remember,
+        .effect = ToolEffect::HOUSEKEEPING,
         .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
             const auto target_raw = text_field(call.input, "target");
             const auto fact = text_field(call.input, "fact");
@@ -1177,6 +1220,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
         .name = "update_fact",
         .available = offered.facts || offered.people,
         .limit = k_max_facts_update,
+        .effect = ToolEffect::HOUSEKEEPING,
         .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
             auto fact_id = parse_fact_id(call.input, "fact_id");
             if (!fact_id) co_return Step{.receipt = "没有提供有效的事实编号（fact_id 填整数，如 42）。"};
@@ -1196,6 +1240,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
         .name = "forget_fact",
         .available = offered.facts || offered.people,
         .limit = k_max_facts_forget,
+        .effect = ToolEffect::HOUSEKEEPING,
         .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
             auto fact_id = parse_fact_id(call.input, "fact_id");
             if (!fact_id) co_return Step{.receipt = "没有提供有效的事实编号（fact_id 填整数，如 42）。"};
@@ -1214,6 +1259,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
         .name = "search_web",
         .available = offered.web,
         .limit = k_max_web_searches,
+        .effect = ToolEffect::QUERY,
         .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
             const auto online = co_await search_web(ctx.responder, ctx.chat, ctx.info, string_field(call.input, "query"));
             co_return Step{.receipt = online.text.empty() ? std::string("没查到。") : "查到的：" + online.text, .ok = online.completed};
@@ -1223,6 +1269,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
     handlers.push_back(ToolHandler{
         .name = "inspect_self",
         .limit = 1,
+        .effect = ToolEffect::QUERY,
         .run = [&ctx](const provider::ToolCall &, Plan, i64) -> Task<Step> {
             auto state_text = detail::self_state(ctx.responder, ctx.chat, ctx.presence);
             co_return Step{.receipt = std::move(state_text), .ok = true};
@@ -1233,6 +1280,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
         // Her own timer, kept in the store: it fires as a line of this chat.
         .name = "set_reminder",
         .limit = k_max_reminders_set,
+        .effect = ToolEffect::HOUSEKEEPING,
         .run = [&ctx](const provider::ToolCall &, Plan plan, i64) -> Task<Step> {
             auto pending = ctx.responder->store.pending_reminders(ctx.chat);
             if (pending.has_value() && pending->size() >= k_max_pending_reminders)
@@ -1256,6 +1304,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
         .name = "run_script",
         .available = offered.scripts,
         .limit = 2,
+        .effect = ToolEffect::QUERY,
         .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
             if (!ctx.responder->scripts_enabled) co_return Step{.receipt = "回放和探针禁用 run_script。"};
             const auto workspace =
@@ -1270,6 +1319,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
         .name = "find_expressions",
         .available = offered.expressions,
         .limit = k_max_expression_finds,
+        .effect = ToolEffect::QUERY,
         .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
             const auto situation = string_field(call.input, "situation");
             if (situation.empty()) co_return Step{.receipt = "situation 不能为空。"};
@@ -1288,6 +1338,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
         .name = "react",
         .available = offered.react,
         .limit = k_max_reacts,
+        .effect = ToolEffect::ACTION,
         .run = [&ctx](const provider::ToolCall &, Plan plan, i64) -> Task<Step> {
             const auto target = std::ranges::find(ctx.rows, plan.target, &store::StoredMessage::message_id);
             if (target == ctx.rows.end()) co_return Step{.receipt = "没找到这条消息。"};
@@ -1308,6 +1359,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
         .name = "recall_own_message",
         .available = offered.onebot,
         .limit = k_max_own_recalls,
+        .effect = ToolEffect::HOUSEKEEPING,
         .run = [&ctx](const provider::ToolCall &, Plan plan, i64) -> Task<Step> {
             const auto target = std::ranges::find(ctx.rows, plan.target, &store::StoredMessage::message_id);
             if (target == ctx.rows.end()) co_return Step{.receipt = "没找到这条消息。"};
@@ -1324,6 +1376,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
 
     handlers.push_back(ToolHandler{
         .name = "find_tools",
+        .effect = ToolEffect::QUERY,
         .run = [&ctx, onebot_enabled = offered.onebot](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
             co_return Step{.receipt =
                                render_tool_definitions(ctx.deferred, ctx.mcp_tools, string_field(call.input, "query"), onebot_enabled),
@@ -1335,6 +1388,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
         .name = "query_onebot_action",
         .available = offered.onebot,
         .limit = k_max_onebot_queries,
+        .effect = ToolEffect::QUERY,
         .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
             const auto action_name = string_field(call.input, "action");
             const auto *entry = onebot::find_readonly_action(action_name);
@@ -1446,6 +1500,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
 
     handlers.push_back(ToolHandler{
         .name = "cancel_reminder",
+        .effect = ToolEffect::HOUSEKEEPING,
         .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
             const auto id = parse_reminder(string_field(call.input, "reminder"));
             auto ended = id ? ctx.responder->store.end_reminder(ctx.chat, *id, "cancelled") : Result<bool>(false);
@@ -1458,6 +1513,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
     handlers.push_back(ToolHandler{
         .name = "stay_silent",
         .stops = true,
+        .effect = ToolEffect::CONTROL,
         .run = [](const provider::ToolCall &, Plan plan, i64) -> Task<Step> {
             co_return Step{.receipt = "好。", .next = Next::END, .ended = plan.reason, .ok = true};
         },

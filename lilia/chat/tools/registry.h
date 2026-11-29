@@ -66,6 +66,15 @@ struct ToolContext {
     std::move_only_function<lighter::Task<detail::Delivered>(Plan)> reply_to;
 };
 
+/// Whether a tool gathers information, updates state, acts visibly in chat,
+/// or controls loop flow (used by end-of-round auto-stop).
+enum struct ToolEffect {
+    QUERY,
+    HOUSEKEEPING,
+    ACTION,
+    CONTROL,
+};
+
 /// One model tool: whether the chat offers it this turn, how often a turn
 /// may call it, and what a call does.
 struct ToolHandler {
@@ -73,6 +82,7 @@ struct ToolHandler {
     bool available = true;
     usize limit = std::numeric_limits<usize>::max(); ///< calls per turn
     bool stops = false;                              ///< the turn may stop here (wait, stay_silent)
+    ToolEffect effect = ToolEffect::QUERY;
     /// A call, its arguments as read and its planner_turns row.
     std::move_only_function<lighter::Task<Step>(const provider::ToolCall &, Plan, i64)> run;
     usize used = 0; ///< calls run this turn

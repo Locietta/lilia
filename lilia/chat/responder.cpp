@@ -285,6 +285,8 @@ std::vector<store::StoredMessage> Responder::log_window(const store::ChatKey &ch
         trim_records(state.records, anchor, k_kept_turns);
         state.log_anchor = anchor;
         state.pending_anchor.reset();
+        state.window_earlier.reset();
+        state.image_anchor_row.reset();
     };
     if (state.log_anchor) {
         // While the lines the window would drop are being summarised, it keeps
@@ -321,12 +323,16 @@ std::vector<store::StoredMessage> Responder::log_window(const store::ChatKey &ch
     auto recent = newest();
     if (recent.empty()) {
         state.log_anchor.reset();
+        state.window_earlier.reset();
+        state.image_anchor_row.reset();
         return {};
     }
     const bool first = !state.log_anchor;
     // (The very first anchor has nothing to trim.)
     if (first) {
         state.log_anchor = recent.front().row_id - 1;
+        state.window_earlier.reset();
+        state.image_anchor_row.reset();
         // After a restart her rounds about the shown lines come back from
         // planner_turns, so she still knows why she said what she said.
         if (state.records.empty()) {

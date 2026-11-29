@@ -79,27 +79,29 @@ provider::DecisionRequest build_speaking_gate_request(const ChatInfo &info, cons
         "should_engage",
         provider::DecisionQuestion{
             .kind = provider::DecisionQuestionKind::NOUL,
-            .instructions = std::format("作为群成员“{}”，此时新消息没有直接@"
-                                        "、引用或点名她。判断这些新消息是否值得她现在介入回应（包括回复、接梗、简短附和或表情回应）。"
-                                        "值得介入的情况：延续她刚参与的话题并向她追问、向全群开放提问且尚有补充空间、有趣的吐槽/"
-                                        "分享自然适合插一句、或大家正在起哄复读。"
-                                        "不值得介入（应保持沉默）的情况：两人在明确互相点名/@对聊、技术/"
-                                        "事务问题已由他人解决并收尾、纯礼貌道谢/晚安/结束语、或她已在同一话题多次发言且没人继续问她。",
-                                        name),
+            .instructions =
+                std::format("作为群成员“{}”，此时新消息没有直接@"
+                            "、引用或点名她。判断这些新消息是否值得她现在介入回应（包括回复、接梗、顺着推进话题、简短附和或表情回应）。"
+                            "值得介入的情况：延续她刚参与的话题（包括顺着她的话接茬、评论、反应或追问）、向全群开放提问且尚有补充空间、"
+                            "有趣的吐槽/分享自然适合接话或展开聊几句、或大家正在起哄复读。"
+                            "不值得介入（应保持沉默）的情况：两人在明确互相点名/@对聊、技术/"
+                            "事务问题已由他人解决并收尾、纯礼貌道谢/晚安/告别，或她已连说多次且群友明显没再接她的话茬、话题已自然冷场。",
+                            name),
         });
 
     request.questions.emplace(
-        "addressee", provider::DecisionQuestion{
-                         .kind = provider::DecisionQuestionKind::CHOICE,
-                         .instructions = "最新这一轮群聊消息主要是说给谁听的？",
-                         .criteria =
-                             {
-                                 {"to_lilia", std::format("虽然没@或点名，但明显是在顺着{}刚才的话继续问她或回应她", name)},
-                                 {"group", "面向全群的开放话题、提问、分享或起哄，任何群友都可以自然接话"},
-                                 {"others", std::format("群友之间互相点名/@的对聊、双人对话，或针对特定他人的问答，与{}无关", name)},
-                                 {"closing", "话题收尾、礼貌道谢、告别、已解决的确认或无信息量的纯附和"},
-                             },
-                     });
+        "addressee",
+        provider::DecisionQuestion{
+            .kind = provider::DecisionQuestionKind::CHOICE,
+            .instructions = "最新这一轮群聊消息主要是说给谁听的？",
+            .criteria =
+                {
+                    {"to_lilia", std::format("虽然没@或点名，但明显是在顺着{}刚才的话继续聊、评论、接梗或追问她", name)},
+                    {"group", "面向全群的开放话题、提问、分享或起哄，任何群友都可以自然接话"},
+                    {"others", std::format("群友之间互相点名/@的对聊、双人对话，或针对特定他人的问答，与{}无关", name)},
+                    {"closing", "明确的告别、晚安、纯礼貌道谢，或事务问题已彻底解决的收尾确认（顺着话题的吐槽或反应不算收尾）"},
+                },
+        });
 
     request.questions.emplace(
         "mid_burst",

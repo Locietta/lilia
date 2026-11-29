@@ -52,10 +52,17 @@ std::string rhythm_summary(const std::vector<store::StoredMessage> &rows, i64 fi
                            i64 active_window_seconds) {
     usize recent = 0;
     usize own = 0;
+    bool in_self_run = false;
     for (auto it = rows.rbegin(); it != rows.rend() && recent < 10; ++it) {
         if (is_notice(*it)) continue;
+        if (it->from_self) {
+            if (in_self_run) continue;
+            in_self_run = true;
+            ++own;
+        } else {
+            in_self_run = false;
+        }
         ++recent;
-        if (it->from_self) ++own;
     }
     if (recent == 0) return {};
 
@@ -95,7 +102,7 @@ std::string rhythm_summary(const std::vector<store::StoredMessage> &rows, i64 fi
     } else {
         out = std::format("本轮新消息 {} 条", count);
     }
-    out += std::format("。最近 {} 条里你发了 {} 条", recent, own);
+    out += std::format("。最近 {} 条里你发了 {} 次", recent, own);
     if (last_self_reply > 0 && now >= last_self_reply) {
         const i64 elapsed = now - last_self_reply;
         out += elapsed < k_seconds_per_minute ? std::format("，距你上次发言 {} 秒", elapsed) :

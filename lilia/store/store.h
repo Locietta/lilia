@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -73,6 +74,9 @@ struct Store {
 
     /// Media rows of one message, in segment order.
     Result<std::vector<MediaRecord>> message_media(const ChatKey &chat, i64 message_id);
+
+    /// Media rows of `message_ids` in `chat`, grouped by message id in segment order.
+    Result<std::map<i64, std::vector<MediaRecord>>> messages_media(const ChatKey &chat, std::span<const i64> message_ids);
 
     /// Replaces the plain-text projection of a stored message (e.g. once its
     /// images have been described).

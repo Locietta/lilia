@@ -116,7 +116,7 @@ struct ReplyGuard {
 /// Sends the model's reply and records what she said.
 lighter::Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vector<store::StoredMessage> log_lines,
                                  store::StoredMessage target, ChatInfo info, std::chrono::steady_clock::time_point model_started,
-                                 ReplyGuard *guard = nullptr);
+                                 ReplyGuard *guard = nullptr, bool in_active_chat = false);
 
 /// The model prompt for this kind of chat: `{situation}` in
 /// `prompt` becomes the group or private variant, then `values` are filled.

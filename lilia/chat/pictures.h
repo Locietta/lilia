@@ -3,6 +3,7 @@
 #include <chrono>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -21,22 +22,39 @@ namespace lilia::chat {
 // has learned read as their description instead; one it has not learned yet
 // goes as a picture too.
 
+/// A model-ready picture encoded once as base64, shared by content hash.
+struct CachedPicture {
+    std::string media_type;
+    std::string base64;
+    std::string animation_note;
+    bool animated = false;
+};
+
 /// Successful pictures read from the media archive, shared by content hash.
 /// Chat failures use the original native path spelling; viewers do not consult them.
 struct PictureCache {
     using Clock = std::chrono::steady_clock;
     std::copyable_function<Clock::time_point()> now = &Clock::now;
-    std::unordered_map<std::string, std::optional<image::Picture>> by_sha1;
+    std::unordered_map<std::string, CachedPicture> by_sha1;
     /// Viewer previews always contain re-encoded pixels, unlike passthrough pictures.
-    std::unordered_map<std::string, std::optional<image::Picture>> validated_by_sha1;
+    std::unordered_map<std::string, CachedPicture> validated_by_sha1;
     /// At most 256 chat failures, expiring after one minute to allow repairs.
     std::unordered_map<std::filesystem::path::string_type, Clock::time_point> chat_failures;
 
-    /// Both success caches share a 64 MiB payload budget and a 256-entry limit.
+    /// Both success caches share an 88 MiB base64 payload budget (~64 MiB raw) and a 256-entry limit.
     /// Validated entries must be usable viewer previews (PNG/JPEG only).
-    void remember(const std::string &sha1, const std::optional<image::Picture> &picture, bool validated = false);
+    /// Returns the cached entry on success, or nullptr if rejected/not cached.
+    const CachedPicture *remember(const std::string &sha1, const std::optional<image::Picture> &picture, bool validated = false);
     void remember_chat_failure(const std::filesystem::path &path);
 };
+
+/// Whether a stored media record is shown inline as a chat picture.
+bool is_shown_chat_media(const store::MediaRecord &record);
+
+/// Loads inline chat pictures for `rows` (only rows with `row_id > after_row`)
+/// from pre-fetched media records grouped by `message_id`.
+Pictures pictures_of_media(const std::filesystem::path &data_dir, const std::vector<store::StoredMessage> &rows,
+                           const std::map<i64, std::vector<store::MediaRecord>> &media_by_message, PictureCache &cache, i64 after_row = 0);
 
 /// The pictures of `rows` models should be shown, by row: the stored photos,
 /// and stickers stored without a description (hers have none: what she

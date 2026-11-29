@@ -21,23 +21,28 @@ std::optional<image::Picture> load(const std::filesystem::path &file) {
 
 } // namespace
 
-void PictureCache::remember(const std::string &sha1, const std::optional<image::Picture> &picture, bool validated) {
+const CachedPicture *PictureCache::remember(const std::string &sha1, const std::optional<image::Picture> &picture, bool validated) {
     // A failed local copy says nothing about other files with the same hash.
-    if (!picture || (validated && picture->media_type != "image/png" && picture->media_type != "image/jpeg")) return;
-    constexpr usize budget = 64 * 1024 * 1024;
-    const usize incoming = picture->bytes.size();
-    if (incoming > budget) return;
+    if (!picture || (validated && picture->media_type != "image/png" && picture->media_type != "image/jpeg")) return nullptr;
+    constexpr usize budget = 88 * 1024 * 1024;
+    CachedPicture entry{
+        .media_type = picture->media_type,
+        .base64 = net::base64_encode(picture->bytes),
+        .animation_note = image::animation_note(*picture),
+        .animated = picture->animated,
+    };
+    const usize incoming = entry.base64.size();
+    if (incoming > budget) return nullptr;
     auto &cache = validated ? validated_by_sha1 : by_sha1;
     cache.erase(sha1);
     usize retained = 0;
     for (const auto *entries : {&by_sha1, &validated_by_sha1})
-        for (const auto &[hash, value] : *entries)
-            if (value) retained += value->bytes.size();
+        for (const auto &[hash, value] : *entries) retained += value.base64.size();
     if (retained > budget - incoming || by_sha1.size() + validated_by_sha1.size() >= 256) {
         by_sha1.clear();
         validated_by_sha1.clear();
     }
-    cache.emplace(sha1, picture);
+    return &cache.emplace(sha1, std::move(entry)).first->second;
 }
 
 void PictureCache::remember_chat_failure(const std::filesystem::path &path) {
@@ -51,21 +56,26 @@ void PictureCache::remember_chat_failure(const std::filesystem::path &path) {
     chat_failures.insert_or_assign(key, inserted_at + std::chrono::minutes(1));
 }
 
-Pictures pictures_of(store::Store &store, const std::filesystem::path &data_dir, const std::vector<store::StoredMessage> &rows,
-                     PictureCache &cache) {
+bool is_shown_chat_media(const store::MediaRecord &record) {
+    if (record.status != "stored" || record.sha1.empty()) return false;
+    return record.kind == "image" || (record.kind == "sticker" && record.description.empty());
+}
+
+Pictures pictures_of_media(const std::filesystem::path &data_dir, const std::vector<store::StoredMessage> &rows,
+                           const std::map<i64, std::vector<store::MediaRecord>> &media_by_message, PictureCache &cache, i64 after_row) {
     Pictures out;
     const auto now = cache.now();
     std::erase_if(cache.chat_failures, [now](const auto &entry) { return entry.second <= now; });
     for (const auto &row : rows) {
-        auto media = store.message_media(row.chat, row.message_id);
-        if (!media.has_value()) continue;
-        for (const auto &record : *media) {
-            if (record.status != "stored" || record.sha1.empty()) continue;
-            if (record.kind != "image" && !(record.kind == "sticker" && record.description.empty())) continue;
-            const auto found = cache.by_sha1.find(record.sha1);
-            std::optional<image::Picture> picture;
-            if (found != cache.by_sha1.end()) {
-                picture = found->second;
+        if (row.row_id <= after_row) continue;
+        const auto media = media_by_message.find(row.message_id);
+        if (media == media_by_message.end()) continue;
+        for (const auto &record : media->second) {
+            if (!is_shown_chat_media(record)) continue;
+            const CachedPicture *cached = nullptr;
+            std::optional<CachedPicture> uncached;
+            if (const auto found = cache.by_sha1.find(record.sha1); found != cache.by_sha1.end()) {
+                cached = &found->second;
             } else {
                 const auto path = data_dir / record.path;
                 // Native string equality preserves UNC, drive-relative and
@@ -76,19 +86,52 @@ Pictures pictures_of(store::Store &store, const std::filesystem::path &data_dir,
                     if (failed->second > cache.now()) continue;
                     cache.chat_failures.erase(failed);
                 }
-                picture = load(path);
+                const auto picture = load(path);
                 if (!picture) {
                     cache.remember_chat_failure(path);
                     continue;
                 }
                 cache.chat_failures.erase(key);
-                cache.remember(record.sha1, picture);
+                cached = cache.remember(record.sha1, picture);
+                if (!cached) {
+                    uncached = CachedPicture{
+                        .media_type = picture->media_type,
+                        .base64 = net::base64_encode(picture->bytes),
+                        .animation_note = image::animation_note(*picture),
+                        .animated = picture->animated,
+                    };
+                    cached = &*uncached;
+                }
             }
-            if (!picture) continue;
             auto &shown = out[row.row_id];
-            shown.parts.push_back(provider::ImagePart{.media_type = picture->media_type, .data = net::base64_encode(picture->bytes)});
-            shown.notes.push_back(image::animation_note(*picture));
+            shown.parts.push_back(provider::ImagePart{.media_type = cached->media_type, .data = cached->base64});
+            shown.notes.push_back(cached->animation_note);
         }
+    }
+    return out;
+}
+
+Pictures pictures_of(store::Store &store, const std::filesystem::path &data_dir, const std::vector<store::StoredMessage> &rows,
+                     PictureCache &cache) {
+    if (rows.empty()) return {};
+    std::map<store::ChatKey, std::vector<i64>> ids_by_chat;
+    for (const auto &row : rows) ids_by_chat[row.chat].push_back(row.message_id);
+    if (ids_by_chat.size() == 1) {
+        const auto &[chat, ids] = *ids_by_chat.begin();
+        auto media = store.messages_media(chat, ids);
+        if (!media.has_value()) return {};
+        return pictures_of_media(data_dir, rows, *media, cache);
+    }
+    Pictures out;
+    for (const auto &[chat, ids] : ids_by_chat) {
+        auto media = store.messages_media(chat, ids);
+        if (!media.has_value()) continue;
+        std::vector<store::StoredMessage> chat_rows;
+        for (const auto &row : rows) {
+            if (row.chat == chat) chat_rows.push_back(row);
+        }
+        auto partial = pictures_of_media(data_dir, chat_rows, *media, cache);
+        for (auto &[row_id, attachment] : partial) out.emplace(row_id, std::move(attachment));
     }
     return out;
 }

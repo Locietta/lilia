@@ -176,26 +176,25 @@ void test_picture_failure_timing() {
     chat::PictureCache cache;
     const auto started = chat::PictureCache::Clock::now();
     auto now = started;
-    cache.now = [&now] { return now; };
-    // Advance the clock as production pictures_of queries each message's media.
-    // The second query simulates 30 seconds of work since the first failure.
-    struct PassClock {
-        chat::PictureCache::Clock::time_point &now;
+    usize clock_reads = 0;
+    cache.now = [&now, &clock_reads] {
+        // First read is the pass-level expiry sweep; subsequent reads happen once per failed file insertion.
+        if (clock_reads > 0) now += clock_reads == 2 ? std::chrono::milliseconds(30'000) : std::chrono::milliseconds(1);
+        ++clock_reads;
+        return now;
+    };
+    struct PassQueries {
         usize queries = 0;
-    } pass{now};
-    const auto advance = [](unsigned, void *context, void *statement, void *) -> int {
+    } pass;
+    const auto count_media_sql = [](unsigned, void *context, void *statement, void *) -> int {
         const std::string_view sql = sqlite3_sql(static_cast<sqlite3_stmt *>(statement));
-        if (sql.contains("FROM media")) {
-            auto &pass = *static_cast<PassClock *>(context);
-            ++pass.queries;
-            pass.now += pass.queries == 2 ? std::chrono::milliseconds(30'000) : std::chrono::milliseconds(1);
-        }
+        if (sql.contains("FROM media")) ++static_cast<PassQueries *>(context)->queries;
         return 0;
     };
-    sqlite3_trace_v2(db->database.value, SQLITE_TRACE_STMT, advance, &pass);
+    sqlite3_trace_v2(db->database.value, SQLITE_TRACE_STMT, count_media_sql, &pass);
     const auto pictures = chat::pictures_of(*db, dir, rows, cache);
     sqlite3_trace_v2(db->database.value, 0, nullptr, nullptr);
-    require(pictures.empty() && pass.queries == 257, "production picture pass checks all missing files");
+    require(pictures.empty() && pass.queries == 1, "production picture pass batches media into a single query");
     require(cache.chat_failures.size() == 256 && !cache.chat_failures.contains((dir / "0").native()) &&
                 cache.chat_failures.contains((dir / "256").native()),
             "production insertion evicts the actual oldest failure and retains the newest");

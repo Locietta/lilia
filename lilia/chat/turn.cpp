@@ -283,6 +283,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
 
     // Stage 3: Pre-gate unaddressed, non-active-window group turns via Gemini Decisions
     // before running embedding pre-flight or waking the generative chat model.
+    bool gate_passed = false;
     if (decision && config.decision.enabled && config.decision.speaking_gate && chat.type == "group" && !called && !in_active_chat &&
         !must_speak) {
         bool gate_waited = false;
@@ -370,6 +371,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                 if (observer) observer(chat, {.reason = "gate: " + verdict->reason}, {});
                 co_return;
             }
+            gate_passed = true;
             break;
         }
     }
@@ -506,7 +508,8 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         }
         // Once she speaks during this turn she can keep chatting when unsure.
         in_active_chat |= state.flow.last_self_reply > 0 && state.flow.last_self_reply != last_self_reply_at_start;
-        if (chat.type == "group" && !called && !must_speak && (plan.to_her == "no" || (!in_active_chat && plan.to_her == "unsure")) &&
+        if (chat.type == "group" && !called && !must_speak &&
+            (plan.to_her == "no" || (!in_active_chat && !gate_passed && plan.to_her == "unsure")) &&
             std::uniform_real_distribution<double>(0.0, 1.0)(rng) < settings.unaddressed_drop_probability) {
             log::info("{} holds back a reply to {} (to her {}): {}", describe(chat), plan.target, plan.to_her,
                       glz::write_json(plan.messages).value_or("[]"));
@@ -514,7 +517,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         }
         log::info("{} replies to {} ({}, to her {}, quote {}): {}", describe(chat), plan.target, style_name(plan.style),
                   plan.to_her.empty() ? "?" : plan.to_her, plan.quote, glz::write_json(plan.messages).value_or("[]"));
-        co_return co_await deliver(this, chat, plan, rows, *target, info, model_started, &reply_guard);
+        co_return co_await deliver(this, chat, plan, rows, *target, info, model_started, &reply_guard, in_active_chat);
     };
 
     usize waits = 0;
@@ -538,6 +541,61 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         .reply_to = reply_to,
     };
     auto handlers = build_tool_handlers(ctx, offered);
+
+    const auto window_earlier = [&]() -> const std::string & {
+        if (!state.window_earlier) state.window_earlier = memory ? memory->earlier(chat) : std::string();
+        return *state.window_earlier;
+    };
+    const auto window_pictures = [&](const std::vector<store::StoredMessage> &lines) -> Pictures {
+        if (lines.empty()) return {};
+        std::vector<i64> ids;
+        ids.reserve(lines.size());
+        for (const auto &row : lines) ids.push_back(row.message_id);
+        auto media_res = store.messages_media(chat, ids);
+        if (!media_res.has_value()) return {};
+        const auto &media_by_message = *media_res;
+        i64 after_row = 0;
+        if (settings.context_images > 0) {
+            const auto count_row_images = [&](const store::StoredMessage &row) -> usize {
+                const auto it = media_by_message.find(row.message_id);
+                if (it == media_by_message.end()) return 0;
+                usize count = 0;
+                for (const auto &record : it->second) {
+                    if (is_shown_chat_media(record)) ++count;
+                }
+                return count;
+            };
+            const auto anchor_for_limit = [&](usize limit) -> i64 {
+                usize total = 0;
+                for (const auto &row : lines) total += count_row_images(row);
+                if (total <= limit) return lines.front().row_id - 1;
+                usize kept = 0;
+                std::optional<i64> first_kept_row;
+                for (auto it = lines.rbegin(); it != lines.rend(); ++it) {
+                    const usize n = count_row_images(*it);
+                    if (n == 0) continue;
+                    if (first_kept_row && kept + n > limit) break;
+                    kept += n;
+                    first_kept_row = it->row_id;
+                }
+                return first_kept_row ? *first_kept_row - 1 : lines.front().row_id - 1;
+            };
+            if (!state.image_anchor_row) {
+                state.image_anchor_row = anchor_for_limit(settings.context_images);
+            } else {
+                usize shown = 0;
+                for (const auto &row : lines) {
+                    if (row.row_id > *state.image_anchor_row) shown += count_row_images(row);
+                }
+                if (shown > 2 * settings.context_images) {
+                    const i64 next_anchor = anchor_for_limit(settings.context_images);
+                    if (next_anchor > *state.image_anchor_row) state.image_anchor_row = next_anchor;
+                }
+            }
+            after_row = *state.image_anchor_row;
+        }
+        return pictures_of_media(config.data_dir, lines, media_by_message, picture_cache, after_row);
+    };
 
     // MaiBot's model loop: each round an analysis and tool calls, run in
     // order; the round, its results and the lines that came in meanwhile stay
@@ -576,8 +634,8 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         }
         const i64 shown = rows.back().row_id;
         reply_guard.seen_row = shown;
-        const auto earlier = memory ? memory->earlier(chat) : std::string();
-        const auto pictures = pictures_of(store, config.data_dir, rows, picture_cache);
+        const auto &earlier = window_earlier();
+        const auto pictures = window_pictures(rows);
         const auto rendered = render_session(prompt, info, rows, state.records, tail, edges, earlier, pictures);
         // Keep the historical ledger role "planner" for continuity.
         model_started = std::chrono::steady_clock::now();
@@ -634,6 +692,10 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         std::vector<CallSignature> round_calls;
         bool round_progress = false;
         bool only_failures = true;
+        bool any_action_ok = false;
+        bool any_query = false;
+        bool any_pause = false;
+        bool any_failure = false;
         const auto made_progress = [&](const provider::ToolCall &call, bool immediate) {
             only_failures = false;
             const bool new_call = successful_calls.insert(signature_of(call)).second;
@@ -657,6 +719,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                     if (name == "call_tool") name.clear();
                     std::ignore = log_turn(std::move(name), {}, {.reason = decoded.error()});
                     record.outcomes.push_back({.call_id = call->id, .receipt = decoded.error()});
+                    any_failure = true;
                     continue;
                 }
                 inner = std::move(*decoded);
@@ -679,6 +742,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             const i64 turn_id = log_turn(active->name, std::move(what), parsed ? *parsed : Plan{.reason = parsed.error()});
             if (!dispatched && is_deferred_tool(active->name)) {
                 record.outcomes.push_back({.call_id = call->id, .receipt = std::format("请通过 call_tool 使用 {}。", active->name)});
+                any_failure = true;
                 continue;
             }
             if (active->name.starts_with("mcp__")) {
@@ -686,11 +750,18 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                     std::ranges::find_if(mcp_tools, [&](const auto &tool) { return tool.definition.name == active->name; });
                 if (external == mcp_tools.end()) {
                     record.outcomes.push_back({.call_id = call->id, .receipt = std::format("现在用不了 {}。", active->name)});
+                    any_failure = true;
                 } else if (!dispatched) {
                     record.outcomes.push_back({.call_id = call->id, .receipt = std::format("请通过 call_tool 使用 {}。", active->name)});
+                    any_failure = true;
                 } else {
+                    any_query = true;
                     auto outcome = co_await mcp->call(*external, *active, mcp_budget);
-                    if (!tool_outcome_is_error(outcome.kind)) made_progress(*active, false);
+                    if (tool_outcome_is_error(outcome.kind)) {
+                        any_failure = true;
+                    } else {
+                        made_progress(*active, false);
+                    }
                     record.outcomes.push_back(std::move(outcome));
                 }
                 continue;
@@ -700,11 +771,18 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             const auto replies_before = replies;
             auto step =
                 co_await execute_tool_call(handlers, *active, std::move(parsed), turn_id, analysis, must_still_speak(), replies > 0);
-            if (handler != handlers.end() && handler->used > used_before && step.ok) {
-                const bool immediate = replies > replies_before || (active->name == "wait" && step.next == Next::PAUSE) ||
-                                       active->name == "poke" || active->name == "react";
-                made_progress(*active, immediate);
+            if (handler == handlers.end() || !step.ok) {
+                any_failure = true;
+            } else {
+                if (handler->used > used_before) {
+                    const bool immediate = replies > replies_before || (active->name == "wait" && step.next == Next::PAUSE) ||
+                                           active->name == "poke" || active->name == "react";
+                    made_progress(*active, immediate);
+                }
+                if (handler->effect == ToolEffect::ACTION) any_action_ok = true;
             }
+            if (handler != handlers.end() && handler->effect == ToolEffect::QUERY) any_query = true;
+            if (step.next == Next::PAUSE) any_pause = true;
             record.outcomes.push_back({.call_id = call->id, .receipt = step.receipt});
             for (auto &part : step.extra) record.extra.push_back(std::move(part));
             if (step.next == Next::PAUSE) skipped = "没有执行：等完先看看情况，再决定要不要做。";
@@ -715,6 +793,10 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             }
         }
         state.records.push_back(std::move(record));
+        if (!over && !must_still_speak() && any_action_ok && !any_query && !any_pause && !any_failure) {
+            over = true;
+            ended = replies > 0 ? "replied" : "acted";
+        }
         failure_streak = only_failures ? failure_streak + 1 : 0;
         std::ranges::sort(round_calls);
         const bool pending_human =
@@ -738,9 +820,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
     // replies to the newest line.
     if (must_still_speak() && ended != "the reply failed") {
         log::info("{} turn ended ({}) without a reply; replying anyway", describe(chat), ended);
-        auto forced =
-            render_session(prompt, info, rows, state.records, notes, edges_of(rows), memory ? memory->earlier(chat) : std::string(),
-                           pictures_of(store, config.data_dir, rows, picture_cache));
+        auto forced = render_session(prompt, info, rows, state.records, notes, edges_of(rows), window_earlier(), window_pictures(rows));
         provider::append_user(forced, std::format("这次必须回复 #{}，请调用 reply 并填写 messages。", row_of(newest)));
         const auto reply_tools = std::vector<provider::ToolDefinition>{tools.front()};
         if (auto answer = co_await call_chat(this, "planner", chat, forced, reply_tools)) {

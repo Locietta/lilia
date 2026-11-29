@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -221,6 +222,59 @@ Result<std::vector<MediaRecord>> Store::message_media(const ChatKey &chat, i64 m
         });
     }
     return media;
+}
+
+Result<std::map<i64, std::vector<MediaRecord>>> Store::messages_media(const ChatKey &chat, std::span<const i64> message_ids) {
+    std::map<i64, std::vector<MediaRecord>> grouped;
+    if (message_ids.empty()) return grouped;
+
+    std::vector<i64> unique_ids;
+    unique_ids.reserve(message_ids.size());
+    std::set<i64> seen;
+    for (const i64 id : message_ids) {
+        if (seen.insert(id).second) unique_ids.push_back(id);
+    }
+
+    constexpr usize k_batch_size = 500;
+    for (usize offset = 0; offset < unique_ids.size(); offset += k_batch_size) {
+        const usize count = std::min(k_batch_size, unique_ids.size() - offset);
+        std::string sql =
+            "SELECT message_id, segment_index, kind, status, sha1, path, bytes, name, source, error, time, description FROM media "
+            "WHERE chat_type = ?1 AND chat_id = ?2 AND message_id IN (";
+        for (usize i = 0; i < count; ++i) {
+            if (i > 0) sql += ',';
+            sql += '?' + std::to_string(i + 3);
+        }
+        sql += ") ORDER BY message_id, segment_index";
+        auto statement = database.prepare(sql);
+        if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
+        statement->bind(1, chat.type);
+        statement->bind(2, chat.id);
+        for (usize i = 0; i < count; ++i) statement->bind(static_cast<int>(i + 3), unique_ids[offset + i]);
+
+        for (;;) {
+            auto row = statement->step();
+            if (row.has_error()) return lighter::outcome_error(std::move(row).error());
+            if (!*row) break;
+            const i64 message_id = statement->column_int(0);
+            grouped[message_id].push_back({
+                .chat = chat,
+                .message_id = message_id,
+                .segment_index = statement->column_int(1),
+                .kind = statement->column_text(2),
+                .status = statement->column_text(3),
+                .sha1 = statement->column_text(4),
+                .path = statement->column_text(5),
+                .bytes = statement->column_int(6),
+                .name = statement->column_text(7),
+                .source = statement->column_text(8),
+                .error = statement->column_text(9),
+                .time = statement->column_int(10),
+                .description = statement->column_text(11),
+            });
+        }
+    }
+    return grouped;
 }
 
 Result<i64> Store::add_reminder(const Reminder &reminder) {

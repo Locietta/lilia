@@ -669,7 +669,9 @@ def test_reply_and_reconnect(tmp_path):
     broken_planners = [
         i for i, b in enumerate(calls_in_order) if b["model"] == BROKEN_PLANNER
     ]
-    assert len(broken_planners) == 2, "both planner rounds hit the broken planner"
+    assert len(broken_planners) == 1, (
+        "the single auto-stopped planner round hits the broken planner once"
+    )
     for i in broken_planners:
         retried = calls_in_order[i + 1]
         assert retried["model"] == "fake-model", "the planner fallback is tried next"
@@ -694,17 +696,19 @@ def test_reply_and_reconnect(tmp_path):
     ), reviewed
     learned_from = learners[0]["messages"][-1]["content"][0]["text"]
     assert learned_from == "1. 群友1: 别理我[图片]\n2. 群友1: 笑死 这也行", learned_from
-    assert len(turns) == 2, "a chat round and the round after the reply"
-    # Chat fallbacks went through OpenCode,
-    # each with the group's conversation id: a hash, not the group number.
+    assert len(turns) == 1, (
+        "action-only reply round auto-ends without a wasted stay_silent round"
+    )
+    # Chat fallback went through OpenCode,
+    # with the group's conversation id: a hash, not the group number.
     session = "lilia-" + hashlib.sha1(f"group:{GROUP}".encode()).hexdigest()[:16]
     assert [(m, s) for m, s, _ in model_state["opencode"]] == [
         ("fake-model", session)
-    ] * 2, model_state["opencode"]
+    ], model_state["opencode"]
     assert all(ua.startswith("lilia/") for _, _, ua in model_state["opencode"]), (
         "lilia names herself"
     )
-    planner, follow_up = turns
+    (planner,) = turns
     assert [tool["name"] for tool in planner["tools"]] == [
         "reply",
         "stay_silent",
@@ -716,9 +720,6 @@ def test_reply_and_reconnect(tmp_path):
         "call_tool",
         "find_tools",
     ]
-    assert follow_up["tools"] == planner["tools"], (
-        "definitions stay fixed across rounds"
-    )
     dispatcher = next(tool for tool in planner["tools"] if tool["name"] == "call_tool")
     for name in (
         "find_expressions",
@@ -734,18 +735,6 @@ def test_reply_and_reconnect(tmp_path):
     assert "update_sticker(" not in dispatcher["description"]
     assert "merge_stickers(" not in dispatcher["description"]
     assert "search_onebot_actions" not in dispatcher["description"]
-    # The round, its result, then her own lines: one persistent history.
-    assert (
-        follow_up["messages"][: len(planner["messages"]) - 1]
-        == planner["messages"][:-1]
-    ), "the next round extends the first one"
-    receipt = follow_up["messages"][-1]["content"][0]
-    assert receipt["type"] == "tool_result" and "回复了" in json.dumps(
-        receipt, ensure_ascii=False
-    ), "the next round sees what she did"
-    assert "fake reply" in json.dumps(follow_up["messages"][-1], ensure_ascii=False), (
-        "and what she said, as her own line"
-    )
     assert (
         "莉莉娅" in planner["system"]
         and "测试群" in planner["messages"][-1]["content"][0]["text"]
@@ -822,10 +811,8 @@ def test_reply_and_reconnect(tmp_path):
         # The model column is what the response reports; the fake says fake-model.
         (GROUP, BROKEN_PLANNER, 0, 0, 1),
         (GROUP, "fake-model", 5, 3, 0),
-        (GROUP, BROKEN_PLANNER, 0, 0, 1),
-        (GROUP, "fake-model", 5, 3, 0),
     ], (
-        "failed chat model, fallback, failed planner, planner fallback",
+        "failed chat model, then fallback on the single auto-stopped round",
         calls,
     )
 

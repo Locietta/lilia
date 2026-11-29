@@ -98,6 +98,8 @@ struct ChatConfig {
     usize context_messages = 40;
     /// Byte budget for the rendered chat log; older lines are dropped first.
     usize context_bytes = 12'000;
+    /// Target inline images kept in a chat window after trimming (2x-then-1x hysteresis); 0 means unlimited.
+    usize context_images = 4;
     /// Quiet time since the newest unseen message before starting a turn.
     u32 debounce_quiet_seconds = 6;
     /// Start once this many unseen messages from others have accumulated.
@@ -109,12 +111,13 @@ struct ChatConfig {
     /// Maximum age of the oldest unseen arrival when she has been called.
     u32 called_max_seconds = 10;
     /// Recent participation keeps the chat on a faster cadence.
-    u32 active_window_seconds = 180;
+    u32 active_window_seconds = 300;
     u32 active_quiet_seconds = 4;
     u32 active_max_seconds = 12;
     /// In a group turn where nobody @s, quotes or names her, a reply the
     /// model marks `to_her` "no" is held back with this probability. "Unsure"
-    /// replies are also eligible outside the active window.
+    /// replies are also eligible outside the active window unless approved by
+    /// the speaking gate.
     double unaddressed_drop_probability = 0.9;
     /// Typing speed: a casual reply's first message waits until it could have
     /// been typed since the model decided, each later one for its own
@@ -131,7 +134,7 @@ struct ChatConfig {
     /// prompt asks for: cutting a reply short leaves her mid-thought, so
     /// these only catch runaways. Whole sentences are kept where possible.
     usize short_reply_chars = 40;
-    usize normal_reply_chars = 80;
+    usize normal_reply_chars = 100;
     usize long_reply_chars = 300;
     /// Local time for chat logs and the daily budget boundary (UTC+8).
     i32 utc_offset_minutes = 480;

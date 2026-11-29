@@ -207,13 +207,18 @@ std::string_view voice_rules() {
 }
 
 Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vector<store::StoredMessage> log_lines,
-                        store::StoredMessage target, ChatInfo info, std::chrono::steady_clock::time_point model_started,
-                        ReplyGuard *guard) {
+                        store::StoredMessage target, ChatInfo info, std::chrono::steady_clock::time_point model_started, ReplyGuard *guard,
+                        bool in_active_chat) {
     const auto decided = model_started;
     const auto &settings = r->config.chat;
-    if (plan.style != ReplyStyle::SHORT && (plan.to_her == "group" || plan.to_her == "no" || plan.to_her == "unsure")) {
-        log::warn("{} reply style clamped to short for to_her={}", describe(chat), plan.to_her);
-        plan.style = ReplyStyle::SHORT;
+    if (chat.type == "group") {
+        if (plan.style != ReplyStyle::SHORT && (plan.to_her == "no" || (!in_active_chat && plan.to_her == "unsure"))) {
+            log::warn("{} reply style clamped to short for to_her={}", describe(chat), plan.to_her);
+            plan.style = ReplyStyle::SHORT;
+        } else if (plan.style == ReplyStyle::LONG && (plan.to_her == "group" || (in_active_chat && plan.to_her == "unsure"))) {
+            log::warn("{} reply style clamped to normal for to_her={}", describe(chat), plan.to_her);
+            plan.style = ReplyStyle::NORMAL;
+        }
     }
     // Emoji go unless people use them (they show up in learned expressions).
     ensure_expression_cache(r);

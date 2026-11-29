@@ -261,8 +261,9 @@ void test_config() {
     require(parsed->model.base_url == "https://api.deepseek.com/anthropic", "default base url");
     require(parsed->model.max_tokens == 4096 && parsed->chat.debounce_quiet_seconds == 6 && parsed->chat.debounce_max_seconds == 15 &&
                 parsed->chat.called_quiet_seconds == 3 && parsed->chat.called_max_seconds == 10 &&
-                parsed->chat.active_window_seconds == 180 && parsed->chat.active_quiet_seconds == 4 &&
-                parsed->chat.active_max_seconds == 12 && parsed->chat.image_wait_seconds == 5,
+                parsed->chat.active_window_seconds == 300 && parsed->chat.active_quiet_seconds == 4 &&
+                parsed->chat.active_max_seconds == 12 && parsed->chat.image_wait_seconds == 5 && parsed->chat.context_images == 4 &&
+                parsed->chat.normal_reply_chars == 100,
             "small group and model defaults parse");
     auto pacing = parse_config(R"({"chat":{"active_window_seconds":60,"active_quiet_seconds":1,"active_max_seconds":4}})");
     require(pacing && pacing->chat.active_window_seconds == 60 && pacing->chat.active_quiet_seconds == 1 &&
@@ -413,6 +414,45 @@ void test_jargon_store_and_versions() {
             "active_jargon returns confirmed terms and ChatKey lists in bulk");
 }
 
+void test_messages_media_batch() {
+    auto db = store::Store::open_memory();
+    require(db.has_value(), "open batch media store");
+    const store::ChatKey group1{.type = "group", .id = 100};
+    const store::ChatKey group2{.type = "group", .id = 200};
+    require(
+        db->add_media(
+              {.chat = group1, .message_id = 10, .segment_index = 1, .kind = "image", .status = "stored", .sha1 = "s1b", .path = "b.png"})
+            .has_value(),
+        "add segment 1");
+    require(
+        db->add_media(
+              {.chat = group1, .message_id = 10, .segment_index = 0, .kind = "image", .status = "stored", .sha1 = "s1a", .path = "a.png"})
+            .has_value(),
+        "add segment 0");
+    require(
+        db->add_media(
+              {.chat = group1, .message_id = 20, .segment_index = 0, .kind = "sticker", .status = "stored", .sha1 = "s2", .path = "c.gif"})
+            .has_value(),
+        "add message 20 media");
+    require(
+        db->add_media(
+              {.chat = group2, .message_id = 10, .segment_index = 0, .kind = "image", .status = "stored", .sha1 = "other", .path = "d.png"})
+            .has_value(),
+        "add other chat media");
+
+    const std::vector<i64> empty_ids;
+    const auto empty = db->messages_media(group1, empty_ids);
+    require(empty.has_value() && empty->empty(), "empty id list returns empty map");
+
+    const std::vector<i64> ids{20, 10, 10, 999};
+    const auto grouped = db->messages_media(group1, ids);
+    require(grouped.has_value() && grouped->size() == 2, "batch query returns only matching messages in target chat");
+    require(grouped->at(10).size() == 2 && grouped->at(10)[0].segment_index == 0 && grouped->at(10)[0].sha1 == "s1a" &&
+                grouped->at(10)[1].segment_index == 1 && grouped->at(10)[1].sha1 == "s1b",
+            "segments are ordered by segment_index");
+    require(grouped->at(20).size() == 1 && grouped->at(20)[0].sha1 == "s2", "message 20 media returned");
+}
+
 } // namespace
 
 int main() {
@@ -425,6 +465,7 @@ int main() {
         test_fact_mutation_scope();
         test_config();
         test_jargon_store_and_versions();
+        test_messages_media_batch();
         return 0;
     } catch (const std::exception &e) {
         std::fputs(e.what(), stderr);
