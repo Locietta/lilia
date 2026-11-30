@@ -359,6 +359,11 @@ struct DecisionConfig {
     /// (per-part Gemini Part.mediaResolution.level) so dense/small-text
     /// screenshots stay crisp while ordinary photos and memes save ~50% image tokens.
     bool image_resolution = false;
+    /// Stage 5: filter standalone ambient art/beauty/wallpaper images via
+    /// Decisions API — skipping pure-ambient-image group turns (including during
+    /// the gate bypass window) and omitting those images from chat history unless
+    /// explicitly quoted or opened on demand via `view_image`.
+    bool image_skip = false;
 
     /// Probability thresholds (0..1):
     /// jargon_compare: p(similar) >= threshold => ordinary word (not slang).
@@ -383,6 +388,8 @@ struct DecisionConfig {
     bool gate_images = true;
     /// image_resolution: p(needs_high_resolution) >= threshold => "high", else "medium".
     double image_resolution_high_threshold = 0.35;
+    /// image_skip: p(skip_ambient_image) >= threshold => omit standalone ambient image.
+    double image_skip_threshold = 0.80;
 };
 
 struct Config {

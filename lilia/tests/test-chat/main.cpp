@@ -668,7 +668,7 @@ void test_planner() {
     const auto deferred = chat::deferred_tools(all);
     require(names(deferred) == std::vector<std::string>{"find_expressions", "poke", "recall_own_message", "query_onebot_action",
                                                         "update_fact", "forget_fact", "inspect_self", "set_reminder", "cancel_reminder",
-                                                        "view_sticker"},
+                                                        "view_image"},
             "the deferred built-ins are listed in order without search_onebot_actions");
     const auto zero_tools = chat::turn_tools({});
     const auto self_it = std::ranges::find(deferred, std::string("inspect_self"), &provider::ToolDefinition::name);
@@ -685,10 +685,10 @@ void test_planner() {
     const auto archive_call = std::ranges::find(archive_tools, std::string("call_tool"), &provider::ToolDefinition::name);
     require(archive_call != archive_tools.end() && !archive_call->description.contains("update_sticker") &&
                 !archive_call->description.contains("merge_stickers") &&
-                archive_call->description.contains("view_sticker(sticker 或 message") &&
+                archive_call->description.contains("view_image(sticker 或 message") &&
                 archive_call->description.contains("每次回复最多看两次"),
             "the sticker catalog keeps the viewer but no maintenance tools");
-    const auto view_schema = chat::render_tool_definitions(chat::deferred_tools({.archive = true}), "view_sticker", false);
+    const auto view_schema = chat::render_tool_definitions(chat::deferred_tools({.archive = true}), "view_image", false);
     require(view_schema.contains("sticker") && view_schema.contains("message") && view_schema.contains("每次回复最多看两次"),
             "find_tools still returns the complete viewer schema and limit");
     const auto schema = glz::read_json<glz::generic>(R"({"type":"object","required":["example"]})").value();
@@ -1046,7 +1046,7 @@ lighter::Task<> test_memory_id_labels() {
                 !rule.contains("她"),
             "memory rules use second-person and explain self lookup and fact correction");
     const auto sticker = chat::sticker_rule(true);
-    require(sticker.contains("find_sticker") && sticker.contains("send_sticker") && sticker.contains("view_sticker") &&
+    require(sticker.contains("find_sticker") && sticker.contains("send_sticker") && sticker.contains("view_image") &&
                 sticker.contains("react") && !sticker.contains("update_sticker") && !sticker.contains("merge_stickers") &&
                 !sticker.contains("她"),
             "sticker rule is consumer-only and unified to second-person");
@@ -1162,7 +1162,7 @@ void test_session_tool_outcome_cache() {
             .after_row = 1,
             .cycle = 1,
             .output = {provider::ToolCallItem{.id = {"tc2"},
-                                              .call = {.id = "call_2", .name = "view_sticker", .input = glz::generic::object_t{}}}},
+                                              .call = {.id = "call_2", .name = "view_image", .input = glz::generic::object_t{}}}},
             .outcomes = {ToolOutcome{.call_id = "call_2", .receipt = "s1 当前：标签：笑死"}},
             .extra = {provider::ImagePart{.media_type = "image/png", .data = "AA=="}, provider::TextPart{.text = "   \n"}},
         });
@@ -1214,11 +1214,35 @@ void test_image_resolution_gate_helpers() {
     require(base_req.questions.size() == 3, "speaking_gate without image_slots keeps exact 3 questions");
 
     std::vector<chat::GateImageSlot> slots;
-    const auto piggy_req = chat::build_speaking_gate_request(group_info(), rows, {}, 1, 480, {}, {}, pics, true, &slots);
-    require(slots.size() == 1 && slots.front().row_id == 1 && slots.front().sha1 == "sha_still" && slots.front().question_id == "img_res_1",
-            "speaking_gate piggybacks img_res slot only for still images and skips animated GIFs");
-    require(piggy_req.questions.size() == 4 && piggy_req.questions.contains("img_res_1"),
-            "piggybacked gate request adds img_res_1 question");
+    const std::set<i64> skip_eligible{1};
+    const auto piggy_req =
+        chat::build_speaking_gate_request(group_info(), rows, {}, 1, 480, {}, {}, pics, true, &slots, {}, true, &skip_eligible);
+    require(slots.size() == 1 && slots.front().row_id == 1 && slots.front().sha1 == "sha_still" &&
+                slots.front().question_id == "img_res_1" && slots.front().skip_question_id == "img_skip_1",
+            "speaking_gate piggybacks img_res and img_skip slots only for still eligible images and skips animated GIFs");
+    require(piggy_req.questions.size() == 5 && piggy_req.questions.contains("img_res_1") && piggy_req.questions.contains("img_skip_1"),
+            "piggybacked gate request adds both img_res_1 and img_skip_1 questions");
+
+    // Standalone combined image resolution + ambient skip request and evaluator.
+    const auto combined_req = chat::build_image_resolution_request("image/jpeg", "CC==", true, true, "#1 小明: 大家好");
+    require(combined_req.questions.size() == 2 && combined_req.questions.contains("needs_high_resolution") &&
+                combined_req.questions.contains("skip_ambient_image"),
+            "combined image request carries both resolution and skip questions");
+    provider::DecisionResult skip_res;
+    skip_res.answers["skip_ambient_image"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.92, .confidence = 0.92};
+    const auto skip_yes = chat::evaluate_image_skip(skip_res, 0.80);
+    const auto skip_no = chat::evaluate_image_skip(skip_res, 0.95);
+    require(skip_yes && skip_yes->skip && skip_no && !skip_no->skip, "evaluate_image_skip applies threshold cleanly");
+
+    // is_image_only_row protects text, quotes, and @ mentions.
+    require(chat::is_image_only_row(rows[0], nullptr), "plain [图片] row is image-only");
+    store::StoredMessage text_img = rows[0];
+    text_img.text = "快看 [图片]";
+    require(!chat::is_image_only_row(text_img, nullptr), "image with accompanying text is not image-only");
+    chat::LineEdges quoted_edge{.quoted_row = 99};
+    require(!chat::is_image_only_row(rows[0], &quoted_edge), "image quoting another row is not image-only");
+    chat::LineEdges at_edge{.to_her = true};
+    require(!chat::is_image_only_row(rows[0], &at_edge), "image addressing bot is not image-only");
 
     // Optional persona anchor: omitted when empty/blank, sanitized and bounded when provided.
     const auto header_of = [](const provider::DecisionRequest &req) -> const std::string & {

@@ -325,10 +325,12 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
     }
     if (set.stickers || set.archive) {
         tools.push_back({
-            .name = "view_sticker",
-            .description = "每次回复最多看两次；查看表情画面和描述、标签、用法；GIF 显示取帧拼图，WebP 暂不支持查看",
+            .name = "view_image",
+            .description =
+                "每次回复最多看两次；查看表情包或聊天消息中归档的图片画面（表情包附描述、标签、用法）；GIF 显示取帧拼图，WebP 暂不支持查看",
             .input_schema = {.properties = {{"sticker", property("string", "表情包编号，如 s12；与 message 必须且只能填一个")},
-                                            {"message", property("string", "当前聊天中的消息编号，如 #123 或 123，查看其中归档的表情")}}},
+                                            {"message",
+                                             property("string", "当前聊天中的消息编号，如 #123 或 123，查看其中归档的图片或表情")}}},
         });
     }
     if (set.stickers) {
@@ -461,7 +463,7 @@ constexpr std::string_view k_core_names[] = {"reply",          "stay_silent",   
                                              "search_history", "look_up_person", "look_up_term", "remember"};
 constexpr std::string_view k_deferred_names[] = {"run_script",          "find_expressions", "poke",        "recall_own_message",
                                                  "query_onebot_action", "update_fact",      "forget_fact", "inspect_self",
-                                                 "set_reminder",        "cancel_reminder",  "view_sticker"};
+                                                 "set_reminder",        "cancel_reminder",  "view_image"};
 
 std::vector<std::string> required_arguments(const provider::ToolDefinition &tool) {
     if (!tool.raw_schema) return tool.input_schema.required;
@@ -480,8 +482,8 @@ std::string catalog_line(const provider::ToolDefinition &tool) {
             if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) c = ' ';
         return text;
     };
-    if (tool.name == "view_sticker")
-        return "view_sticker(sticker 或 message，必须且只能填一个)：每次回复最多看两次；查看表情画面和描述、标签、用法\n";
+    if (tool.name == "view_image")
+        return "view_image(sticker 或 message，必须且只能填一个)：每次回复最多看两次；查看表情包或聊天消息中的图片画面\n";
     std::string line = tool.name + "(";
     bool first = true;
     for (const auto &arg : required_arguments(tool)) {
@@ -789,19 +791,19 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                                candidates.empty() ?
                                    std::string("没找到能发的表情包。") :
                                    std::format("找到这些：\n{}要发就用 send_sticker 填编号；都不贴切就别发，看不清画面可以用 call_tool 调 "
-                                               "view_sticker。",
+                                               "view_image。",
                                                sticker::render_candidates(candidates, ctx.responder->now())),
                            .ok = true};
         },
     });
 
     handlers.push_back(ToolHandler{
-        .name = "view_sticker",
+        .name = "view_image",
         .available = offered.stickers || offered.archive,
         .limit = k_max_sticker_views,
         .effect = ToolEffect::QUERY,
         .run = [&ctx](const provider::ToolCall &call, Plan, i64) -> Task<Step> {
-            const auto unavailable = [] { return Step{.receipt = "这枚表情的图现在看不了（文件缺失或格式/大小不支持）"}; };
+            const auto unavailable = [] { return Step{.receipt = "这张图现在看不了（文件缺失或格式/大小不支持）"}; };
             const auto to_cached = [](const image::Picture &raw) {
                 return CachedPicture{
                     .media_type = raw.media_type,
@@ -811,7 +813,9 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                 };
             };
             std::optional<store::Sticker> chosen;
-            std::optional<CachedPicture> picture;
+            std::vector<CachedPicture> pictures;
+            bool viewed_plain_image = false;
+            usize total_media_in_msg = 0;
             std::string prefix;
             std::string label;
             const auto *sticker_arg = field(call.input, "sticker");
@@ -839,7 +843,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                 auto &cache = ctx.responder->picture_cache;
                 const auto cached = cache.validated_by_sha1.find(chosen->sha1);
                 if (cached != cache.validated_by_sha1.end()) {
-                    picture = cached->second;
+                    pictures.push_back(cached->second);
                 } else {
                     const auto bytes = ctx.responder->stickers->read(*chosen);
                     if (bytes) {
@@ -847,9 +851,9 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                             if (raw->media_type == "image/webp")
                                 co_return Step{.receipt = "这是 WebP 表情；当前查看工具只支持 GIF/PNG/JPEG，WebP 看不了。"};
                             if (const auto *stored = cache.remember(chosen->sha1, raw, true)) {
-                                picture = *stored;
+                                pictures.push_back(*stored);
                             } else {
-                                picture = to_cached(*raw);
+                                pictures.push_back(to_cached(*raw));
                             }
                         }
                     }
@@ -860,6 +864,7 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                 if (!row) co_return Step{.receipt = "没找到这个编号的消息。"};
                 auto media = ctx.responder->store.message_media(ctx.chat, row->message_id);
                 if (!media) co_return unavailable();
+                constexpr usize k_max_images_per_view = 2;
                 usize count = 0;
                 usize attempts = 0;
                 std::set<std::string> attempted_paths;
@@ -870,7 +875,9 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                     std::set<std::pair<std::string, std::string>> seen_candidates;
                     count = 0;
                     for (const auto &record : *media) {
-                        if (record.kind != "sticker") continue;
+                        const bool is_sticker = record.kind == "sticker";
+                        const bool is_image = record.kind == "image";
+                        if (!is_sticker && !is_image) continue;
                         ++count;
                         if (record.status != "stored" || record.sha1.empty() || record.path.empty()) {
                             if (reason.empty()) reason = "文件缺失或格式/大小不支持";
@@ -878,19 +885,24 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                         }
                         if (attempted_paths.contains(record.path) || !seen_candidates.emplace(record.sha1, record.path).second) continue;
                         reason = "文件缺失或格式/大小不支持";
-                        auto found = ctx.responder->store.sticker_by_hash(record.sha1);
-                        if (!found) continue;
-                        if (*found && (*found)->status == "rejected") {
-                            reason = "表情被筛掉了（不适合发）";
-                            continue;
+                        std::optional<store::Sticker> sticker_row;
+                        if (is_sticker) {
+                            auto found = ctx.responder->store.sticker_by_hash(record.sha1);
+                            if (!found) continue;
+                            if (*found && (*found)->status == "rejected") {
+                                reason = "表情被筛掉了（不适合发）";
+                                continue;
+                            }
+                            sticker_row = *found;
                         }
                         const auto path = std::filesystem::path(ctx.responder->config.data_dir) / record.path;
                         std::error_code file_error;
                         if (!std::filesystem::is_regular_file(path, file_error)) continue;
+                        std::optional<CachedPicture> loaded;
                         auto &cache = ctx.responder->picture_cache.validated_by_sha1;
                         auto cached = cache.find(record.sha1);
                         if (cached != cache.end()) {
-                            picture = cached->second;
+                            loaded = cached->second;
                         } else {
                             if (attempts == 3) {
                                 reason = "已达到本次查看的候选检查上限";
@@ -909,37 +921,64 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                                 continue;
                             }
                             if (const auto *stored = ctx.responder->picture_cache.remember(record.sha1, raw, true)) {
-                                picture = *stored;
+                                loaded = *stored;
                             } else {
-                                picture = to_cached(*raw);
+                                loaded = to_cached(*raw);
                             }
                         }
-                        if (!picture) continue;
-                        if (picture->media_type == "image/webp") {
+                        if (!loaded) continue;
+                        if (loaded->media_type == "image/webp") {
                             reason = "WebP 暂不支持查看";
-                            picture.reset();
                             continue;
                         }
-                        chosen = *found;
-                        if (!chosen) chosen = store::Sticker{.description = record.description};
-                        break;
+                        if (is_sticker) {
+                            if (!pictures.empty() && viewed_plain_image) continue;
+                            pictures.push_back(std::move(*loaded));
+                            chosen = sticker_row ? std::move(*sticker_row) : store::Sticker{.description = record.description};
+                            break;
+                        }
+                        viewed_plain_image = true;
+                        pictures.push_back(std::move(*loaded));
+                        if (pictures.size() >= k_max_images_per_view) break;
                     }
-                    if (picture || pass == 1 || !ctx.responder->archiver) break;
+                    if (!pictures.empty() || pass == 1 || !ctx.responder->archiver) break;
                     // wait_for returns immediately when this message is no longer pending.
                     co_await ctx.responder->archiver->wait_for(ctx.chat, {row->message_id}, std::chrono::milliseconds(500));
                     media = ctx.responder->store.message_media(ctx.chat, row->message_id);
                     if (!media) co_return unavailable();
                 }
-                if (!picture) {
-                    if (!count) co_return Step{.receipt = "这条消息里没有能看的表情"};
-                    co_return Step{.receipt = std::format("这条消息的 {} 个表情都看不了；最后一个：{}。", count, reason)};
+                total_media_in_msg = count;
+                if (pictures.empty()) {
+                    if (!count) co_return Step{.receipt = "这条消息里没有能看的图片或表情"};
+                    co_return Step{.receipt = std::format("这条消息的 {} 张图片/表情都看不了；最后一个：{}。", count, reason)};
                 }
-                prefix = std::format("#{} 的表情 ", row->row_id);
-                label = std::format("#{} 的表情画面：", row->row_id);
+                if (viewed_plain_image) {
+                    label = std::format("#{} 的图片画面：", row->row_id);
+                } else {
+                    prefix = std::format("#{} 的表情 ", row->row_id);
+                    label = std::format("#{} 的表情画面：", row->row_id);
+                }
             }
-            if (!picture) co_return unavailable();
-            if (picture->media_type == "image/webp")
-                co_return Step{.receipt = "这是 WebP 表情；当前查看工具只支持 GIF/PNG/JPEG，WebP 看不了。"};
+            if (pictures.empty()) co_return unavailable();
+            for (const auto &pic : pictures) {
+                if (pic.media_type == "image/webp")
+                    co_return Step{.receipt = "这是 WebP 图片；当前查看工具只支持 GIF/PNG/JPEG，WebP 看不了。"};
+            }
+            if (viewed_plain_image) {
+                Step step{.receipt = total_media_in_msg > pictures.size() ?
+                                         std::format("{}已展示 {} / {} 张图片。", label, pictures.size(), total_media_in_msg) :
+                                         std::format("{}已展示 {} 张图片。", label, pictures.size()),
+                          .ok = true};
+                step.extra.push_back(provider::TextPart{.text = std::move(label)});
+                for (const auto &pic : pictures) {
+                    if (pic.animated && !pic.animation_note.empty()) step.extra.push_back(provider::TextPart{.text = pic.animation_note});
+                    step.extra.push_back(provider::ImagePart{.media_type = pic.media_type, .data = pic.base64});
+                }
+                // Ending on text keeps the stable part of the history explicitly cached.
+                step.extra.push_back(provider::TextPart{.text = "（以上是图片画面。）"});
+                log::info("{} viewed {} archived image(s) from message {}", detail::describe(ctx.chat), pictures.size(), message);
+                co_return step;
+            }
             const auto current = [](const std::string &value) -> std::string_view {
                 if (value.empty()) return "（还没有）";
                 return value;
@@ -949,9 +988,9 @@ std::vector<ToolHandler> build_tool_handlers(ToolContext &ctx, const TurnToolSet
                                              current(chosen->description), current(chosen->usage)),
                       .ok = true};
             step.extra.push_back(provider::TextPart{.text = std::move(label)});
-            if (picture->animated && !picture->animation_note.empty())
-                step.extra.push_back(provider::TextPart{.text = picture->animation_note});
-            step.extra.push_back(provider::ImagePart{.media_type = picture->media_type, .data = picture->base64});
+            if (pictures.front().animated && !pictures.front().animation_note.empty())
+                step.extra.push_back(provider::TextPart{.text = pictures.front().animation_note});
+            step.extra.push_back(provider::ImagePart{.media_type = pictures.front().media_type, .data = pictures.front().base64});
             // Ending on text keeps the stable part of the history explicitly cached.
             step.extra.push_back(provider::TextPart{.text = "（以上是表情画面，结合上面的描述、标签和用法看。）"});
             log::info("{} viewed sticker {}", detail::describe(ctx.chat), chosen->id);

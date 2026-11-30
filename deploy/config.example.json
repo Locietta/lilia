@@ -50,7 +50,9 @@
     "model": "gemini-decision-1",
     "jargon_compare": true,
     "review": true,
-    "speaking_gate": true
+    "speaking_gate": true,
+    "image_resolution": false,
+    "image_skip": false
   },
   "search": {
     // All asked at once, their results merged ("deepseek", "tavily", "exa").

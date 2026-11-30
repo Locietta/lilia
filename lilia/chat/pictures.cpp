@@ -67,6 +67,17 @@ std::optional<std::string> PictureCache::resolution_of(const std::string &sha1) 
     return std::nullopt;
 }
 
+void PictureCache::remember_ambient(const std::string &sha1, bool ambient) {
+    if (sha1.empty()) return;
+    if (ambient_by_sha1.size() >= 512 && !ambient_by_sha1.contains(sha1)) ambient_by_sha1.clear();
+    ambient_by_sha1.insert_or_assign(sha1, ambient);
+}
+
+std::optional<bool> PictureCache::ambient_of(const std::string &sha1) const {
+    if (const auto it = ambient_by_sha1.find(sha1); it != ambient_by_sha1.end()) return it->second;
+    return std::nullopt;
+}
+
 bool is_shown_chat_media(const store::MediaRecord &record) {
     if (record.status != "stored" || record.sha1.empty()) return false;
     return record.kind == "image" || (record.kind == "sticker" && record.description.empty());

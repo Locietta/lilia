@@ -678,19 +678,23 @@ void test_google_decision() {
             "enabled": true,
             "api_key": "$GEMINI_API_KEY",
             "gate_silent_threshold": 0.25,
+            "image_skip": true,
+            "image_skip_threshold": 0.78,
             "fallbacks": [
                 {"provider": "google", "api_key": "$GEMINI_API_KEY2"},
                 {"provider": "opencode", "api_key": "$OPENCODE_API_KEY", "model": "gemini-decision-1"}
             ]
         }
     })");
-    require(cfg && cfg->decision.enabled && cfg->decision.gate_silent_threshold == 0.25 && cfg->decision.fallbacks.size() == 2 &&
+    require(cfg && cfg->decision.enabled && cfg->decision.gate_silent_threshold == 0.25 && cfg->decision.image_skip &&
+                cfg->decision.image_skip_threshold == 0.78 && cfg->decision.fallbacks.size() == 2 &&
                 cfg->decision.fallbacks[1].provider == "opencode",
             "valid decision config with fallbacks parses");
     require(parse_config(R"({"decision":{"provider":"anthropic"}})").has_error(), "unknown decision provider rejected");
     require(parse_config(R"({"decision":{"fallbacks":[{"provider":"anthropic"}]}})").has_error(),
             "unknown decision fallback provider rejected");
     require(parse_config(R"({"decision":{"gate_silent_threshold":1.5}})").has_error(), "threshold > 1 rejected");
+    require(parse_config(R"({"decision":{"image_skip_threshold":-0.1}})").has_error(), "negative image_skip_threshold rejected");
     require(parse_config(R"({"decision":{"timeout_seconds":0}})").has_error(), "zero timeout rejected");
     require(parse_config(R"({"decision":{"enabled":true,"model":""}})").has_error(), "empty model when enabled rejected");
 }

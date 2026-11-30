@@ -176,36 +176,83 @@ std::optional<provider::ToolCall> textual_call(std::string_view text, const std:
     return provider::ToolCall{.name = reply ? "reply" : "stay_silent", .input = std::move(input)};
 }
 
-Task<> classify_one_image_resolution(Responder *r, store::ChatKey chat, std::string sha1, std::string media_type, std::string data) {
-    if (!r->decision) co_return;
+std::set<i64> quoted_rows_in(const std::vector<LineEdges> &edges) {
+    std::set<i64> out;
+    for (const auto &edge : edges) {
+        if (edge.quoted_row > 0) out.insert(edge.quoted_row);
+    }
+    return out;
+}
+
+std::string recent_text_context(const std::vector<store::StoredMessage> &rows, i64 before_row, i32 utc_offset_minutes) {
+    std::vector<std::string> picked;
+    for (auto it = rows.rbegin(); it != rows.rend() && picked.size() < 6; ++it) {
+        if (it->row_id >= before_row || is_notice(*it)) continue;
+        std::string line = session_line(*it, utc_offset_minutes, nullptr);
+        while (line.ends_with('\n')) line.pop_back();
+        if (line.size() > 140) line = bounded_utf8(line, 140) + "…";
+        picked.push_back(std::move(line));
+    }
+    std::string out;
+    for (auto it = picked.rbegin(); it != picked.rend(); ++it) {
+        if (!out.empty()) out += '\n';
+        out += *it;
+    }
+    return out;
+}
+
+Task<> classify_one_image(Responder *r, store::ChatKey chat, std::string sha1, std::string media_type, std::string data, bool want_res,
+                          bool want_skip, std::string context) {
+    if (!r->decision || (!want_res && !want_skip)) co_return;
     const auto started = std::chrono::steady_clock::now();
-    const auto req = build_image_resolution_request(media_type, data);
-    store::LlmCall call{.time = r->now(), .chat = chat, .model = r->config.decision.model, .purpose = "decision:image_resolution"};
+    const auto req = build_image_resolution_request(media_type, data, want_res, want_skip, want_skip ? context : std::string_view{});
+    store::LlmCall call{.time = r->now(),
+                        .chat = chat,
+                        .model = r->config.decision.model,
+                        .purpose = want_skip ? "decision:image_filter" : "decision:image_resolution"};
     const u32 base_s = std::min<u32>(r->config.decision.timeout_seconds, 4);
     const auto deadline = std::chrono::seconds(r->config.decision.fallbacks.empty() ? base_s : std::min<u32>(base_s * 2, 6));
     auto res = co_await decide_recorded(*r->decision, req, deadline, r->store, call);
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
     if (res.has_error()) {
-        log::warn("{} image resolution decision failed after {} ms ({}); defaulting to high", describe(chat), ms, call.error);
+        log::warn("{} image decision failed after {} ms ({}); failing open", describe(chat), ms, call.error);
         co_return;
     }
-    const auto verdict = evaluate_image_resolution(*res, r->config.decision.image_resolution_high_threshold);
-    if (!verdict) {
-        log::warn("{} image resolution decision incomplete after {} ms; defaulting to high", describe(chat), ms);
-        co_return;
+    std::string summary;
+    if (want_res) {
+        if (const auto verdict = evaluate_image_resolution(*res, r->config.decision.image_resolution_high_threshold)) {
+            if (!r->picture_cache.resolution_of(sha1).has_value()) r->picture_cache.remember_resolution(sha1, verdict->level);
+            summary += std::format("res={} (p_high={:.2f})", verdict->level, verdict->high_probability);
+        } else {
+            log::warn("{} image resolution decision incomplete after {} ms; defaulting to high", describe(chat), ms);
+        }
     }
-    if (!r->picture_cache.resolution_of(sha1).has_value()) r->picture_cache.remember_resolution(sha1, verdict->level);
-    log::info("{} image {} resolution: {} (p_high={:.2f}) in {} ms ({} in tokens)", describe(chat),
-              sha1.size() > 8 ? sha1.substr(0, 8) : sha1, verdict->level, verdict->high_probability, ms, call.input_tokens);
+    if (want_skip) {
+        if (const auto skip_verdict = evaluate_image_skip(*res, r->config.decision.image_skip_threshold)) {
+            if (!r->picture_cache.ambient_of(sha1).has_value()) r->picture_cache.remember_ambient(sha1, skip_verdict->skip);
+            if (!summary.empty()) summary += " ";
+            summary += std::format("skip={} (p_skip={:.2f})", skip_verdict->skip ? "yes" : "no", skip_verdict->skip_probability);
+        } else {
+            log::warn("{} image skip decision incomplete after {} ms; failing open", describe(chat), ms);
+        }
+    }
+    if (!summary.empty()) {
+        log::info("{} image {} {} in {} ms ({} in tokens)", describe(chat), sha1.size() > 8 ? sha1.substr(0, 8) : sha1, summary, ms,
+                  call.input_tokens);
+    }
 }
 
-Task<> classify_window_images(Responder *r, store::ChatKey chat, std::vector<store::StoredMessage> rows) {
-    if (!r->decision || !r->config.decision.enabled || !r->config.decision.image_resolution || rows.empty()) co_return;
+Task<> classify_window_images(Responder *r, store::ChatKey chat, std::vector<store::StoredMessage> rows, std::vector<LineEdges> edges = {},
+                              i64 min_row_id = 0) {
+    const bool do_res = r->config.decision.image_resolution;
+    const bool do_skip = r->config.decision.image_skip && chat.type == "group";
+    if (!r->decision || !r->config.decision.enabled || (!do_res && !do_skip) || rows.empty()) co_return;
     const auto &settings = r->config.chat;
     auto &state = r->chats[chat];
 
     std::vector<i64> unfrozen_ids;
     for (const auto &row : rows) {
+        if (row.row_id < min_row_id) continue;
         if (!state.frozen_rows.contains(row.row_id)) unfrozen_ids.push_back(row.message_id);
     }
     if (unfrozen_ids.empty()) co_return;
@@ -216,6 +263,15 @@ Task<> classify_window_images(Responder *r, store::ChatKey chat, std::vector<sto
     }
     if (unfrozen_media.empty()) co_return;
 
+    const auto quoted_rows = quoted_rows_in(edges);
+    std::map<i64, const LineEdges *> edge_by_row;
+    for (usize i = 0; i < rows.size() && i < edges.size(); ++i) edge_by_row.emplace(rows[i].row_id, &edges[i]);
+    const auto row_skip_eligible = [&](const store::StoredMessage &row) {
+        if (!do_skip || quoted_rows.contains(row.row_id)) return false;
+        const auto it = edge_by_row.find(row.row_id);
+        return is_image_only_row(row, it != edge_by_row.end() ? it->second : nullptr);
+    };
+
     // Match window_pictures()'s image window so we never classify old images outside it.
     const auto count_row_images = [&](const store::StoredMessage &row) -> usize {
         if (const auto frozen = state.frozen_rows.find(row.row_id); frozen != state.frozen_rows.end()) {
@@ -223,14 +279,19 @@ Task<> classify_window_images(Responder *r, store::ChatKey chat, std::vector<sto
         }
         const auto it = unfrozen_media.find(row.message_id);
         if (it == unfrozen_media.end()) return 0;
+        const bool skip_row = row_skip_eligible(row);
         usize count = 0;
         for (const auto &record : it->second) {
-            if (is_shown_chat_media(record)) ++count;
+            if (!is_shown_chat_media(record)) continue;
+            if (skip_row && record.kind == "image" && r->picture_cache.ambient_of(record.sha1).value_or(false)) continue;
+            ++count;
         }
         return count;
     };
     i64 after_row = 0;
-    if (settings.context_images > 0) {
+    if (min_row_id > 0) {
+        after_row = min_row_id - 1;
+    } else if (settings.context_images > 0) {
         if (state.image_anchor_row) {
             after_row = *state.image_anchor_row;
         } else {
@@ -253,6 +314,9 @@ Task<> classify_window_images(Responder *r, store::ChatKey chat, std::vector<sto
         std::string sha1;
         std::string media_type;
         std::string data;
+        bool want_res = false;
+        bool want_skip = false;
+        std::string context;
     };
     std::vector<Candidate> pending;
     std::set<std::string> seen_sha1;
@@ -260,23 +324,32 @@ Task<> classify_window_images(Responder *r, store::ChatKey chat, std::vector<sto
         if (it->row_id <= after_row || state.frozen_rows.contains(it->row_id)) continue;
         const auto media_it = unfrozen_media.find(it->message_id);
         if (media_it == unfrozen_media.end()) continue;
+        const bool skip_row = row_skip_eligible(*it);
         std::vector<store::StoredMessage> single_row{*it};
         for (const auto &record : media_it->second) {
             if (pending.size() >= k_max_image_resolution_batch) break;
             if (!is_shown_chat_media(record)) continue;
-            if (r->picture_cache.resolution_of(record.sha1).has_value() || !seen_sha1.insert(record.sha1).second) continue;
+            const bool need_res = do_res && !r->picture_cache.resolution_of(record.sha1).has_value();
+            const bool need_skip = skip_row && record.kind == "image" && !r->picture_cache.ambient_of(record.sha1).has_value();
+            if ((!need_res && !need_skip) || !seen_sha1.insert(record.sha1).second) continue;
             std::map<i64, std::vector<store::MediaRecord>> single_media{{it->message_id, {record}}};
             const auto loaded = pictures_of_media(r->config.data_dir, single_row, single_media, r->picture_cache, after_row);
             const auto pic_it = loaded.find(it->row_id);
             if (pic_it == loaded.end() || pic_it->second.parts.empty()) continue;
             const bool animated = !pic_it->second.notes.empty() && !pic_it->second.notes.front().empty();
             if (animated) {
-                r->picture_cache.remember_resolution(record.sha1, "high");
+                if (need_res) r->picture_cache.remember_resolution(record.sha1, "high");
+                if (need_skip) r->picture_cache.remember_ambient(record.sha1, false);
                 continue;
             }
             const auto &part = pic_it->second.parts.front();
             if (!decision_supported_image(part.media_type) || part.data.empty()) continue;
-            pending.push_back({.sha1 = record.sha1, .media_type = part.media_type, .data = part.data});
+            pending.push_back({.sha1 = record.sha1,
+                               .media_type = part.media_type,
+                               .data = part.data,
+                               .want_res = need_res,
+                               .want_skip = need_skip,
+                               .context = need_skip ? recent_text_context(rows, it->row_id, settings.utc_offset_minutes) : std::string()});
         }
     }
     if (pending.empty()) co_return;
@@ -284,8 +357,8 @@ Task<> classify_window_images(Responder *r, store::ChatKey chat, std::vector<sto
     std::vector<Task<>> tasks;
     tasks.reserve(pending.size());
     for (auto &candidate : pending) {
-        tasks.push_back(
-            classify_one_image_resolution(r, chat, std::move(candidate.sha1), std::move(candidate.media_type), std::move(candidate.data)));
+        tasks.push_back(classify_one_image(r, chat, std::move(candidate.sha1), std::move(candidate.media_type), std::move(candidate.data),
+                                           candidate.want_res, candidate.want_skip, std::move(candidate.context)));
     }
     co_await lighter::when_all(std::move(tasks));
 }
@@ -399,9 +472,85 @@ Task<> Responder::run_turn(store::ChatKey chat) {
     }
     i64 newest = fresh.back().message_id;
 
-    // Stage 3: Pre-gate unaddressed, non-bypass-window group turns via Gemini Decisions
+    // Stage 3 & 5: Pre-gate unaddressed group turns via Gemini Decisions
     // before running embedding pre-flight or waking the generative chat model.
+    // Also filter pure-ambient-image turns even during the gate bypass window.
     bool gate_passed = false;
+    const auto collect_new_image_state = [&](const std::vector<store::StoredMessage> &cur_rows, const std::vector<LineEdges> &cur_edges,
+                                             std::vector<store::StoredMessage> &new_human_rows, std::set<i64> &skip_eligible_rows,
+                                             std::map<i64, std::vector<store::MediaRecord>> &new_media, bool &all_new_image_only) {
+        new_human_rows.clear();
+        skip_eligible_rows.clear();
+        new_media.clear();
+        all_new_image_only = false;
+        if (first_new_row <= 0) return;
+        const auto quoted = quoted_rows_in(cur_edges);
+        std::vector<i64> new_ids;
+        all_new_image_only = true;
+        for (usize i = 0; i < cur_rows.size(); ++i) {
+            const auto &row = cur_rows[i];
+            if (row.row_id < first_new_row || row.from_self || is_notice(row)) continue;
+            new_human_rows.push_back(row);
+            new_ids.push_back(row.message_id);
+            const LineEdges *edge = i < cur_edges.size() ? &cur_edges[i] : nullptr;
+            if (is_image_only_row(row, edge) && !quoted.contains(row.row_id)) {
+                skip_eligible_rows.insert(row.row_id);
+            } else {
+                all_new_image_only = false;
+            }
+        }
+        if (new_human_rows.empty()) {
+            all_new_image_only = false;
+            return;
+        }
+        if (auto media_res = store.messages_media(chat, new_ids); media_res.has_value()) {
+            new_media = *std::move(media_res);
+        }
+        // Only rows that actually hold a static `kind == "image"` record are eligible.
+        for (auto it = skip_eligible_rows.begin(); it != skip_eligible_rows.end();) {
+            const auto row_it = std::ranges::find(new_human_rows, *it, &store::StoredMessage::row_id);
+            bool has_static_image = false;
+            bool has_non_image_media = false;
+            if (row_it != new_human_rows.end()) {
+                if (const auto mit = new_media.find(row_it->message_id); mit != new_media.end()) {
+                    for (const auto &rec : mit->second) {
+                        if (!is_shown_chat_media(rec)) continue;
+                        if (rec.kind == "image")
+                            has_static_image = true;
+                        else
+                            has_non_image_media = true;
+                    }
+                }
+            }
+            if (!has_static_image || has_non_image_media) {
+                all_new_image_only = false;
+                it = skip_eligible_rows.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
+    const auto all_new_images_ambient = [&](const std::vector<store::StoredMessage> &new_human_rows,
+                                            const std::map<i64, std::vector<store::MediaRecord>> &new_media) {
+        if (new_human_rows.empty()) return false;
+        usize checked = 0;
+        for (const auto &row : new_human_rows) {
+            const auto mit = new_media.find(row.message_id);
+            if (mit == new_media.end()) return false;
+            usize row_images = 0;
+            for (const auto &rec : mit->second) {
+                if (!is_shown_chat_media(rec)) continue;
+                if (rec.kind != "image") return false;
+                const auto amb = picture_cache.ambient_of(rec.sha1);
+                if (!amb || !*amb) return false;
+                ++row_images;
+                ++checked;
+            }
+            if (row_images == 0) return false;
+        }
+        return checked > 0;
+    };
+
     if (decision && config.decision.enabled && config.decision.speaking_gate && chat.type == "group" && !called && !in_gate_bypass &&
         !must_speak) {
         bool gate_waited = false;
@@ -412,20 +561,23 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             const auto gate_rhythm =
                 rhythm_summary(rows, rhythm_start, gate_now, state.flow.last_self_reply, settings.active_window_seconds);
             const auto gate_facts = facts(addressed, first_new_row, gate_edges);
+            std::vector<store::StoredMessage> new_human_rows;
+            std::set<i64> skip_eligible_rows;
+            std::map<i64, std::vector<store::MediaRecord>> new_media;
+            bool all_new_image_only = false;
+            collect_new_image_state(rows, gate_edges, new_human_rows, skip_eligible_rows, new_media, all_new_image_only);
             Pictures gate_pictures;
-            if (config.decision.gate_images && first_new_row > 0) {
-                std::vector<store::StoredMessage> new_rows;
-                for (const auto &row : rows) {
-                    if (row.row_id >= first_new_row && !row.from_self && !is_notice(row)) new_rows.push_back(row);
-                }
-                if (!new_rows.empty()) gate_pictures = pictures_of(store, config.data_dir, new_rows, picture_cache);
+            if (config.decision.gate_images && !new_human_rows.empty()) {
+                gate_pictures = pictures_of_media(config.data_dir, new_human_rows, new_media, picture_cache);
             }
             std::vector<GateImageSlot> gate_image_slots;
             const bool piggyback_res = config.decision.image_resolution && config.decision.gate_images;
+            const bool piggyback_skip = config.decision.image_skip && config.decision.gate_images && !skip_eligible_rows.empty();
             const auto gate_req =
                 build_speaking_gate_request(info, rows, gate_edges, first_new_row, settings.utc_offset_minutes,
                                             gate_rhythm.empty() ? std::string() : "当前节奏：" + gate_rhythm, gate_facts, gate_pictures,
-                                            config.decision.gate_images, piggyback_res ? &gate_image_slots : nullptr, persona);
+                                            config.decision.gate_images, (piggyback_res || piggyback_skip) ? &gate_image_slots : nullptr,
+                                            persona, piggyback_res, piggyback_skip ? &skip_eligible_rows : nullptr);
             store::LlmCall gate_call{.time = gate_now, .chat = chat, .model = config.decision.model, .purpose = "decision:gate"};
             const auto gate_clock = std::chrono::steady_clock::now();
             const auto gate_deadline = std::chrono::seconds(config.decision.fallbacks.empty() ? config.decision.timeout_seconds :
@@ -439,18 +591,35 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                 break;
             }
             for (const auto &slot : gate_image_slots) {
-                if (slot.sha1.empty() || picture_cache.resolution_of(slot.sha1).has_value()) continue;
-                if (const auto img_verdict =
-                        evaluate_image_resolution(*gate_res, config.decision.image_resolution_high_threshold, slot.question_id)) {
-                    picture_cache.remember_resolution(slot.sha1, img_verdict->level);
-                    log::info("{} gate image {} resolution: {} (p_high={:.2f})", describe(chat),
-                              slot.sha1.size() > 8 ? slot.sha1.substr(0, 8) : slot.sha1, img_verdict->level, img_verdict->high_probability);
+                if (slot.sha1.empty()) continue;
+                if (!slot.question_id.empty() && !picture_cache.resolution_of(slot.sha1).has_value()) {
+                    if (const auto img_verdict =
+                            evaluate_image_resolution(*gate_res, config.decision.image_resolution_high_threshold, slot.question_id)) {
+                        picture_cache.remember_resolution(slot.sha1, img_verdict->level);
+                        log::info("{} gate image {} resolution: {} (p_high={:.2f})", describe(chat),
+                                  slot.sha1.size() > 8 ? slot.sha1.substr(0, 8) : slot.sha1, img_verdict->level,
+                                  img_verdict->high_probability);
+                    }
+                }
+                if (!slot.skip_question_id.empty() && !picture_cache.ambient_of(slot.sha1).has_value()) {
+                    if (const auto skip_verdict =
+                            evaluate_image_skip(*gate_res, config.decision.image_skip_threshold, slot.skip_question_id)) {
+                        picture_cache.remember_ambient(slot.sha1, skip_verdict->skip);
+                        log::info("{} gate image {} ambient_skip: {} (p_skip={:.2f})", describe(chat),
+                                  slot.sha1.size() > 8 ? slot.sha1.substr(0, 8) : slot.sha1, skip_verdict->skip ? "yes" : "no",
+                                  skip_verdict->skip_probability);
+                    }
                 }
             }
-            const auto verdict = evaluate_speaking_gate(*gate_res, config.decision, !gate_waited);
+            auto verdict = evaluate_speaking_gate(*gate_res, config.decision, !gate_waited);
             if (!verdict) {
                 log::warn("{} decision gate incomplete after {} ms; falling through to chat model", describe(chat), gate_ms);
                 break;
+            }
+            if (config.decision.image_skip && all_new_image_only && verdict->to_lilia < config.decision.gate_to_her_guard &&
+                all_new_images_ambient(new_human_rows, new_media)) {
+                verdict->action = GateAction::SILENT;
+                verdict->reason += " ambient_image=true";
             }
             log::info("{} decision gate in {} ms ({} in tokens): {} ({})", describe(chat), gate_ms, gate_call.input_tokens,
                       verdict->action == GateAction::SILENT ? "silent" :
@@ -503,6 +672,34 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             }
             gate_passed = true;
             break;
+        }
+    } else if (decision && config.decision.enabled && config.decision.image_skip && chat.type == "group" && !called && !must_speak &&
+               first_new_row > 0) {
+        // Gate was bypassed (e.g. inside active 120s window or speaking_gate=false):
+        // still filter pure-ambient-image drops before waking the chat model.
+        const auto bypass_edges = edges_of(rows);
+        std::vector<store::StoredMessage> new_human_rows;
+        std::set<i64> skip_eligible_rows;
+        std::map<i64, std::vector<store::MediaRecord>> new_media;
+        bool all_new_image_only = false;
+        collect_new_image_state(rows, bypass_edges, new_human_rows, skip_eligible_rows, new_media, all_new_image_only);
+        if (all_new_image_only && !skip_eligible_rows.empty()) {
+            co_await classify_window_images(this, chat, rows, bypass_edges, first_new_row);
+            if (all_new_images_ambient(new_human_rows, new_media)) {
+                const std::string reason = "ambient_image (gate bypassed)";
+                std::ignore = store.add_planner_turn({.time = now(),
+                                                      .chat = chat,
+                                                      .cycle = cycle,
+                                                      .round = 0,
+                                                      .first_new_row = first_new_row,
+                                                      .shown_row = rows.back().row_id,
+                                                      .tool = "gate_silent",
+                                                      .to_her = "group",
+                                                      .reason = reason});
+                log::info("{} ambient image filter stays silent: {}", describe(chat), reason);
+                if (observer) observer(chat, {.reason = "gate: " + reason}, {});
+                co_return;
+            }
         }
     }
 
@@ -604,9 +801,10 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         co_return found ? sticker_reference(*found, now()) : std::string();
     };
     // recall_note() starts first so in "none" mode its 1000ms timeout owns any singleflight query fetch.
-    // Unclassified inline images are routed concurrently so decision:image_resolution overlaps preflight I/O.
-    std::tie(notes.recall_hint, notes.expressions, notes.stickers, std::ignore) =
-        co_await lighter::when_all(recall_note(), expression_notes(), sticker_notes(), classify_window_images(this, chat, rows));
+    // Unclassified inline images are routed concurrently so decision:image_resolution/image_filter overlaps preflight I/O.
+    const auto preflight_edges = edges_of(rows);
+    std::tie(notes.recall_hint, notes.expressions, notes.stickers, std::ignore) = co_await lighter::when_all(
+        recall_note(), expression_notes(), sticker_notes(), classify_window_images(this, chat, rows, preflight_edges));
     i64 caller_id = 0;
     i64 caller_row = 0;
     std::string caller_name;
@@ -640,7 +838,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             rows = std::move(latest);
             if (has_human) {
                 notes.jargon = jargon_notes(this, chat, rows, first_new_row);
-                co_await classify_window_images(this, chat, rows);
+                co_await classify_window_images(this, chat, rows, edges_of(rows));
             }
         }
         if (!arrived.empty()) newest = arrived.back().message_id;
@@ -713,7 +911,8 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         cached_pictures_last_row = 0;
         cached_pictures_anchor.reset();
     };
-    const auto window_pictures = [&](const std::vector<store::StoredMessage> &lines) -> const Pictures & {
+    const auto window_pictures = [&](const std::vector<store::StoredMessage> &lines,
+                                     const std::vector<LineEdges> &line_edges) -> const Pictures & {
         if (lines.empty()) {
             invalidate_pictures_cache();
             return cached_pictures;
@@ -733,21 +932,39 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             return cached_pictures;
         }
 
+        const auto quoted_rows = quoted_rows_in(line_edges);
+        std::map<i64, const LineEdges *> edge_by_row;
+        for (usize i = 0; i < lines.size() && i < line_edges.size(); ++i) edge_by_row.emplace(lines[i].row_id, &line_edges[i]);
+
         std::map<i64, std::vector<store::MediaRecord>> unfrozen_media;
         if (!unfrozen_ids.empty()) {
             if (auto media_res = store.messages_media(chat, unfrozen_ids); media_res.has_value()) {
                 unfrozen_media = *std::move(media_res);
             }
         }
+        const bool do_skip = decision && config.decision.enabled && config.decision.image_skip && chat.type == "group";
+        const auto should_omit_unfrozen = [&](const store::StoredMessage &row, const LineEdges *edge, const store::MediaRecord &record) {
+            return do_skip && record.kind == "image" && is_image_only_row(row, edge) && !quoted_rows.contains(row.row_id) &&
+                   picture_cache.ambient_of(record.sha1).value_or(false);
+        };
+        const auto quoted_omitted_count = [&](const store::StoredMessage &row) -> usize {
+            const auto edge_it = edge_by_row.find(row.row_id);
+            if (edge_it == edge_by_row.end() || !edge_it->second || edge_it->second->quoted_row <= 0) return 0;
+            const auto q = state.frozen_rows.find(edge_it->second->quoted_row);
+            return q != state.frozen_rows.end() ? q->second.omitted_media.size() : 0;
+        };
         const auto count_row_images = [&](const store::StoredMessage &row) -> usize {
             if (const auto frozen = state.frozen_rows.find(row.row_id); frozen != state.frozen_rows.end()) {
                 return frozen->second.media.size();
             }
+            usize count = quoted_omitted_count(row);
             const auto it = unfrozen_media.find(row.message_id);
-            if (it == unfrozen_media.end()) return 0;
-            usize count = 0;
+            if (it == unfrozen_media.end()) return count;
+            const auto edge_it = edge_by_row.find(row.row_id);
+            const LineEdges *edge = edge_it != edge_by_row.end() ? edge_it->second : nullptr;
             for (const auto &record : it->second) {
-                if (is_shown_chat_media(record)) ++count;
+                if (!is_shown_chat_media(record) || should_omit_unfrozen(row, edge, record)) continue;
+                ++count;
             }
             return count;
         };
@@ -795,18 +1012,42 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         if (!unfrozen.empty()) {
             for (const auto *row : unfrozen) {
                 ChatState::FrozenRow frozen{.text = row->text};
-                if (row->row_id > after_row) {
-                    if (const auto media_it = unfrozen_media.find(row->message_id); media_it != unfrozen_media.end()) {
+                const auto edge_it = edge_by_row.find(row->row_id);
+                const LineEdges *edge = edge_it != edge_by_row.end() ? edge_it->second : nullptr;
+                // Re-attach images omitted from an earlier frozen row when this new row
+                // explicitly quotes it, keeping the earlier prefix row immutable for caching.
+                if (row->row_id > after_row && edge && edge->quoted_row > 0) {
+                    if (const auto q = state.frozen_rows.find(edge->quoted_row);
+                        q != state.frozen_rows.end() && !q->second.omitted_media.empty()) {
                         std::vector<store::StoredMessage> single_row{*row};
-                        for (const auto &record : media_it->second) {
-                            if (!is_shown_chat_media(record)) continue;
+                        for (const auto &record : q->second.omitted_media) {
                             std::map<i64, std::vector<store::MediaRecord>> single_media{{row->message_id, {record}}};
-                            if (!pictures_of_media(config.data_dir, single_row, single_media, picture_cache, after_row).empty()) {
+                            if (!pictures_of_media(config.data_dir, single_row, single_media, picture_cache, 0).empty()) {
                                 std::optional<std::string> res;
                                 if (route_res) res = picture_cache.resolution_of(record.sha1).value_or("high");
                                 frozen.media.push_back(record);
                                 frozen.media_resolutions.push_back(std::move(res));
+                                frozen.media_labels.push_back(std::format("（引用 #{} 的图片）\n", edge->quoted_row));
                             }
+                        }
+                    }
+                }
+                if (const auto media_it = unfrozen_media.find(row->message_id); media_it != unfrozen_media.end()) {
+                    std::vector<store::StoredMessage> single_row{*row};
+                    for (const auto &record : media_it->second) {
+                        if (!is_shown_chat_media(record)) continue;
+                        if (should_omit_unfrozen(*row, edge, record)) {
+                            frozen.omitted_media.push_back(record);
+                            continue;
+                        }
+                        if (row->row_id <= after_row) continue;
+                        std::map<i64, std::vector<store::MediaRecord>> single_media{{row->message_id, {record}}};
+                        if (!pictures_of_media(config.data_dir, single_row, single_media, picture_cache, after_row).empty()) {
+                            std::optional<std::string> res;
+                            if (route_res) res = picture_cache.resolution_of(record.sha1).value_or("high");
+                            frozen.media.push_back(record);
+                            frozen.media_resolutions.push_back(std::move(res));
+                            frozen.media_labels.emplace_back();
                         }
                     }
                 }
@@ -830,8 +1071,11 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                 if (i < it->second.media_resolutions.size() && it->second.media_resolutions[i]) {
                     part.media_resolution = *it->second.media_resolutions[i];
                 }
+                std::string note;
+                if (i < it->second.media_labels.size() && !it->second.media_labels[i].empty()) note += it->second.media_labels[i];
+                if (!loaded->second.notes.empty() && !loaded->second.notes.front().empty()) note += loaded->second.notes.front();
                 dest.parts.push_back(std::move(part));
-                dest.notes.push_back(loaded->second.notes.empty() ? std::string() : std::move(loaded->second.notes.front()));
+                dest.notes.push_back(std::move(note));
                 dest.sha1s.push_back(loaded->second.sha1s.empty() ? std::string() : std::move(loaded->second.sha1s.front()));
             }
         }
@@ -907,7 +1151,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         shown = rows.back().row_id;
         reply_guard.seen_row = shown;
         const auto &earlier = window_earlier();
-        const auto &pictures = window_pictures(rows);
+        const auto &pictures = window_pictures(rows, edges);
         const auto render_rows = frozen_rows_for_render(rows);
         return render_session(prompt, info, render_rows, state.records, tail, edges, earlier, pictures);
     };
@@ -1109,9 +1353,10 @@ Task<> Responder::run_turn(store::ChatKey chat) {
     if (must_still_speak() && ended != "the reply failed" && !rows.empty()) {
         log::info("{} turn ended ({}) without a reply; replying anyway", describe(chat), ended);
         const auto build_forced = [&] {
-            const auto &pictures = window_pictures(rows);
+            const auto forced_edges = edges_of(rows);
+            const auto &pictures = window_pictures(rows, forced_edges);
             const auto render_rows = frozen_rows_for_render(rows);
-            auto forced = render_session(prompt, info, render_rows, state.records, notes, edges_of(rows), window_earlier(), pictures);
+            auto forced = render_session(prompt, info, render_rows, state.records, notes, forced_edges, window_earlier(), pictures);
             const i64 target_row = row_of(newest) > 0 ? row_of(newest) : rows.back().row_id;
             provider::append_user(forced, std::format("这次必须回复 #{}，请调用 reply 并填写 messages。", target_row));
             return forced;

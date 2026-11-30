@@ -125,7 +125,7 @@ arguments)` reaches the less common tools; its compact catalog lists the
       fixed throughout a turn. Deferred tools include expression search (up to
       8 MMR-ranked learned expressions), `poke`, `recall_own_message`,
       `inspect_self`, fact updates and deletions, reminders,
-      `query_onebot_action`, and `view_sticker`. Sticker library maintenance
+      `query_onebot_action`, and `view_image`. Sticker library maintenance
       (`update_sticker`, `merge_stickers`) is kept off the chat model; the chat
       model acts strictly as a sticker consumer. The OneBot gateway confines
       group and message queries to the current chat, translating `#<row_id>` to
@@ -614,12 +614,16 @@ configured engine and prints what each found.
    - Next: persona revisions proposed by reflection and approved by an admin,
      with every version kept.
 4. **Stickers.**
-   - On-demand viewing (2026-11-03): deferred `view_sticker` through `call_tool`
-     accepts exactly one of a sticker handle (`sticker: s12`) or a current
-     message row (`message: #123` or `123`). It shows current fields and the
-     same contact sheet used for chat/tagging, at most twice per reply, with no
-     extra vision/model call. WebP is declined with a text receipt (the chat
-     picture path keeps its existing small-WebP passthrough). Viewer validation
+   - On-demand viewing (2026-11-03; generalized to `view_image` 2026-11-30):
+     deferred `view_image` through `call_tool` accepts exactly one of a sticker
+     handle (`sticker: s12`) or a current message row (`message: #123` or `123`)
+     for either archived stickers or ordinary chat images (including ambient
+     images omitted by `decision.image_skip`). For stickers it shows current
+     fields and the same contact sheet used for chat/tagging; for plain chat
+     images it shows up to two archived pictures from that message, at most
+     twice per reply, with no extra vision/model call. WebP is declined with a
+     text receipt (the chat picture path keeps its existing small-WebP
+     passthrough). Viewer validation
      re-encodes decoded pixels as PNG when transparent and JPEG otherwise;
      uncertain original bytes never reach the model. Message candidates are
      deduplicated by hash/path within each archive pass, with at most three
@@ -698,7 +702,7 @@ configured engine and prints what each found.
      from the chat hot path): `find_sticker(feeling)` shows the closest few of
      the whole pool (`retrieval/` over tags and description; word matching plus
      a uniform sample without memory), marking ones she sent within a day;
-     `send_sticker(s<id>)` sends the one it picks; deferred `view_sticker` lets
+     `send_sticker(s<id>)` sends the one it picks; deferred `view_image` lets
      her inspect an unclear sticker or archived message image on demand.
      Sticker tagging, deduplication and manual curation stay in offline/CLI
      workflows (`lilia stickers`, `scripts/apply_sticker_edits.py`,
