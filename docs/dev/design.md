@@ -863,7 +863,14 @@ by Google, not by this setting. For Gemini 3/4, `reasoning_effort` maps to
 uppercase `thinkingLevel` values `MINIMAL`, `LOW`, `MEDIUM`, or `HIGH`;
 `thinkingBudget` is never sent, and explicit `thinking: false`
 (`thinkingBudget: 0` without an effort) maps to `thinkingLevel: "LOW"` so
-models never silently fall back to default high thinking. Gemini 2.5 and
+models never silently fall back to default high thinking. **Gemini 4 caveats
+(verified live 2026-11-30):** Gemini 4 generation models (e.g. `gemini-4-neon`)
+do **not** support `thinkingLevel: "MINIMAL"` (the API rejects it with HTTP 400
+`INVALID_ARGUMENT`); the lowest valid level is `LOW`. Furthermore, `thinkingLevel`
+is part of Gemini 4's implicit prefix-cache partition key—switching between
+`LOW`, `MEDIUM`, and `HIGH` across turns yields `cachedContentTokenCount = 0`
+(full cache miss), so per-turn dynamic `thinkingLevel` routing should not be
+used on Gemini 4; keep one fixed level (e.g. `LOW`) per chat endpoint. Gemini 2.5 and
 earlier use only `thinkingBudget`: efforts minimal/low/medium/high map to
 0/1024/8192/24576 tokens, and `thinking: false` without an effort maps to
 zero. Optional `media_resolution` / `chat_media_resolution` (`low`, `medium`,

@@ -35,6 +35,10 @@ Result<Json> parse(std::string_view body) {
     return value;
 }
 
+// Note: Gemini 4 generation models (e.g. gemini-4-neon) reject thinkingLevel
+// "MINIMAL" with HTTP 400 (LOW is the minimum valid level), and thinkingLevel
+// partitions Gemini 4's implicit prefix cache (switching levels across turns
+// causes a full cache miss). Keep a fixed thinkingLevel per endpoint on Gen 4.
 Result<Json> thinking_config(const ClientOptions &options) {
     Json config = *options.thinking;
     if (!config.is_object()) return lighter::outcome_error(Error::config("Google thinkingConfig must be an object"));
