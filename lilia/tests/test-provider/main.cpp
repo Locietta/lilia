@@ -673,11 +673,23 @@ void test_google_decision() {
             "opencode error type decoded");
 
     // Config validation
+    const auto defaults = parse_config("{}");
+    require(defaults && defaults->decision.gate_silent_threshold == 0.30 && !defaults->decision.gate_fast_actions &&
+                defaults->decision.gate_react_threshold == 0.75 && defaults->decision.gate_repeat_threshold == 0.75 &&
+                !defaults->decision.tail_gating && defaults->decision.tail_sticker_threshold == 0.35 &&
+                defaults->decision.tail_jargon_inline_threshold == 0.50,
+            "decision Phase 1 defaults match calibrated values");
     const auto cfg = parse_config(R"({
         "decision": {
             "enabled": true,
             "api_key": "$GEMINI_API_KEY",
             "gate_silent_threshold": 0.25,
+            "gate_fast_actions": true,
+            "gate_react_threshold": 0.80,
+            "gate_repeat_threshold": 0.70,
+            "tail_gating": true,
+            "tail_sticker_threshold": 0.40,
+            "tail_jargon_inline_threshold": 0.55,
             "image_skip": true,
             "image_skip_threshold": 0.78,
             "fallbacks": [
@@ -686,14 +698,21 @@ void test_google_decision() {
             ]
         }
     })");
-    require(cfg && cfg->decision.enabled && cfg->decision.gate_silent_threshold == 0.25 && cfg->decision.image_skip &&
-                cfg->decision.image_skip_threshold == 0.78 && cfg->decision.fallbacks.size() == 2 &&
+    require(cfg && cfg->decision.enabled && cfg->decision.gate_silent_threshold == 0.25 && cfg->decision.gate_fast_actions &&
+                cfg->decision.gate_react_threshold == 0.80 && cfg->decision.gate_repeat_threshold == 0.70 && cfg->decision.tail_gating &&
+                cfg->decision.tail_sticker_threshold == 0.40 && cfg->decision.tail_jargon_inline_threshold == 0.55 &&
+                cfg->decision.image_skip && cfg->decision.image_skip_threshold == 0.78 && cfg->decision.fallbacks.size() == 2 &&
                 cfg->decision.fallbacks[1].provider == "opencode",
-            "valid decision config with fallbacks parses");
+            "valid decision config with fallbacks and Phase 1 fields parses");
     require(parse_config(R"({"decision":{"provider":"anthropic"}})").has_error(), "unknown decision provider rejected");
     require(parse_config(R"({"decision":{"fallbacks":[{"provider":"anthropic"}]}})").has_error(),
             "unknown decision fallback provider rejected");
     require(parse_config(R"({"decision":{"gate_silent_threshold":1.5}})").has_error(), "threshold > 1 rejected");
+    require(parse_config(R"({"decision":{"gate_react_threshold":1.2}})").has_error(), "gate_react_threshold > 1 rejected");
+    require(parse_config(R"({"decision":{"gate_repeat_threshold":-0.01}})").has_error(), "negative gate_repeat_threshold rejected");
+    require(parse_config(R"({"decision":{"tail_sticker_threshold":1.1}})").has_error(), "tail_sticker_threshold > 1 rejected");
+    require(parse_config(R"({"decision":{"tail_jargon_inline_threshold":-0.2}})").has_error(),
+            "negative tail_jargon_inline_threshold rejected");
     require(parse_config(R"({"decision":{"image_skip_threshold":-0.1}})").has_error(), "negative image_skip_threshold rejected");
     require(parse_config(R"({"decision":{"timeout_seconds":0}})").has_error(), "zero timeout rejected");
     require(parse_config(R"({"decision":{"enabled":true,"model":""}})").has_error(), "empty model when enabled rejected");

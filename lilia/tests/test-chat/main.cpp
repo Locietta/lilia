@@ -28,6 +28,7 @@
 #include <lilia/learn/segment.h>
 #include <lilia/memory/memory.h>
 #include <lilia/net/codec.h>
+#include <lilia/onebot/catalog.h>
 #include <lilia/onebot/message.h>
 #include <lilia/provider/detail/anthropic_protocol.h>
 #include <lilia/retrieval/retriever.h>
@@ -642,34 +643,46 @@ void test_planner() {
         for (const auto &tool : tools) out.push_back(tool.name);
         return out;
     };
-    require(names(chat::turn_tools({})) == std::vector<std::string>{"reply", "stay_silent", "wait", "repeat", "call_tool", "find_tools"},
+    require(names(chat::turn_tools({})) == std::vector<std::string>{"reply", "stay_silent", "wait", "call_tool", "find_tools"},
             "the minimal core order");
     const chat::TurnToolSet all{.memory = true,
                                 .web = true,
                                 .stickers = true,
+                                .archive = true,
                                 .poke = true,
                                 .expressions = true,
                                 .react = true,
                                 .onebot = true,
                                 .facts = true,
+                                .scripts = true,
                                 .jargon = true};
-    require(names(chat::turn_tools(all)) == std::vector<std::string>{"reply", "stay_silent", "wait", "repeat", "react", "find_sticker",
-                                                                     "send_sticker", "search_web", "search_history", "look_up_person",
-                                                                     "look_up_term", "remember", "call_tool", "find_tools"},
+    require(names(chat::turn_tools(all)) == std::vector<std::string>{"reply", "stay_silent", "wait", "react", "find_sticker",
+                                                                     "send_sticker", "search_web", "call_tool", "find_tools"},
             "all offered core tools keep their specified order");
     require(names(chat::turn_tools({.jargon = true})) ==
-                std::vector<std::string>{"reply", "stay_silent", "wait", "repeat", "look_up_term", "call_tool", "find_tools"},
-            "jargon lookup stays in the core");
-    require(names(chat::turn_tools({.facts = true})) == std::vector<std::string>{"reply", "stay_silent", "wait", "repeat", "look_up_person",
-                                                                                 "remember", "call_tool", "find_tools"} &&
-                names(chat::deferred_tools({.facts = true})) ==
-                    std::vector<std::string>{"update_fact", "forget_fact", "inspect_self", "set_reminder", "cancel_reminder"},
-            "TurnToolSet::facts controls look_up_person, remember, update_fact and forget_fact together");
+                    std::vector<std::string>{"reply", "stay_silent", "wait", "call_tool", "find_tools"} &&
+                names(chat::deferred_tools({.jargon = true})) ==
+                    std::vector<std::string>{"repeat", "look_up_term", "inspect_self", "set_reminder", "cancel_reminder"},
+            "jargon lookup is deferred under call_tool");
+    require(names(chat::turn_tools({.facts = true})) ==
+                    std::vector<std::string>{"reply", "stay_silent", "wait", "call_tool", "find_tools"} &&
+                names(chat::deferred_tools({.facts = true})) == std::vector<std::string>{"repeat", "look_up_person", "remember",
+                                                                                         "update_fact", "forget_fact", "inspect_self",
+                                                                                         "set_reminder", "cancel_reminder"},
+            "TurnToolSet::facts controls look_up_person, remember, update_fact and forget_fact together under call_tool");
     const auto deferred = chat::deferred_tools(all);
-    require(names(deferred) == std::vector<std::string>{"find_expressions", "poke", "recall_own_message", "query_onebot_action",
-                                                        "update_fact", "forget_fact", "inspect_self", "set_reminder", "cancel_reminder",
-                                                        "view_image"},
+    require(names(deferred) == std::vector<std::string>{"run_script", "find_expressions", "poke", "recall_own_message",
+                                                        "query_onebot_action", "repeat", "search_history", "look_up_person", "look_up_term",
+                                                        "remember", "update_fact", "forget_fact", "inspect_self", "set_reminder",
+                                                        "cancel_reminder", "view_image"},
             "the deferred built-ins are listed in order without search_onebot_actions");
+    const auto all_tools = chat::turn_tools(all);
+    const auto all_call = std::ranges::find(all_tools, std::string("call_tool"), &provider::ToolDefinition::name);
+    require(all_call != all_tools.end() && all_call->description.size() <= 4096,
+            "full deferred catalog fits comfortably within 4096 bytes");
+    for (const auto &tool : deferred) {
+        require(all_call->description.contains(tool.name + "("), "full catalog includes deferred tool: " + tool.name);
+    }
     const auto zero_tools = chat::turn_tools({});
     const auto self_it = std::ranges::find(deferred, std::string("inspect_self"), &provider::ToolDefinition::name);
     require(self_it != deferred.end() && self_it->input_schema.required.empty() && self_it->input_schema.properties.empty() &&
@@ -677,10 +690,15 @@ void test_planner() {
             "deferred inspect_self takes no arguments");
     const auto call = std::ranges::find(zero_tools, std::string("call_tool"), &provider::ToolDefinition::name);
     require(call != zero_tools.end() && call->input_schema.required == std::vector<std::string>{"name"} &&
-                call->input_schema.properties.at("arguments").type == "object" &&
+                call->input_schema.properties.at("arguments").type == "object" && call->description.contains("repeat(target)") &&
+                call->description.contains("约局") && call->description.contains("+1") && call->description.contains("算我一个") &&
                 call->description.contains("set_reminder(minutes, note)") && call->description.contains("inspect_self()") &&
                 !call->description.contains("poke(") && call->description.contains("find_tools"),
-            "call_tool carries its schema and only the available deferred tools");
+            "call_tool carries its schema, repeat no-commitment guardrail, and only the available deferred tools");
+    const auto repeat_schema = chat::render_tool_definitions(chat::deferred_tools({}), "repeat", false);
+    require(repeat_schema.contains(R"("name":"repeat")") && repeat_schema.contains("约局") && repeat_schema.contains("+1") &&
+                repeat_schema.contains("算我一个"),
+            "find_tools(\"repeat\") returns the full repeat schema and commitment guardrail");
     const auto archive_tools = chat::turn_tools({.archive = true});
     const auto archive_call = std::ranges::find(archive_tools, std::string("call_tool"), &provider::ToolDefinition::name);
     require(archive_call != archive_tools.end() && !archive_call->description.contains("update_sticker") &&
@@ -722,9 +740,9 @@ void test_planner() {
             "reply schema requires one to three string bubbles");
     require(reply_tool.input_schema.properties.at("to_her").description.contains("开放话题"),
             "reply to_her schema aligns group with open group topics");
-    const auto repeat_it = std::ranges::find(zero_tools, std::string("repeat"), &provider::ToolDefinition::name);
-    require(repeat_it != zero_tools.end() && repeat_it->description.contains("约局") && repeat_it->description.contains("+1"),
-            "repeat schema warns against repeating commitment words");
+    const auto repeat_it = std::ranges::find(deferred, std::string("repeat"), &provider::ToolDefinition::name);
+    require(repeat_it != deferred.end() && repeat_it->description.contains("约局") && repeat_it->description.contains("+1"),
+            "deferred repeat schema warns against repeating commitment words");
     const auto reply_schema = [](const chat::TurnToolSet &set) { return chat::turn_tools(set).front().input_schema.required; };
     require(std::ranges::contains(reply_schema({}), std::string("messages")) &&
                 !std::ranges::contains(reply_schema({}), std::string("intent")),
@@ -1015,10 +1033,10 @@ lighter::Task<> test_memory_id_labels() {
         .rhythm = "最近 10 条里你说了 2 条，节奏适中。",
         .reminders = "r1 10-21 22:00「喊小明上线」\n",
         .people_brief = "近期活跃群友已知档案：小明（对芒果过敏）。",
-        .caller_hint = "你记得 3 条关于小明(#812)的事（更多用 look_up_person）。",
+        .caller_hint = "你记得 3 条关于小明(#812)的事（更多用 call_tool 调 look_up_person）。",
         .self_brief = "你近期记下的关于自己的事：\n- [10-21] 熬夜写代码\n",
-        .self_hint = "你记得自己的 4 件事（更多用 look_up_person self）。",
-        .jargon = "群里的黑话：T0、xswl（不确定意思用 look_up_term）。",
+        .self_hint = "你记得自己的 4 件事（更多用 call_tool 调 look_up_person self）。",
+        .jargon = "群里的黑话：T0、xswl（查意思用 call_tool 调 look_up_term）。",
         .recall_hint = "可能有关的旧聊天：10-21 晚上「聊到成都」（search_history 可查）。",
         .stickers = chat::sticker_reference(
             {{.id = 12, .description = "一只猫瞪眼<tag>", .tags = "无语、震惊", .last_used = t - 60, .usage = "吐槽时发"}}, t),
@@ -1042,13 +1060,14 @@ lighter::Task<> test_memory_id_labels() {
                 !rendered.contains(std::format("[f{}]", self_fact)) && !rendered.contains(std::format("[f{}]", person_fact)),
             "the tail does not inject raw fact ids or a full recalled summary: " + rendered);
     const auto rule = chat::memory_rule(true, true);
-    require(rule.contains("update_fact") && rule.contains("forget_fact") && rule.contains("look_up_person 的 target self") &&
-                !rule.contains("她"),
-            "memory rules use second-person and explain self lookup and fact correction");
+    require(rule.contains("call_tool 调 search_history") && rule.contains("call_tool 调 look_up_person") &&
+                rule.contains("call_tool 调 remember") && rule.contains("update_fact") && rule.contains("forget_fact") &&
+                rule.contains("look_up_person 的 target self") && !rule.contains("她"),
+            "memory rules use second-person and explain call_tool dispatch for history, lookup, remember and fact correction");
     const auto sticker = chat::sticker_rule(true);
     require(sticker.contains("find_sticker") && sticker.contains("send_sticker") && sticker.contains("view_image") &&
-                sticker.contains("react") && !sticker.contains("update_sticker") && !sticker.contains("merge_stickers") &&
-                !sticker.contains("她"),
+                sticker.contains("`call_tool` 调 `repeat`") && sticker.contains("react") && !sticker.contains("update_sticker") &&
+                !sticker.contains("merge_stickers") && !sticker.contains("她"),
             "sticker rule is consumer-only and unified to second-person");
     const auto search = chat::search_rule(true);
     require(search.contains("search_web") && !search.contains("她"), "search rule is unified to second-person");
@@ -1277,6 +1296,180 @@ void test_image_resolution_gate_helpers() {
             "long persona summary is bounded cleanly with an ellipsis");
 }
 
+void test_phase1_gate_helpers() {
+    // 1. is_sticker_only_row (segments_json and empty-segments fallback).
+    store::StoredMessage mface_row{
+        .chat = group_info().chat,
+        .message_id = 1,
+        .sender_id = 20001,
+        .sender_name = "小明",
+        .time = 100,
+        .segments_json = R"([{"type":"mface","data":{"summary":"[笑哭]"}}])",
+        .text = "[表情: 笑哭]",
+        .row_id = 1,
+    };
+    require(chat::is_sticker_only_row(mface_row, nullptr), "mface row is sticker-only");
+
+    store::StoredMessage face_with_ws = mface_row;
+    face_with_ws.segments_json = R"([{"type":"text","data":{"text":"  "}},{"type":"face","data":{"id":"14"}}])";
+    require(chat::is_sticker_only_row(face_with_ws, nullptr), "QQ face with whitespace text is sticker-only");
+
+    store::StoredMessage image_sticker = mface_row;
+    image_sticker.segments_json = R"([{"type":"image","data":{"sub_type":1,"url":"https://example.com/a.gif"}}])";
+    require(chat::is_sticker_only_row(image_sticker, nullptr), "image with sub_type=1 is sticker-only");
+
+    store::StoredMessage plain_image = mface_row;
+    plain_image.segments_json = R"([{"type":"image","data":{"sub_type":0,"url":"https://example.com/a.png"}}])";
+    require(!chat::is_sticker_only_row(plain_image, nullptr), "ordinary image is not sticker-only");
+
+    store::StoredMessage sticker_and_text = mface_row;
+    sticker_and_text.segments_json = R"([{"type":"mface","data":{}},{"type":"text","data":{"text":"哈哈"}}])";
+    require(!chat::is_sticker_only_row(sticker_and_text, nullptr), "sticker with caption text is not sticker-only");
+
+    chat::LineEdges edge_quoted{.quoted_row = 5};
+    require(!chat::is_sticker_only_row(mface_row, &edge_quoted), "quoted sticker is not standalone sticker-only");
+    chat::LineEdges edge_to_her{.to_her = true};
+    require(!chat::is_sticker_only_row(mface_row, &edge_to_her), "sticker addressing bot is not standalone sticker-only");
+    chat::LineEdges edge_to_other{.to = {"小红"}};
+    require(!chat::is_sticker_only_row(mface_row, &edge_to_other), "sticker @ing someone is not standalone sticker-only");
+
+    store::StoredMessage self_sticker = mface_row;
+    self_sticker.from_self = true;
+    require(!chat::is_sticker_only_row(self_sticker, nullptr), "from_self sticker is not sticker-only");
+
+    store::StoredMessage fallback_sticker{.chat = group_info().chat, .sender_id = 20001, .text = "  [表情: 狗头] [表情] ", .row_id = 2};
+    require(chat::is_sticker_only_row(fallback_sticker, nullptr), "empty segments_json falls back to [表情...] text check");
+    store::StoredMessage fallback_with_text{.chat = group_info().chat, .sender_id = 20001, .text = "笑死 [表情]", .row_id = 3};
+    require(!chat::is_sticker_only_row(fallback_with_text, nullptr), "fallback rejects accompanying text");
+    store::StoredMessage fallback_quoted{.chat = group_info().chat, .sender_id = 20001, .text = "[回复 小红: 哈哈] [表情]", .row_id = 4};
+    require(!chat::is_sticker_only_row(fallback_quoted, nullptr), "fallback rejects quoted sticker");
+    store::StoredMessage fallback_blank{.chat = group_info().chat, .sender_id = 20001, .text = "   ", .row_id = 5};
+    require(!chat::is_sticker_only_row(fallback_blank, nullptr), "fallback rejects blank text");
+
+    // 2. targets_other_only_row.
+    store::StoredMessage human_row{.chat = group_info().chat, .sender_id = 20001, .sender_name = "小明", .text = "hi", .row_id = 10};
+    require(!chat::targets_other_only_row(human_row, nullptr), "null edge is false");
+    chat::LineEdges plain_edge;
+    require(!chat::targets_other_only_row(human_row, &plain_edge), "unaddressed edge is false");
+    chat::LineEdges at_other{.to = {"小红"}};
+    require(chat::targets_other_only_row(human_row, &at_other), "@other is targets_other_only");
+    chat::LineEdges quote_other{.quoted_row = 3};
+    require(chat::targets_other_only_row(human_row, &quote_other), "quoting another row without addressing bot is targets_other_only");
+    chat::LineEdges at_both{.to_her = true, .to = {"小红"}};
+    require(!chat::targets_other_only_row(human_row, &at_both), "to_her clears targets_other_only");
+    chat::LineEdges names_her{.names_her = true, .to = {"小红"}};
+    require(!chat::targets_other_only_row(human_row, &names_her), "names_her clears targets_other_only");
+    chat::LineEdges at_all{.to = {"小红"}, .to_all = true};
+    require(!chat::targets_other_only_row(human_row, &at_all), "to_all clears targets_other_only");
+    store::StoredMessage self_row = human_row;
+    self_row.from_self = true;
+    require(!chat::targets_other_only_row(self_row, &at_other), "from_self is false");
+
+    // 3. build_speaking_gate_request with GateOptions (fast_actions + tail_gating).
+    const std::vector<store::StoredMessage> rows{
+        {.chat = group_info().chat, .message_id = 1, .sender_id = 20001, .sender_name = "小明", .time = 100, .text = "666", .row_id = 1},
+        {.chat = group_info().chat, .message_id = 2, .sender_id = 20002, .sender_name = "小红", .time = 101, .text = "666", .row_id = 2},
+    };
+    const chat::GateOptions all_opts{
+        .fast_actions = true,
+        .has_repeat_chain = true,
+        .tail_gating = true,
+        .has_jargon_matches = true,
+        .jargon_terms = "T0、xswl",
+    };
+    const auto full_req =
+        chat::build_speaking_gate_request(group_info(), rows, {}, 1, 480, {}, {}, {}, false, nullptr, {}, true, nullptr, all_opts);
+    require(full_req.questions.at("should_engage").instructions.contains("无配文表情包") &&
+                full_req.questions.at("should_engage").instructions.contains("发言占比"),
+            "should_engage rubric includes standalone stickers and recent self-reply share");
+    require(full_req.questions.contains("fast_action") && full_req.questions.contains("react_emoji") &&
+                full_req.questions.contains("should_repeat") && full_req.questions.contains("need_stickers") &&
+                full_req.questions.contains("inline_jargon"),
+            "GateOptions adds fast_action, react_emoji, should_repeat, need_stickers, inline_jargon");
+    require(full_req.questions.at("should_repeat").instructions.contains("算我一个"), "should_repeat carries commitment guardrail");
+    require(full_req.questions.at("inline_jargon").instructions.contains("T0、xswl"), "inline_jargon lists matched terms");
+    // All 8 curated react_emoji keys must resolve via onebot::resolve_emoji_id.
+    const auto &emoji_criteria = full_req.questions.at("react_emoji").criteria;
+    require(emoji_criteria.size() == 8, "react_emoji offers 8 curated emojis");
+    for (const auto &[key, _] : emoji_criteria) {
+        require(onebot::resolve_emoji_id(key).has_value(), "curated react_emoji resolves cleanly: " + key);
+    }
+
+    const chat::GateOptions partial_opts{.fast_actions = true, .has_repeat_chain = false, .tail_gating = true, .has_jargon_matches = false};
+    const auto partial_req =
+        chat::build_speaking_gate_request(group_info(), rows, {}, 1, 480, {}, {}, {}, false, nullptr, {}, true, nullptr, partial_opts);
+    require(partial_req.questions.contains("fast_action") && !partial_req.questions.contains("should_repeat") &&
+                partial_req.questions.contains("need_stickers") && !partial_req.questions.contains("inline_jargon"),
+            "optional should_repeat and inline_jargon omitted when not applicable");
+
+    // 4. evaluate_speaking_gate: default 0.30 threshold, REPEAT, REACT, to_lilia guard, and tail_gating fields.
+    DecisionConfig cfg;
+    require(cfg.gate_silent_threshold == 0.30, "default gate_silent_threshold is 0.30");
+    cfg.gate_fast_actions = true;
+    cfg.tail_gating = true;
+
+    const auto make_base_res = [](double engage, double p_to_lilia, std::string addr = "group") {
+        provider::DecisionResult res;
+        res.answers["should_engage"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = engage, .confidence = engage};
+        res.answers["addressee"] = {.kind = provider::DecisionQuestionKind::CHOICE,
+                                    .probability = 1.0 - p_to_lilia,
+                                    .confidence = 1.0 - p_to_lilia,
+                                    .choice = std::move(addr),
+                                    .probabilities = {{"to_lilia", p_to_lilia}, {"group", 1.0 - p_to_lilia}}};
+        res.answers["mid_burst"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.05, .confidence = 0.95};
+        return res;
+    };
+
+    const auto silent_v = chat::evaluate_speaking_gate(make_base_res(0.25, 0.05), cfg, true);
+    require(silent_v && silent_v->action == chat::GateAction::SILENT, "engage=0.25 drops silently under 0.30 threshold");
+
+    auto repeat_res = make_base_res(0.70, 0.05);
+    repeat_res.answers["should_repeat"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.85, .confidence = 0.85};
+    repeat_res.answers["need_stickers"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.20, .confidence = 0.80};
+    repeat_res.answers["inline_jargon"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.65, .confidence = 0.65};
+    const auto repeat_v = chat::evaluate_speaking_gate(repeat_res, cfg, true);
+    require(repeat_v && repeat_v->action == chat::GateAction::REPEAT && repeat_v->reason.contains("repeat=") &&
+                repeat_v->need_stickers == std::optional<bool>(false) && repeat_v->inline_jargon == std::optional<bool>(true),
+            "evaluate_speaking_gate returns REPEAT and parses need_stickers/inline_jargon");
+
+    auto react_res = make_base_res(0.65, 0.05);
+    react_res.answers["fast_action"] = {.kind = provider::DecisionQuestionKind::CHOICE,
+                                        .probability = 0.82,
+                                        .confidence = 0.82,
+                                        .choice = "react_only",
+                                        .probabilities = {{"reply", 0.12}, {"react_only", 0.82}, {"silent", 0.06}}};
+    react_res.answers["react_emoji"] = {.kind = provider::DecisionQuestionKind::CHOICE, .probability = 0.70, .choice = "😮"};
+    const auto react_v = chat::evaluate_speaking_gate(react_res, cfg, true);
+    require(react_v && react_v->action == chat::GateAction::REACT && react_v->react_emoji == "😮" && react_v->reason.contains("react="),
+            "evaluate_speaking_gate returns REACT with chosen emoji");
+
+    // to_lilia guard protects against fast-action override.
+    auto guarded_res = make_base_res(0.70, 0.35);
+    guarded_res.answers["should_repeat"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.95, .confidence = 0.95};
+    guarded_res.answers["fast_action"] = react_res.answers["fast_action"];
+    guarded_res.answers["react_emoji"] = react_res.answers["react_emoji"];
+    const auto guarded_v = chat::evaluate_speaking_gate(guarded_res, cfg, true);
+    require(guarded_v && guarded_v->action == chat::GateAction::PASS, "high p(to_lilia) guards against REACT/REPEAT override");
+
+    // gate_fast_actions=false keeps PASS.
+    DecisionConfig cfg_no_fast = cfg;
+    cfg_no_fast.gate_fast_actions = false;
+    const auto disabled_v = chat::evaluate_speaking_gate(react_res, cfg_no_fast, true);
+    require(disabled_v && disabled_v->action == chat::GateAction::PASS, "gate_fast_actions=false disables fast actions");
+
+    // 5. build_tail_gate_request + evaluate_tail_gate.
+    const auto tail_req = chat::build_tail_gate_request(group_info(), rows, {}, 1, 480, true, true, "黑话A");
+    require(tail_req.questions.size() == 2 && tail_req.questions.contains("need_stickers") &&
+                tail_req.questions.contains("inline_jargon") && tail_req.questions.at("inline_jargon").instructions.contains("黑话A"),
+            "build_tail_gate_request adds both questions");
+    provider::DecisionResult tail_res;
+    tail_res.answers["need_stickers"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.40, .confidence = 0.60};
+    tail_res.answers["inline_jargon"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.45, .confidence = 0.55};
+    const auto tail_v = chat::evaluate_tail_gate(tail_res, cfg);
+    require(tail_v.need_stickers == std::optional<bool>(true) && tail_v.inline_jargon == std::optional<bool>(false),
+            "evaluate_tail_gate applies tail_sticker_threshold and tail_jargon_inline_threshold");
+}
+
 lighter::Task<> test_scripts() {
     const auto workspace = std::filesystem::temp_directory_path() /
                            ("lilia-script-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -1366,6 +1559,7 @@ int main() {
         test_expression_reference();
         test_session_tool_outcome_cache();
         test_image_resolution_gate_helpers();
+        test_phase1_gate_helpers();
         test_picture_cache();
         test_picture_failures();
         test_picture_failure_timing();

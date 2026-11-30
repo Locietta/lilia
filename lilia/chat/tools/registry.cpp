@@ -458,12 +458,11 @@ std::vector<provider::ToolDefinition> builtin_tools(const TurnToolSet &set) {
     return tools;
 }
 
-constexpr std::string_view k_core_names[] = {"reply",          "stay_silent",    "wait",         "repeat",
-                                             "react",          "find_sticker",   "send_sticker", "search_web",
-                                             "search_history", "look_up_person", "look_up_term", "remember"};
-constexpr std::string_view k_deferred_names[] = {"run_script",          "find_expressions", "poke",        "recall_own_message",
-                                                 "query_onebot_action", "update_fact",      "forget_fact", "inspect_self",
-                                                 "set_reminder",        "cancel_reminder",  "view_image"};
+constexpr std::string_view k_core_names[] = {"reply", "stay_silent", "wait", "react", "find_sticker", "send_sticker", "search_web"};
+constexpr std::string_view k_deferred_names[] = {
+    "run_script",      "find_expressions", "poke",     "recall_own_message", "query_onebot_action", "repeat",       "search_history",
+    "look_up_person",  "look_up_term",     "remember", "update_fact",        "forget_fact",         "inspect_self", "set_reminder",
+    "cancel_reminder", "view_image"};
 
 std::vector<std::string> required_arguments(const provider::ToolDefinition &tool) {
     if (!tool.raw_schema) return tool.input_schema.required;
@@ -482,6 +481,7 @@ std::string catalog_line(const provider::ToolDefinition &tool) {
             if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) c = ' ';
         return text;
     };
+    if (tool.name == "repeat") return "repeat(target)：复读群友短消息或表情包；勿复读约局/答应/站队词（如“来”“+1”“算我一个”）\n";
     if (tool.name == "view_image")
         return "view_image(sticker 或 message，必须且只能填一个)：每次回复最多看两次；查看表情包或聊天消息中的图片画面\n";
     std::string line = tool.name + "(";

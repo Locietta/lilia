@@ -158,7 +158,9 @@ Result<Config> parse_config(std::string_view text) {
     }
     if (!in_unit(dec.jargon_similar_threshold) || !in_unit(dec.review_keep_threshold) || !in_unit(dec.review_behaviour_threshold) ||
         !in_unit(dec.gate_silent_threshold) || !in_unit(dec.gate_non_target_threshold) || !in_unit(dec.gate_to_her_guard) ||
-        !in_unit(dec.gate_mid_burst_threshold) || !in_unit(dec.image_resolution_high_threshold) || !in_unit(dec.image_skip_threshold)) {
+        !in_unit(dec.gate_react_threshold) || !in_unit(dec.gate_repeat_threshold) || !in_unit(dec.tail_sticker_threshold) ||
+        !in_unit(dec.tail_jargon_inline_threshold) || !in_unit(dec.gate_mid_burst_threshold) ||
+        !in_unit(dec.image_resolution_high_threshold) || !in_unit(dec.image_skip_threshold)) {
         return lighter::outcome_error(Error::config("decision: thresholds must be in [0, 1]"));
     }
     if (dec.enabled && (dec.model.empty() || (dec.base_url.empty() && dec.provider != "opencode"))) {

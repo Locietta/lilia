@@ -237,7 +237,8 @@ std::string_view sticker_rule(bool enabled) {
            "优先发一张贴切的表情包——很多时候单发表情包就够了，说完话想补个情绪也可以同一轮顺手接一张。"
            "末尾参考里已有贴切候选时直接用 `send_sticker` 发；没有合适的再用 `find_sticker` 按想表达的感觉另找，"
            "都不贴切就不发或改用打字；不确定画面细节可用 `call_tool` 调 `view_image` 看图。"
-           "别人发的好玩表情包或短梗可以用 `repeat` 复读；如果只是低调点个赞、轻微表示已阅或不想打断别人节奏，再用 `react` 贴个 QQ 表情。"
+           "别人发的好玩表情包或短梗可以用 `call_tool` 调 `repeat` 复读；如果只是低调点个赞、轻微表示已阅或不想打断别人节奏，再用 `react` "
+           "贴个 QQ 表情。"
            "聊正事、认真答疑时别滥用表情包，也别连着刷屏或老发同一张。\n";
 }
 
@@ -245,13 +246,13 @@ std::string memory_rule(bool history, bool people) {
     std::string rule;
     if (history) {
         rule += "- 有人问起以前的事（“上次”“之前”“来着”“还记得吗”、旧约定或某人说过的话）且当前记录里没有时，"
-                "先用 search_history 查，别直接说不记得。寒暄、接梗或靠最近聊天就能接的不用查；"
+                "先用 call_tool 调 search_history 查，别直接说不记得。寒暄、接梗或靠最近聊天就能接的不用查；"
                 "结果里写到 [图片] 的会附在后面，直接看图别猜。\n";
     }
     if (people) {
-        rule += "- 要接某位群友的个人近况、爱好、工作等，可以先用 look_up_person 查你记下的事，免得重复问；"
+        rule += "- 要接某位群友的个人近况、爱好、工作等，可以先用 call_tool 调 look_up_person 查你记下的事，免得重复问；"
                 "想确认你自己以前说过什么，用 look_up_person 的 target self 查看。\n"
-                "- 得知自己或群友的新习惯、喜好或设定时，可用 remember 记下；旧记忆过时、有误或被纠正时，用 call_tool 调 "
+                "- 得知自己或群友的新习惯、喜好或设定时，可用 call_tool 调 remember 记下；旧记忆过时、有误或被纠正时，用 call_tool 调 "
                 "update_fact 或 forget_fact 按 [f编号] 更新或删除，不死守旧说法。\n";
     }
     return rule;

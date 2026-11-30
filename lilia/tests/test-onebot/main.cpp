@@ -373,6 +373,7 @@ void test_action_catalog() {
     require(resolve_emoji_id("👍") == "76", "👍 -> 76");
     require(resolve_emoji_id("❤️") == "66", "❤️ -> 66");
     require(resolve_emoji_id("😂") == "182", "😂 -> 182");
+    require(resolve_emoji_id("😮") == "0", "😮 -> 0");
     require(resolve_emoji_id("😭") == "5", "😭 -> 5");
     require(resolve_emoji_id("👌") == "124", "👌 -> 124");
     require(resolve_emoji_id("👏") == "99", "👏 -> 99");

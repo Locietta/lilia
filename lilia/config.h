@@ -374,9 +374,17 @@ struct DecisionConfig {
     /// speaking_gate: drop silently when:
     /// - p(should_engage) < gate_silent_threshold && p(to_lilia) < gate_to_her_guard, OR
     /// - addressee in {others, closing} && p(should_engage) < gate_non_target_threshold && p(to_lilia) < gate_to_her_guard.
-    double gate_silent_threshold = 0.22;
+    double gate_silent_threshold = 0.30;
     double gate_non_target_threshold = 0.45;
     double gate_to_her_guard = 0.20;
+    /// speaking_gate: zero-chat-model `react` and `repeat` fast paths piggybacked on the gate call.
+    bool gate_fast_actions = false;
+    double gate_react_threshold = 0.75;
+    double gate_repeat_threshold = 0.75;
+    /// Decision-gated Round-0 `<untrusted_sticker_candidates>` injection and jargon definition inlining.
+    bool tail_gating = false;
+    double tail_sticker_threshold = 0.35;
+    double tail_jargon_inline_threshold = 0.50;
     /// speaking_gate: when p(mid_burst) >= threshold, pause briefly once before re-evaluating.
     double gate_mid_burst_threshold = 0.75;
     u32 gate_mid_burst_wait_seconds = 4;

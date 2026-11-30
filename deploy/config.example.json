@@ -51,6 +51,8 @@
     "jargon_compare": true,
     "review": true,
     "speaking_gate": true,
+    "gate_fast_actions": false,
+    "tail_gating": false,
     "image_resolution": false,
     "image_skip": false
   },
