@@ -19,6 +19,8 @@ enum struct GateAction {
     PASS,   ///< proceed to the main chat model
     SILENT, ///< skip waking the main chat model and end the turn silently
     WAIT,   ///< speaker appears mid-burst; pause briefly once and re-check
+    REACT,  ///< drop a quick QQ emoji reaction without waking the main chat model
+    REPEAT, ///< join an active 2+-person repeat chain without waking the main chat model
 };
 
 struct GateVerdict {
@@ -28,6 +30,22 @@ struct GateVerdict {
     double mid_burst = 0.0;
     std::string addressee;
     std::string reason;
+    std::string react_emoji;
+    std::optional<bool> need_stickers;
+    std::optional<bool> inline_jargon;
+};
+
+struct GateOptions {
+    bool fast_actions = false;
+    bool has_repeat_chain = false;
+    bool tail_gating = false;
+    bool has_jargon_matches = false;
+    std::string jargon_terms;
+};
+
+struct TailGateVerdict {
+    std::optional<bool> need_stickers;
+    std::optional<bool> inline_jargon;
 };
 
 struct GateImageSlot {
@@ -56,6 +74,14 @@ bool decision_supported_image(std::string_view media_type);
 /// eligible for ambient-image filtering.
 bool is_image_only_row(const store::StoredMessage &row, const LineEdges *edge = nullptr);
 
+/// Whether a stored human message is a standalone sticker/face with no
+/// accompanying text, no @s, and no quote reply.
+bool is_sticker_only_row(const store::StoredMessage &row, const LineEdges *edge = nullptr);
+
+/// Whether a stored human message explicitly @s or quotes another person
+/// without addressing or naming lilia (or @all).
+bool targets_other_only_row(const store::StoredMessage &row, const LineEdges *edge);
+
 /// Builds the multimodal Gemini Decisions request for an unaddressed,
 /// non-active-window group turn. Includes optional bounded persona summary,
 /// recent context lines (marking lines from `first_new_row` onward as [NEW]),
@@ -68,11 +94,21 @@ provider::DecisionRequest build_speaking_gate_request(const ChatInfo &info, cons
                                                       std::string_view rhythm, const std::vector<std::string> &facts,
                                                       const Pictures &pictures, bool include_images,
                                                       std::vector<GateImageSlot> *image_slots = nullptr, std::string_view persona = {},
-                                                      bool include_resolution = true, const std::set<i64> *skip_eligible_rows = nullptr);
+                                                      bool include_resolution = true, const std::set<i64> *skip_eligible_rows = nullptr,
+                                                      const GateOptions &options = {});
 
 /// Applies calibrated thresholds to the decision result.
 /// Returns nullopt when required question answers are missing.
 std::optional<GateVerdict> evaluate_speaking_gate(const provider::DecisionResult &result, const DecisionConfig &config, bool allow_wait);
+
+/// Builds a lightweight standalone Decisions request for Round-0 tail gating
+/// (`need_stickers` and/or `inline_jargon`) when `speaking_gate` did not run.
+provider::DecisionRequest build_tail_gate_request(const ChatInfo &info, const std::vector<store::StoredMessage> &rows,
+                                                  const std::vector<LineEdges> &edges, i64 first_new_row, i32 utc_offset_minutes,
+                                                  bool want_sticker_check, bool want_jargon_check, std::string_view jargon_terms = {});
+
+/// Applies configured tail-gating thresholds to a standalone tail-gate result.
+TailGateVerdict evaluate_tail_gate(const provider::DecisionResult &result, const DecisionConfig &config);
 
 /// Builds a standalone Gemini Decisions request that classifies one chat image
 /// for resolution (`needs_high_resolution`) and/or ambient art/beauty skipping

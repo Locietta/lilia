@@ -96,7 +96,8 @@ provider::History render_session(std::string_view prompt, const ChatInfo &info, 
     provider::Item user{.role = provider::Role::USER};
     std::string lines = chat_place(info) + "\n\n";
     if (!earlier.empty())
-        lines += std::format("更早的聊天（已经不在下面的记录里，这是最近几段的摘要；再早的要用 search_history 查）：\n{}\n", earlier);
+        lines += std::format("更早的聊天（已经不在下面的记录里，这是最近几段的摘要；再早的要用 call_tool 调 search_history 查）：\n{}\n",
+                             earlier);
     lines += "聊天记录（行首是消息编号）：\n";
     const auto flush_lines = [&] {
         if (lines.empty()) return;
@@ -209,7 +210,7 @@ std::deque<TurnRecord> restore_records(const std::vector<store::PlannerTurn> &tu
     i64 last_round = -1;
     u64 cycle = 0;
     for (const auto &turn : turns) {
-        if (turn.tool == "gate_silent") continue;
+        if (turn.tool == "gate_silent" || turn.tool == "gate_react" || turn.tool == "gate_repeat") continue;
         if (turn.shown_row <= anchor_row || rows.empty() || turn.shown_row > rows.back().row_id) continue;
         if (records.empty() || turn.cycle != last_cycle || turn.round != last_round) {
             close();

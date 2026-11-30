@@ -1174,7 +1174,7 @@ Task<> test_stickers() {
     std::ignore = h.say(2, 20002, "小红", {cat});
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return analysed("好了", test::tool_call("stay_silent", R"({"reason":"好了"})"));
-        return analysed("跟一张", test::tool_call("repeat", R"({"target":")" + line_number(history, "小红") + R"("})"));
+        return analysed("跟一张", deferred_call("repeat", R"({"target":")" + line_number(history, "小红") + R"("})"));
     };
     co_await h.responder->run_turn(k_chat);
     require(h.outgoing.size() == 2 && h.outgoing[1].front().type == "image" &&
@@ -1232,7 +1232,7 @@ Task<> test_text_repeat() {
     h.model->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"复读完了"})")};
         target = line_number(history, needle);
-        return std::vector{test::tool_call("repeat", R"({"target":")" + target + R"("})")};
+        return std::vector{deferred_call("repeat", R"({"target":")" + target + R"("})")};
     };
     const auto require_one_repeat = [&](std::string_view text, usize calls_before) {
         require(h.sent == std::vector<std::string>{std::string(text)},
@@ -1391,6 +1391,38 @@ Task<> test_tool_dispatcher() {
                                                turn.argument.contains("回来");
                                     }),
             "the ledger records the inner name and arguments, never the dispatcher");
+
+    // Direct calls to the 5 demoted tools are rejected with "请通过 call_tool 使用 ..." when enabled.
+    h.config.memory.enabled = true;
+    h.config.memory.facts = true;
+    h.config.learning.enabled = true;
+    h.config.learning.jargon = true;
+    retrieval::Retriever retriever(h.config.memory, h.store);
+    retriever.backend = [](std::vector<std::string> texts, std::string) -> Task<Result<std::vector<retrieval::Vector>>> {
+        co_return std::vector<retrieval::Vector>(texts.size(), retrieval::Vector{1, 0, 0, 0});
+    };
+    memory::Memory memory(h.config.memory, h.config.chat.name, h.config.chat.utc_offset_minutes, h.store, retriever);
+    h.responder->memory = &memory;
+    h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"测完了"})")};
+        const auto row = line_number(history, "测五个延迟工具");
+        return std::vector{
+            test::tool_call("repeat", std::format(R"({{"target":"{}"}})", row), "direct_repeat"),
+            test::tool_call("search_history", R"({"query":"测试"})", "direct_search"),
+            test::tool_call("look_up_person", R"({"target":"self"})", "direct_person"),
+            test::tool_call("look_up_term", R"({"term":"T0"})", "direct_term"),
+            test::tool_call("remember", R"({"target":"self","fact":"测试"})", "direct_remember"),
+        };
+    };
+    std::ignore = h.say(2, 20001, "小明", {onebot::text_segment("测五个延迟工具")});
+    co_await h.responder->run_turn(k_chat);
+    const auto &demoted_outcomes = h.responder->chats[k_chat].records[h.responder->chats[k_chat].records.size() - 2].outcomes;
+    require(demoted_outcomes.size() == 5 && demoted_outcomes[0].receipt == "请通过 call_tool 使用 repeat。" &&
+                demoted_outcomes[1].receipt == "请通过 call_tool 使用 search_history。" &&
+                demoted_outcomes[2].receipt == "请通过 call_tool 使用 look_up_person。" &&
+                demoted_outcomes[3].receipt == "请通过 call_tool 使用 look_up_term。" &&
+                demoted_outcomes[4].receipt == "请通过 call_tool 使用 remember。",
+            "direct calls to repeat, search_history, look_up_person, look_up_term, and remember are rejected when enabled");
     co_await tasks.join();
 }
 
@@ -1478,7 +1510,7 @@ Task<> test_loop_guard() {
             if (round == 2) return std::vector{test::tool_call("wait", "{}", "r2")};
             if (round == 3) {
                 const auto row = line_number(history, "我喜欢下棋");
-                return std::vector{test::tool_call("remember", std::format(R"({{"target":"{}","fact":"小明喜欢下棋"}})", row), "r3")};
+                return std::vector{deferred_call("remember", std::format(R"({{"target":"{}","fact":"小明喜欢下棋"}})", row), "r3")};
             }
             return std::vector{test::tool_call("stay_silent", R"({"reason":"记完了"})", "r4")};
         };
@@ -1806,9 +1838,8 @@ Task<> test_memory_tools() {
     // writes a fact about her.
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"记完了"})", "call_silent_1")};
-        return std::vector{test::text_answer("记下她自己的事"),
-                           test::tool_call("look_up_person", R"({"target":"self"})", "call_empty_self"),
-                           test::tool_call("remember", R"({"target":"self","fact":"她喜欢深夜写代码"})", "call_remember_self")};
+        return std::vector{test::text_answer("记下她自己的事"), deferred_call("look_up_person", R"({"target":"self"})", "call_empty_self"),
+                           deferred_call("remember", R"({"target":"self","fact":"她喜欢深夜写代码"})", "call_remember_self")};
     };
     std::ignore = h.say(1, 10001, "小明", {onebot::at_segment(30003), onebot::text_segment(" 在吗")}, 30003);
     co_await h.responder->run_turn(k_chat);
@@ -1824,8 +1855,7 @@ Task<> test_memory_tools() {
     // 2. remember target=10001 writes a fact about that real user.
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"记完了"})", "call_silent_2")};
-        return analysed("再记下阿明的事",
-                        test::tool_call("remember", R"({"target":"10001","fact":"10001住在杭州"})", "call_remember_user"));
+        return analysed("再记下阿明的事", deferred_call("remember", R"({"target":"10001","fact":"10001住在杭州"})", "call_remember_user"));
     };
     std::ignore = h.say(2, 10001, "小明", {onebot::at_segment(30003), onebot::text_segment(" 我住杭州")}, 30003);
     co_await h.responder->run_turn(k_chat);
@@ -1855,10 +1885,10 @@ Task<> test_memory_tools() {
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"看看记忆"})", "call_silent_3")};
         const auto target = line_number(history, "你还记得我吗");
-        return std::vector{test::tool_call("look_up_person", R"({"target":"self"})", "call_self"),
-                           test::tool_call("look_up_person", std::format(R"({{"target":"{}"}})", target), "call_person"),
-                           test::tool_call("look_up_person", R"({"target":"me"})", "call_self_again"),
-                           test::tool_call("look_up_person", R"({"target":"她自己"})", "call_self_over_limit")};
+        return std::vector{deferred_call("look_up_person", R"({"target":"self"})", "call_self"),
+                           deferred_call("look_up_person", std::format(R"({{"target":"{}"}})", target), "call_person"),
+                           deferred_call("look_up_person", R"({"target":"me"})", "call_self_again"),
+                           deferred_call("look_up_person", R"({"target":"她自己"})", "call_self_over_limit")};
     };
     const auto first_lookup_request = h.model->requests.size();
     std::ignore = h.say(3, 10001, "小明", {onebot::at_segment(30003), onebot::text_segment(" 你还记得我吗")}, 30003);
@@ -1950,8 +1980,8 @@ Task<> test_memory_tools() {
     const auto &overflow_req = h.model->requests.back();
     const auto &overflow_tail = std::get<provider::TextPart>(overflow_req.back().parts.back()).text;
     const auto overflow_row = line_number(overflow_req, "你还记得多少");
-    require(overflow_tail.contains(std::format("你记得 3 条关于小明({})的事（更多用 look_up_person）。", overflow_row)) &&
-                overflow_tail.contains("你记得自己的 4 件事（更多用 look_up_person self）。"),
+    require(overflow_tail.contains(std::format("你记得 3 条关于小明({})的事（更多用 call_tool 调 look_up_person）。", overflow_row)) &&
+                overflow_tail.contains("你记得自己的 4 件事（更多用 call_tool 调 look_up_person self）。"),
             "overflowing visible facts emit caller and self count hints: " + overflow_tail);
 
     // Facts from a private chat alone must not create a group caller hint.
@@ -1969,7 +1999,7 @@ Task<> test_memory_tools() {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"记完了"})", "call_silent_row")};
         const auto named = line_number(history, "我最近在学吉他");
         return analysed("记下小红说的",
-                        test::tool_call("remember", std::format(R"({{"target":"{}","fact":"小红在学吉他"}})", named), "call_remember_row"));
+                        deferred_call("remember", std::format(R"({{"target":"{}","fact":"小红在学吉他"}})", named), "call_remember_row"));
     };
     std::ignore = h.say(20, 20002, "小红", {onebot::text_segment("我最近在学吉他")}, 30003);
     co_await h.responder->run_turn(k_chat);
@@ -1980,7 +2010,7 @@ Task<> test_memory_tools() {
 
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"记完了"})", "call_silent_qq")};
-        return analysed("再记一条", test::tool_call("remember", R"({"target":"20002","fact":"小红喜欢民谣"})", "call_remember_qq"));
+        return analysed("再记一条", deferred_call("remember", R"({"target":"20002","fact":"小红喜欢民谣"})", "call_remember_qq"));
     };
     std::ignore = h.say(21, 20002, "小红", {onebot::text_segment("周末去听民谣")}, 30003);
     co_await h.responder->run_turn(k_chat);
@@ -1992,7 +2022,7 @@ Task<> test_memory_tools() {
     // Her own fact has no line of its own unless the model named one.
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"记完了"})", "call_silent_self2")};
-        return analysed("记自己的", test::tool_call("remember", R"({"target":"我自己","fact":"你怕冷"})", "call_remember_self2"));
+        return analysed("记自己的", deferred_call("remember", R"({"target":"我自己","fact":"你怕冷"})", "call_remember_self2"));
     };
     std::ignore = h.say(22, 10001, "小明", {onebot::text_segment("今天好冷")}, 30003);
     co_await h.responder->run_turn(k_chat);
@@ -2009,9 +2039,9 @@ Task<> test_memory_tools() {
     h.model->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"测完了"})", "call_silent_edge")};
         return std::vector{
-            test::tool_call("remember", std::format(R"({{"target":"{}","fact":"按QQ记的"}})", first_row_id), "call_bare_qq"),
-            test::tool_call("remember", std::format(R"({{"target":"{}abc","fact":"不应命中行号"}})", first_row_id), "call_prefix_nick"),
-            test::tool_call("remember", R"({"target":"阿强","fact":"重名不应乱记"})", "call_ambiguous_nick"),
+            deferred_call("remember", std::format(R"({{"target":"{}","fact":"按QQ记的"}})", first_row_id), "call_bare_qq"),
+            deferred_call("remember", std::format(R"({{"target":"{}abc","fact":"不应命中行号"}})", first_row_id), "call_prefix_nick"),
+            deferred_call("remember", R"({"target":"阿强","fact":"重名不应乱记"})", "call_ambiguous_nick"),
         };
     };
     co_await h.responder->run_turn(k_chat);
@@ -2027,16 +2057,23 @@ Task<> test_memory_tools() {
     h.config.memory.facts = false;
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"不能查"})")};
-        return std::vector{test::tool_call("look_up_person", R"({"target":"self"})")};
+        return std::vector{test::tool_call("look_up_person", R"({"target":"self"})", "direct_disabled"),
+                           deferred_call("look_up_person", R"({"target":"self"})", "dispatched_disabled")};
     };
     const auto disabled_request = h.model->requests.size();
     std::ignore = h.say(8, 10001, "小明", {onebot::at_segment(30003), onebot::text_segment(" 还记得吗")}, 30003);
     co_await h.responder->run_turn(k_chat);
     const auto &disabled_tail = std::get<provider::TextPart>(h.model->requests[disabled_request].back().parts.back()).text;
+    const auto disabled_call_tool =
+        std::ranges::find(h.model->tools[disabled_request], std::string("call_tool"), &provider::ToolDefinition::name);
+    const auto &disabled_outcomes = h.responder->chats[k_chat].records[h.responder->chats[k_chat].records.size() - 2].outcomes;
     require(!disabled_tail.contains("look_up_person") && !disabled_tail.contains("喜欢爬山") &&
                 std::ranges::none_of(h.model->tools[disabled_request], [](const auto &tool) { return tool.name == "look_up_person"; }) &&
-                text_of(h.model->requests[disabled_request + 1].back()).contains("现在用不了 look_up_person。"),
-            "disabled facts expose neither hints nor the tool, and reject a scripted call");
+                disabled_call_tool != h.model->tools[disabled_request].end() &&
+                !disabled_call_tool->description.contains("look_up_person(") && disabled_outcomes.size() == 2 &&
+                disabled_outcomes[0].receipt == "现在用不了 look_up_person。" &&
+                disabled_outcomes[1].receipt == "现在用不了 look_up_person。",
+            "disabled facts expose neither hints nor the tool, and reject both direct and call_tool calls as unavailable");
     co_await tasks.join();
 }
 
@@ -2213,7 +2250,7 @@ Task<> test_search_history_images() {
 
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return analysed("看到了", test::tool_call("stay_silent", R"({"reason":"看到了"})"));
-        return analysed("查一下那张图", test::tool_call("search_history", R"({"query":"图片"})"));
+        return analysed("查一下那张图", deferred_call("search_history", R"({"query":"图片"})"));
     };
     std::ignore = h.say(2, 20001, "小明", {onebot::text_segment("刚才那张图是什么")});
     co_await h.responder->run_turn(k_chat);
@@ -3171,14 +3208,15 @@ Task<> test_look_up_term() {
     // 1. Test known term lookup and verify turn tail hint
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"查到了"})")};
-        return std::vector{test::tool_call("look_up_term", R"({"term":"T0"})")};
+        return std::vector{deferred_call("look_up_term", R"({"term":"T0"})")};
     };
     std::ignore = h.say(201, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 这张卡是 T0 吗")});
     co_await h.responder->run_turn(k_chat);
     auto requests = std::exchange(h.model->requests, {});
     require(requests.size() == 2, "look_up_term executed and model called again");
     auto tail_text = text_of(requests[0].back());
-    require(tail_text.contains("群里的黑话：T0（不确定意思用 look_up_term）。"), "tail contains matched slang term hint: " + tail_text);
+    require(tail_text.contains("群里的黑话：T0（查意思用 call_tool 调 look_up_term）。"),
+            "tail contains matched slang term hint: " + tail_text);
     require(!tail_text.contains("以下黑话来自"), "tail does not contain old injected slang meanings: " + tail_text);
     auto known_receipt = text_of(requests[1].back());
     require(known_receipt.contains("「T0」见过 5 次：最强一档。"), "known term receipt: " + known_receipt);
@@ -3186,7 +3224,7 @@ Task<> test_look_up_term() {
     // 2. Test unknown term lookup
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"不知道"})")};
-        return std::vector{test::tool_call("look_up_term", R"({"term":"未知词语"})")};
+        return std::vector{deferred_call("look_up_term", R"({"term":"未知词语"})")};
     };
     std::ignore = h.say(202, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 未知词语是什么")});
     co_await h.responder->run_turn(k_chat);
@@ -3206,7 +3244,7 @@ Task<> test_look_up_term() {
     require(h.store.set_jargon_inference((*long_term)->id, long_meaning, 1, 1, false).has_value(), "set the long meaning");
     h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"长词"})")};
-        return std::vector{test::tool_call("look_up_term", R"({"term":"LONGLONG"})")};
+        return std::vector{deferred_call("look_up_term", R"({"term":"LONGLONG"})")};
     };
     std::ignore = h.say(203, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 长词是什么")});
     co_await h.responder->run_turn(k_chat);
@@ -3222,7 +3260,7 @@ Task<> test_look_up_term() {
     const std::string long_query(1000, 'x');
     h.model->answer = [long_query](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"长未知词"})")};
-        return std::vector{test::tool_call("look_up_term", std::format(R"({{"term":"{}"}})", long_query))};
+        return std::vector{deferred_call("look_up_term", std::format(R"({{"term":"{}"}})", long_query))};
     };
     std::ignore = h.say(204, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 长未知词")});
     co_await h.responder->run_turn(k_chat);
@@ -3238,7 +3276,7 @@ Task<> test_look_up_term() {
     int calls = 0;
     h.model->answer = [&calls](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
         if (++calls <= 4) {
-            return std::vector{test::tool_call("look_up_term", std::format(R"({{"term":"T{}"}})", calls - 1))};
+            return std::vector{deferred_call("look_up_term", std::format(R"({{"term":"T{}"}})", calls - 1))};
         }
         return std::vector{test::tool_call("stay_silent", R"({"reason":"达到上限"})")};
     };
@@ -4017,7 +4055,7 @@ Task<> test_records_weight_and_anti_thrash() {
 
     // 3. Heavy record.extra images (> context_images) get stripped on trim while keeping the light text turn.
     chat::TurnRecord img_rec{.after_row = rows.back().row_id, .cycle = 2};
-    img_rec.output.push_back(test::tool_call("search_history", R"({"query":"cat"})", "sh1"));
+    img_rec.output.push_back(deferred_call("search_history", R"({"query":"cat"})", "sh1"));
     img_rec.outcomes.push_back({.call_id = "sh1", .receipt = "找到一条"});
     for (int i = 0; i < 5; ++i) img_rec.extra.push_back(provider::ImagePart{.media_type = "image/png", .data = "UE5H"});
     state.records.push_back(std::move(img_rec));
@@ -4741,6 +4779,192 @@ Task<> test_ambient_image_skip() {
     std::filesystem::remove_all(dir, ec);
 }
 
+Task<> test_phase1_gate_optimizations() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("lilia-test-phase1-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir / "stickers");
+    const auto png_bytes =
+        *net::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nVQAAAAASUVORK5CYII=");
+    {
+        std::ofstream f(dir / "stickers/1.png", std::ios::binary);
+        f.write(png_bytes.data(), static_cast<std::streamsize>(png_bytes.size()));
+    }
+
+    h.config.data_dir = dir.string();
+    h.config.decision.enabled = true;
+    h.config.decision.speaking_gate = true;
+    h.config.decision.gate_bypass_window_seconds = 120;
+    h.config.decision.gate_fast_actions = true;
+    h.config.decision.tail_gating = true;
+    h.config.learning.enabled = true;
+    h.config.learning.jargon = true;
+    h.config.stickers.enabled = true;
+    h.config.stickers.cooldown_seconds = 60;
+    h.config.memory.enabled = true;
+    h.config.memory.instruction_mode = "none";
+
+    // Seed one registered sticker and one confirmed jargon term.
+    sticker::Collector collector(h.config.stickers, dir, h.store, [&](Task<> task) { tasks.spawn(std::move(task)); });
+    h.responder->stickers = &collector;
+    const i64 sticker_id =
+        *h.store.add_sticker({.sha1 = "sha_p1", .path = "stickers/1.png", .media_type = "image/png", .first_seen = h.clock});
+    require(h.store.describe_sticker(sticker_id, "笑哭猫猫", "好笑、爆笑", "registered").has_value(), "describe sticker");
+    auto j_term = *h.store.add_jargon_hit("铁锅炖", k_chat, "snippet", h.clock, 0);
+    require(h.store.set_jargon_inference(j_term.id, "指把多个模块合在一起的大重构。后面还有第二句。", 1, 4, false, "group").has_value(),
+            "seed confirmed jargon term");
+
+    usize embed_calls = 0;
+    retrieval::Retriever retriever(h.config.memory, h.store);
+    retriever.backend = [&](std::vector<std::string> inputs, std::string) -> Task<Result<std::vector<retrieval::Vector>>> {
+        ++embed_calls;
+        co_return std::vector<retrieval::Vector>(inputs.size(), retrieval::Vector{1.0f, 0.0f});
+    };
+    require(co_await retriever.backfill(sticker::embedding_inputs(*h.store.sticker_by_id(sticker_id).value())) == 0,
+            "backfill sticker embedding");
+    memory::Memory memory(h.config.memory, "莉莉娅", 480, h.store, retriever);
+    memory.now = [&h] { return h.clock; };
+    h.responder->memory = &memory;
+    h.responder->spawn = [](Task<>) {};
+
+    auto dec_state = std::make_shared<test::FakeDecisionClient::State>();
+    h.responder->decision = test::fake_decision_client(dec_state);
+    h.model->answer = [](const provider::History &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        return std::vector{test::tool_call("stay_silent", R"({"reason":"ok"})")};
+    };
+
+    // 1. Smarter gate_bypass_window: within 120s of lilia's reply, @other and standalone
+    // sticker still route through speaking_gate and drop via gate_silent (0 chat calls),
+    // while normal group chatter still bypasses speaking_gate.
+    h.responder->chats[k_chat].flow.last_self_reply = h.clock;
+    dec_state->answer = [](const provider::DecisionRequest &) { return gate_result(0.15, "others", 0.02); };
+
+    // 1a. @other inside bypass window -> routed to gate -> dropped silently.
+    std::ignore = h.say(1, 20001, "小明", {onebot::at_segment(20002), onebot::text_segment(" 帮我看看这个")});
+    co_await h.responder->run_turn(k_chat);
+    require(dec_state->requests.size() == 1 && h.model->requests.empty(),
+            "@other inside gate_bypass_window routes through speaking_gate and drops silently");
+
+    // 1b. Standalone sticker (mface) inside bypass window -> routed to gate -> dropped silently.
+    onebot::Segment mface{.type = "mface"};
+    mface.data["summary"] = "[笑哭]";
+    std::ignore = h.say(2, 20002, "小红", {mface});
+    co_await h.responder->run_turn(k_chat);
+    require(dec_state->requests.size() == 2 && h.model->requests.empty(),
+            "standalone sticker inside gate_bypass_window routes through speaking_gate and drops silently");
+
+    // 1c. Normal unaddressed group chatter inside bypass window -> bypasses speaking_gate (runs tail_gate only), wakes chat model!
+    dec_state->answer = [](const provider::DecisionRequest &req) {
+        provider::DecisionResult out;
+        if (req.questions.contains("need_stickers"))
+            out.answers["need_stickers"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.10, .confidence = 0.90};
+        return out;
+    };
+    std::ignore = h.say(3, 20001, "小明", {onebot::text_segment("今天天气真不错")});
+    co_await h.responder->run_turn(k_chat);
+    require(h.model->requests.size() == 1 && dec_state->requests.size() == 3 &&
+                !dec_state->requests.back().questions.contains("should_engage") &&
+                dec_state->requests.back().questions.contains("need_stickers"),
+            "normal group chatter inside gate_bypass_window bypasses speaking_gate and wakes chat model");
+
+    // Expire bypass window.
+    h.clock += 300;
+
+    // 2. gate_fast_actions: GateAction::REPEAT sends text via outbox, logs gate_repeat, and makes 0 chat model calls.
+    const usize model_before_repeat = h.model->requests.size();
+    const usize sent_before_repeat = h.sent.size();
+    dec_state->answer = [](const provider::DecisionRequest &req) {
+        require(req.questions.contains("should_repeat") && req.questions.contains("fast_action") && req.questions.contains("react_emoji"),
+                "speaking_gate with fast_actions and 2-person repeat chain asks fast-action questions");
+        auto out = gate_result(0.80, "group", 0.05);
+        out.answers["should_repeat"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.92, .confidence = 0.92};
+        return out;
+    };
+    std::ignore = h.say(4, 20001, "小明", {onebot::text_segment("666")});
+    std::ignore = h.say(5, 20002, "小红", {onebot::text_segment("666")});
+    co_await h.responder->run_turn(k_chat);
+    require(h.model->requests.size() == model_before_repeat && h.sent.size() == sent_before_repeat + 1 && h.sent.back() == "666",
+            "GateAction::REPEAT sends repeat text via outbox with 0 chat model calls");
+    const auto turns = h.store.planner_turns(k_chat, 0);
+    require(turns && !turns->empty() && turns->back().tool == "gate_repeat" && turns->back().argument == "666",
+            "gate_repeat is recorded in planner_turns");
+    const auto restored = chat::restore_records(*turns, *h.store.recent_messages(k_chat, 20), 0);
+    require(std::ranges::none_of(restored,
+                                 [](const auto &rec) {
+                                     for (const auto &item : rec.output) {
+                                         if (const auto *msg = std::get_if<provider::AssistantMessageItem>(&item)) {
+                                             for (const auto &part : msg->parts) {
+                                                 if (part.text.contains("gate_repeat")) return true;
+                                             }
+                                         }
+                                     }
+                                     return false;
+                                 }),
+            "restore_records ignores synthetic gate_repeat entries");
+
+    // 3. tail_gating via speaking_gate:
+    // 3a. need_stickers=false & inline_jargon=true -> omits <untrusted_sticker_candidates>, skips sticker lookup, inlines jargon meaning.
+    h.clock += 300;
+    const usize dec_before_tail_a = dec_state->requests.size();
+    dec_state->answer = [](const provider::DecisionRequest &req) {
+        require(req.questions.contains("need_stickers") && req.questions.contains("inline_jargon"),
+                "speaking_gate piggybacks need_stickers and inline_jargon when tail_gating=true and jargon matches");
+        auto out = gate_result(0.85, "group", 0.05);
+        out.answers["need_stickers"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.10, .confidence = 0.90};
+        out.answers["inline_jargon"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.85, .confidence = 0.85};
+        return out;
+    };
+    embed_calls = 0;
+    std::ignore = h.say(6, 20001, "小明", {onebot::text_segment("这个新PR又搞了个铁锅炖")});
+    co_await h.responder->run_turn(k_chat);
+    require(dec_state->requests.size() == dec_before_tail_a + 1, "piggybacked tail_gating makes 0 extra tail_gate calls");
+    require(embed_calls == 0, "need_stickers=false from speaking_gate skips sticker embedding lookup");
+    const auto tail_a = text_of(h.model->requests.back().back());
+    require(!tail_a.contains("<untrusted_sticker_candidates>"), "need_stickers=false omits <untrusted_sticker_candidates>: " + tail_a);
+    require(tail_a.contains("铁锅炖（指把多个模块合在一起的大重构。）") && !tail_a.contains("look_up_term"),
+            "inline_jargon=true inlines concise jargon meaning in TurnTail: " + tail_a);
+
+    // 3b. need_stickers=true & inline_jargon=false -> includes <untrusted_sticker_candidates>, keeps look_up_term hint.
+    h.clock += 300;
+    dec_state->answer = [](const provider::DecisionRequest &) {
+        auto out = gate_result(0.85, "group", 0.05);
+        out.answers["need_stickers"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.80, .confidence = 0.80};
+        out.answers["inline_jargon"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.20, .confidence = 0.80};
+        return out;
+    };
+    std::ignore = h.say(7, 20002, "小红", {onebot::text_segment("哈哈又铁锅炖了笑死")});
+    co_await h.responder->run_turn(k_chat);
+    const auto tail_b = text_of(h.model->requests.back().back());
+    require(tail_b.contains("<untrusted_sticker_candidates>") && tail_b.contains(std::format("- s{} ", sticker_id)),
+            "need_stickers=true injects <untrusted_sticker_candidates>: " + tail_b);
+    require(tail_b.contains("群里的黑话：铁锅炖（查意思用 call_tool 调 look_up_term）。"),
+            "inline_jargon=false keeps hint-only jargon note: " + tail_b);
+
+    // 3c. Called turn (@lilia) bypasses speaking_gate -> runs standalone decision:tail_gate concurrently in Round-0 when_all.
+    h.clock += 300;
+    const usize dec_before_called_tail = dec_state->requests.size();
+    dec_state->answer = [](const provider::DecisionRequest &req) {
+        require(!req.questions.contains("should_engage") && req.questions.contains("need_stickers") &&
+                    req.questions.contains("inline_jargon"),
+                "called turn runs standalone tail_gate with both need_stickers and inline_jargon");
+        provider::DecisionResult out;
+        out.answers["need_stickers"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.05, .confidence = 0.95};
+        out.answers["inline_jargon"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.90, .confidence = 0.90};
+        return out;
+    };
+    std::ignore = h.say(8, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 铁锅炖怎么拆？")});
+    co_await h.responder->run_turn(k_chat);
+    require(dec_state->requests.size() == dec_before_called_tail + 1, "called turn runs exactly 1 standalone tail_gate call");
+    const auto tail_c = text_of(h.model->requests.back().back());
+    require(!tail_c.contains("<untrusted_sticker_candidates>") && tail_c.contains("铁锅炖（指把多个模块合在一起的大重构。）"),
+            "standalone tail_gate gates stickers and inlines jargon cleanly: " + tail_c);
+
+    co_await tasks.join();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -4811,7 +5035,8 @@ int main() {
                            &test_sender_names_cache_and_send_sticker_by_id,
                            &test_sticker_cache_and_invalidation,
                            &test_adaptive_image_resolution,
-                           &test_ambient_image_skip}) {
+                           &test_ambient_image_skip,
+                           &test_phase1_gate_optimizations}) {
             lighter::EventLoop loop;
             auto task = test();
             loop.schedule(task);

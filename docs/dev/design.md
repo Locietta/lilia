@@ -115,17 +115,21 @@ net::WebSocket ── onebot::Session ── chat::Responder ── google::Clie
       than from text (Tan et al. 2023; Penzo et al. 2024): in a four-person
       group, friends say 你 to each other.
     - Each round it calls tools directly without redundant pre-tool prose
-      (`chat/tools/registry.*`, extracted 2026-10-26). A stable core contains
-      `reply`, `stay_silent`, `wait`, `repeat`, `react`, sticker search and
-      sending (`find_sticker`, `send_sticker`), web and history search, person
-      and slang lookups, and `remember` when available. `call_tool(name,
-arguments)` reaches the less common tools; its compact catalog lists the
-      tools available here. `find_tools(query)` returns their complete schemas
-      and the read-only OneBot action catalog (2026-10-31). The list stays
-      fixed throughout a turn. Deferred tools include expression search (up to
-      8 MMR-ranked learned expressions), `poke`, `recall_own_message`,
-      `inspect_self`, fact updates and deletions, reminders,
-      `query_onebot_action`, and `view_image`. Sticker library maintenance
+      (`chat/tools/registry.*`, extracted 2026-10-26). A stable, 100%-static
+      across-turns core (prefix-cache safe) contains `reply`, `stay_silent`,
+      `wait`, `react`, sticker search and sending (`find_sticker`,
+      `send_sticker`), and `search_web` when available, plus `call_tool` and
+      `find_tools`. `call_tool(name, arguments)` reaches the less common tools;
+      its compact catalog lists the tools available here (preserving compact
+      guardrails such as `repeat`'s no-commitment warning). `find_tools(query)`
+      returns their complete schemas and the read-only OneBot action catalog
+      (2026-10-31). The list stays fixed throughout a turn. Deferred tools
+      include `run_script`, expression search (`find_expressions`, up to 8
+      MMR-ranked learned expressions), `poke`, `recall_own_message`,
+      `query_onebot_action`, `repeat`, `search_history`, `look_up_person`,
+      `look_up_term`, `remember`, fact updates and deletions (`update_fact`,
+      `forget_fact`), `inspect_self`, reminders (`set_reminder`,
+      `cancel_reminder`), and `view_image`. Sticker library maintenance
       (`update_sticker`, `merge_stickers`) is kept off the chat model; the chat
       model acts strictly as a sticker consumer. The OneBot gateway confines
       group and message queries to the current chat, translating `#<row_id>` to
@@ -905,10 +909,12 @@ Five stages are supported (each independently toggleable or invoked by CLI):
 3. **Unaddressed group speaking gate** (`decision.speaking_gate`, purpose
    `decision:gate`, `chat/gate.*`): runs before embedding pre-flight and the
    generative chat loop **only** on unaddressed group turns outside the
-   gate-bypass window (`!called && !in_gate_bypass && !must_speak`, where
+   gate-bypass window (`!called && !bypass_eligible && !must_speak`, where
    `decision.gate_bypass_window_seconds` defaults to `120` s to match Gemini
    implicit cache warmth, decoupled from `chat.active_window_seconds = 300` s
-   for pacing/`unsure` handling; `0` never bypasses). Sends up to 18 recent lines
+   for pacing/`unsure` handling; `0` never bypasses). Inside the bypass window,
+   pure sticker-only or other-directed-only batches still run through the gate
+   instead of bypassing straight to the chat model. Sends up to 18 recent lines
    (marking new lines `[NEW]`, plus up to 2 archived images of new lines when
    `decision.gate_images` is true) with parallel questions `should_engage`
    (`noul`), `addressee` (`choice`: `to_lilia`, `group`, `others`, `closing`),
@@ -920,10 +926,25 @@ Five stages are supported (each independently toggleable or invoked by CLI):
    - Drops silently (`planner_turns.tool = "gate_silent"`, ignored by
      `restore_records`) only under a recall-first rule:
      `p(to_lilia) < decision.gate_to_her_guard` (default `0.20`) AND either
-     `p(should_engage) < decision.gate_silent_threshold` (default `0.22`) or
-     (`addressee` in `{others, closing}` and
+     `p(should_engage) < decision.gate_silent_threshold` (calibrated default
+     `0.30`) or (`addressee` in `{others, closing}` and
      `p(should_engage) < decision.gate_non_target_threshold`, default `0.45`).
-   - All called (`@`, reply, alias), private, gate-bypass-window, and
+   - Optional zero-chat-model fast actions (`decision.gate_fast_actions`,
+     default `false`; `gate_react_threshold = 0.75`,
+     `gate_repeat_threshold = 0.75`) piggyback `fast_action`, `react_emoji`,
+     and (on 2+-person repeat chains, with commitment-word guardrail)
+     `should_repeat` onto the gate call, directly executing `set_msg_emoji_like`
+     (`gate_react`) or sending the repeated text (`gate_repeat`) without waking
+     the main chat model (`restore_records` ignores both synthetic entries).
+   - Optional tail gating (`decision.tail_gating`, default `false`;
+     `tail_sticker_threshold = 0.35`, `tail_jargon_inline_threshold = 0.50`)
+     piggybacks `need_stickers` and `inline_jargon` on `decision:gate` (or runs
+     standalone `decision:tail_gate` concurrently in Round-0 `when_all` for
+     called/bypassed group turns) to suppress unnecessary
+     `<untrusted_sticker_candidates>` injections (and skip sticker embeddings
+     when gated off) and inline concise jargon definitions directly into
+     `TurnTail` when relevant.
+   - All called (`@`, reply, alias), private, eligible gate-bypass-window, and
      `must_speak` turns bypass the gate with zero added latency.
 4. **Adaptive per-image media resolution** (`decision.image_resolution`, default
    `false`; purpose `decision:image_resolution`, plus piggybacked `img_res_*`
