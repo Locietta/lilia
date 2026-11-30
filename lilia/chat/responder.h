@@ -159,6 +159,13 @@ struct Responder {
             /// Frozen per-media resolution hints (aligned with `media`), keeping
             /// cached prefixes immutable across rounds and turns.
             std::vector<std::optional<std::string>> media_resolutions;
+            /// Optional per-media header label (aligned with `media`), used when a
+            /// later quoting row re-attaches an image that was omitted on an earlier
+            /// frozen row without mutating that prefix row.
+            std::vector<std::string> media_labels;
+            /// Media records omitted on this row as ambient images when frozen,
+            /// retained so a later quoting row can re-attach them on demand.
+            std::vector<store::MediaRecord> omitted_media;
         };
         std::map<i64, FrozenRow> frozen_rows;
         /// Whom each shown row is said to, by row; a row's never change.

@@ -17,6 +17,7 @@
 #include <xmake/version/lilia.hpp>
 
 #include <lilia/chat/detail/responder.h>
+#include <lilia/chat/gate.h>
 #include <lilia/chat/trigger.h>
 #include <lilia/log.h>
 #include <lilia/text.h>
@@ -385,15 +386,20 @@ bool sync_window_images(Responder *r, const store::ChatKey &chat, std::vector<st
     if (!unfrozen_ids.empty()) {
         if (auto res = r->store.messages_media(chat, unfrozen_ids); res.has_value()) unfrozen_media = *std::move(res);
     }
+    const bool check_skip = r->decision && r->config.decision.enabled && r->config.decision.image_skip && chat.type == "group";
     const auto row_images = [&](const store::StoredMessage &row) -> usize {
         if (const auto frozen = state.frozen_rows.find(row.row_id); frozen != state.frozen_rows.end()) {
             return frozen->second.media.size();
         }
         const auto it = unfrozen_media.find(row.message_id);
         if (it == unfrozen_media.end()) return 0;
+        const auto edge_it = state.edges.find(row.row_id);
+        const bool image_only = check_skip && is_image_only_row(row, edge_it != state.edges.end() ? &edge_it->second : nullptr);
         usize count = 0;
         for (const auto &record : it->second) {
-            if (is_shown_chat_media(record)) ++count;
+            if (!is_shown_chat_media(record)) continue;
+            if (image_only && record.kind == "image" && r->picture_cache.ambient_of(record.sha1).value_or(false)) continue;
+            ++count;
         }
         return count;
     };

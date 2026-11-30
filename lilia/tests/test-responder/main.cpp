@@ -677,7 +677,7 @@ Task<> test_voice_examples() {
     co_await tasks.join();
 }
 
-Task<> test_view_sticker() {
+Task<> test_view_image() {
     lighter::TaskGroup<> tasks(lighter::EventLoop::current());
     Harness h(tasks);
     const auto dir = std::filesystem::temp_directory_path() /
@@ -734,16 +734,16 @@ Task<> test_view_sticker() {
                           .waits = waits,
                           .replies = replies};
     auto handlers = chat::build_tool_handlers(ctx, {.stickers = true});
-    auto it = std::ranges::find(handlers, std::string_view("view_sticker"), &chat::ToolHandler::name);
-    require(it != handlers.end() && it->available && it->limit == 2, "view_sticker is offered with a two-call limit");
-    require(std::ranges::any_of(chat::deferred_tools({.archive = true}), [](const auto &tool) { return tool.name == "view_sticker"; }),
-            "view_sticker is deferred for archived media");
+    auto it = std::ranges::find(handlers, std::string_view("view_image"), &chat::ToolHandler::name);
+    require(it != handlers.end() && it->available && it->limit == 2, "view_image is offered with a two-call limit");
+    require(std::ranges::any_of(chat::deferred_tools({.archive = true}), [](const auto &tool) { return tool.name == "view_image"; }),
+            "view_image is deferred for archived media");
     auto archive_handlers = chat::build_tool_handlers(ctx, {.archive = true});
-    const auto archive_it = std::ranges::find(archive_handlers, std::string_view("view_sticker"), &chat::ToolHandler::name);
+    const auto archive_it = std::ranges::find(archive_handlers, std::string_view("view_image"), &chat::ToolHandler::name);
     require(archive_it != archive_handlers.end() && archive_it->available,
-            "view_sticker is available for archived media without a registered pool");
+            "view_image is available for archived media without a registered pool");
     const auto view = [&](std::string_view json) -> Task<chat::Step> {
-        auto output = test::tool_call("view_sticker", json);
+        auto output = test::tool_call("view_image", json);
         const auto &call = std::get<provider::ToolCallItem>(output).call;
         co_return co_await it->run(call, {}, 0);
     };
@@ -831,7 +831,7 @@ Task<> test_view_sticker() {
     }
     const auto archived_row = std::ranges::find(rows, i64{3}, &store::StoredMessage::message_id)->row_id;
     h.responder->stickers = nullptr;
-    const auto archive_output = test::tool_call("view_sticker", std::format(R"({{"message":"#{}"}})", archived_row));
+    const auto archive_output = test::tool_call("view_image", std::format(R"({{"message":"#{}"}})", archived_row));
     const auto archived_only = co_await archive_it->run(std::get<provider::ToolCallItem>(archive_output).call, {}, 0);
     h.responder->stickers = &collector;
     require(archived_only.extra.size() == 3 && archived_only.receipt.contains("（未入库）") && archived_only.receipt.contains("群友发的猫"),
@@ -866,8 +866,8 @@ Task<> test_view_sticker() {
                                      .path = "broken.png"});
     const auto second_row = std::ranges::find(rows, i64{2}, &store::StoredMessage::message_id)->row_id;
     const auto all_invalid = co_await view(std::format(R"({{"message":"#{}"}})", second_row));
-    require(all_invalid.extra.empty() && all_invalid.receipt.contains("1 个表情") && all_invalid.receipt.contains("格式/大小不支持"),
-            "failure reports the sticker count and reason");
+    require(all_invalid.extra.empty() && all_invalid.receipt.contains("1 张图片/表情") && all_invalid.receipt.contains("格式/大小不支持"),
+            "failure reports the media count and reason");
     std::ignore = h.store.add_media({.chat = k_chat,
                                      .message_id = 2,
                                      .segment_index = 1,
@@ -930,7 +930,7 @@ Task<> test_view_sticker() {
     sqlite3_trace_v2(h.store.database.value, SQLITE_TRACE_STMT, count_candidates, &candidate_checks);
     const auto missing_duplicates = co_await view(std::format(R"({{"message":"#{}"}})", missing_row));
     sqlite3_trace_v2(h.store.database.value, 0, nullptr, nullptr);
-    require(missing_duplicates.extra.empty() && missing_duplicates.receipt.contains("10 个表情") && candidate_checks == 2,
+    require(missing_duplicates.extra.empty() && missing_duplicates.receipt.contains("10 张图片/表情") && candidate_checks == 2,
             "missing and rejected duplicate candidates each perform one database lookup per pass");
     for (const auto first : {"rejected", "oversized"}) {
         auto huge = *net::base64_decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==");
@@ -980,7 +980,7 @@ Task<> test_view_sticker() {
     rows = *h.store.recent_messages(k_chat, 10);
     const auto pending_row = std::ranges::find(rows, i64{4}, &store::StoredMessage::message_id)->row_id;
     const auto no_media = co_await view(std::format(R"({{"message":"#{}"}})", pending_row));
-    require(no_media.extra.empty() && no_media.receipt == "这条消息里没有能看的表情", "message without archived sticker is text only");
+    require(no_media.extra.empty() && no_media.receipt == "这条消息里没有能看的图片或表情", "message without archived media is text only");
     archive::Archiver archiver(h.config.archive, dir, h.store);
     h.responder->archiver = &archiver;
     archiver.track(k_chat, 4);
@@ -1075,10 +1075,33 @@ Task<> test_view_sticker() {
     std::ignore = h.store.add_media({.chat = k_chat, .message_id = 9, .segment_index = 0, .kind = "sticker", .status = "failed"});
     archiver.track(k_chat, 9);
     const auto timed_out = co_await view(std::format(R"({{"message":"#{}"}})", timeout_row));
-    require(timed_out.extra.empty() && timed_out.receipt.contains("1 个表情"),
+    require(timed_out.extra.empty() && timed_out.receipt.contains("1 张图片/表情"),
             "an unfinished partial archive returns text after its wait budget");
     h.responder->archiver = nullptr;
-    auto limit_output = test::tool_call("view_sticker", std::format(R"({{"sticker":"s{}"}})", id));
+
+    // Plain archived chat images (`kind == "image"`) can be inspected directly via view_image(message).
+    const auto png = *net::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mP8z8AAAAMBAQAY3Y2wAAAAAElFTkSuQmCC");
+    std::ofstream(dir / "photo.png", std::ios::binary) << png;
+    std::ignore = h.say(12, 20001, "小明", {onebot::text_segment("[图片]")});
+    rows = *h.store.recent_messages(k_chat, 20);
+    const auto photo_row = std::ranges::find(rows, i64{12}, &store::StoredMessage::message_id)->row_id;
+    require(h.store
+                .add_media({.chat = k_chat,
+                            .message_id = 12,
+                            .segment_index = 0,
+                            .kind = "image",
+                            .status = "stored",
+                            .sha1 = "plain-photo",
+                            .path = "photo.png"})
+                .has_value(),
+            "archive plain chat photo");
+    const auto viewed_photo = co_await view(std::format(R"({{"message":"#{}"}})", photo_row));
+    require(viewed_photo.ok && viewed_photo.extra.size() == 3 && std::holds_alternative<provider::ImagePart>(viewed_photo.extra[1]) &&
+                std::get<provider::TextPart>(viewed_photo.extra[2]).text.contains("以上是图片画面") &&
+                viewed_photo.receipt.contains("已展示 1 张图片"),
+            "view_image(message) shows archived ordinary chat images: " + viewed_photo.receipt);
+
+    auto limit_output = test::tool_call("view_image", std::format(R"({{"sticker":"s{}"}})", id));
     const auto &limit_call = std::get<provider::ToolCallItem>(limit_output).call;
     for (usize n = 0; n < 3; ++n) {
         const auto step = co_await chat::execute_tool_call(handlers, limit_call, chat::parse_call(limit_call, rows), 0, "", false, false);
@@ -4593,6 +4616,131 @@ Task<> test_adaptive_image_resolution() {
     std::filesystem::remove_all(dir, ec);
 }
 
+Task<> test_ambient_image_skip() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("lilia-test-ambient-skip-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir / "media");
+    const auto png_art =
+        *net::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==");
+    const auto png_art2 =
+        *net::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=");
+    const auto png_meme =
+        *net::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mP8z8AAAAMBAQAY3Y2wAAAAAElFTkSuQmCC");
+    const auto sha_art = net::sha1_hex(png_art);
+    const auto sha_art2 = net::sha1_hex(png_art2);
+    const auto sha_meme = net::sha1_hex(png_meme);
+    std::ofstream(dir / "media" / "art1.png", std::ios::binary) << png_art;
+    std::ofstream(dir / "media" / "art2.png", std::ios::binary) << png_art2;
+    std::ofstream(dir / "media" / "meme.png", std::ios::binary) << png_meme;
+    const auto b64_art2 = net::base64_encode(png_art2);
+
+    h.config.data_dir = dir.string();
+    h.config.decision.enabled = true;
+    h.config.decision.speaking_gate = true;
+    h.config.decision.gate_images = true;
+    h.config.decision.image_resolution = true;
+    h.config.decision.image_skip = true;
+    h.config.decision.image_skip_threshold = 0.80;
+    h.config.decision.gate_bypass_window_seconds = 120;
+
+    auto dec_state = std::make_shared<test::FakeDecisionClient::State>();
+    h.responder->decision = test::fake_decision_client(dec_state);
+    h.model->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        return std::vector{test::tool_call("stay_silent", R"({"reason":"ok"})")};
+    };
+
+    const auto count_images = [](const provider::History &history) {
+        usize n = 0;
+        for (const auto &item : history)
+            for (const auto &part : item.parts)
+                if (std::holds_alternative<provider::ImagePart>(part)) ++n;
+        return n;
+    };
+
+    // 1. Standalone ambient art drop in speaking_gate -> piggybacks img_skip_1 and drops turn silently (0 chat calls).
+    dec_state->answer = [&](const provider::DecisionRequest &req) {
+        auto out = gate_result(0.70, "group", 0.05);
+        if (req.questions.contains("img_res_1"))
+            out.answers["img_res_1"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.10, .confidence = 0.90};
+        if (req.questions.contains("img_skip_1"))
+            out.answers["img_skip_1"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.93, .confidence = 0.93};
+        return out;
+    };
+    std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("[图片]")});
+    require(
+        h.store.add_media({.chat = k_chat, .message_id = 1, .kind = "image", .status = "stored", .sha1 = sha_art, .path = "media/art1.png"})
+            .has_value(),
+        "add ambient art 1");
+    co_await h.responder->run_turn(k_chat);
+    require(h.model->requests.empty() && dec_state->requests.size() == 1 && dec_state->requests.front().questions.contains("img_skip_1"),
+            "ambient art drop piggybacks img_skip_1 and stays silent without waking chat model");
+    require(h.responder->picture_cache.ambient_of(sha_art) == true, "ambient verdict cached by sha1");
+
+    // 2. Subsequent unrelated text turn wakes chat model, omits row 1's ambient image, and freezes it into omitted_media.
+    dec_state->answer = [&](const provider::DecisionRequest &) { return gate_result(0.85, "group", 0.10); };
+    std::ignore = h.say(2, 20002, "小红", {onebot::text_segment("晚上吃啥")});
+    co_await h.responder->run_turn(k_chat);
+    require(h.model->requests.size() == 1 && count_images(h.model->requests.back()) == 0,
+            "unrelated text turn omits previously skipped ambient image from chat window");
+    const auto row1 = h.responder->chats[k_chat].frozen_rows.find(1);
+    require(row1 != h.responder->chats[k_chat].frozen_rows.end() && row1->second.media.empty() && row1->second.omitted_media.size() == 1,
+            "omitted ambient image is frozen into omitted_media instead of frozen.media");
+
+    // 3. Explicit QQ quote of row 1 re-attaches the omitted image on the quoting row without mutating frozen row 1.
+    std::ignore = h.say(3, 20002, "小红", {onebot::reply_segment(1), onebot::at_segment(k_self), onebot::text_segment(" 这张画师是谁")});
+    co_await h.responder->run_turn(k_chat);
+    require(h.model->requests.size() == 2 && count_images(h.model->requests.back()) == 1,
+            "explicit quote of omitted ambient image re-attaches it for the chat model");
+    require(h.responder->chats[k_chat].frozen_rows.at(1).media.empty(),
+            "prefix-cache invariant: frozen row 1 stays untouched when row 3 re-attaches its omitted image");
+    require(text_of(h.model->requests.back().back()).contains("（引用 #1 的图片）"),
+            "re-attached quoted image carries an explicit reference header");
+
+    // 4. Inside gate_bypass_window (after lilia replied), a standalone ambient art drop STILL skips the chat model.
+    h.responder->chats[k_chat].flow.last_self_reply = h.responder->now();
+    const usize dec_before = dec_state->requests.size();
+    dec_state->answer = [&](const provider::DecisionRequest &req) {
+        provider::DecisionResult out;
+        if (req.questions.contains("needs_high_resolution"))
+            out.answers["needs_high_resolution"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.12, .confidence = 0.88};
+        if (req.questions.contains("skip_ambient_image")) {
+            bool is_art2 = false;
+            for (const auto &part : req.input) {
+                if (const auto *img = std::get_if<provider::DecisionImagePart>(&part); img && img->data == b64_art2) is_art2 = true;
+            }
+            out.answers["skip_ambient_image"] = {
+                .kind = provider::DecisionQuestionKind::NOUL, .probability = is_art2 ? 0.92 : 0.10, .confidence = 0.92};
+        }
+        return out;
+    };
+    std::ignore = h.say(4, 20001, "小明", {onebot::text_segment("[图片]")});
+    require(
+        h.store
+            .add_media({.chat = k_chat, .message_id = 4, .kind = "image", .status = "stored", .sha1 = sha_art2, .path = "media/art2.png"})
+            .has_value(),
+        "add ambient art 2");
+    co_await h.responder->run_turn(k_chat);
+    require(h.model->requests.size() == 2 && dec_state->requests.size() == dec_before + 1,
+            "pure ambient image during gate_bypass_window skips waking chat model via decision:image_filter");
+
+    // 5. Non-ambient meme dropped during gate_bypass_window proceeds to chat model normally and keeps row 4 omitted.
+    std::ignore = h.say(5, 20002, "小红", {onebot::text_segment("[图片]")});
+    require(
+        h.store
+            .add_media({.chat = k_chat, .message_id = 5, .kind = "image", .status = "stored", .sha1 = sha_meme, .path = "media/meme.png"})
+            .has_value(),
+        "add meme image");
+    co_await h.responder->run_turn(k_chat);
+    require(h.model->requests.size() == 3 && count_images(h.model->requests.back()) == 2,
+            "non-ambient meme wakes chat model (total 2 images: row 3 quoted art1 + row 5 meme; row 4 art2 stays omitted)");
+
+    co_await tasks.join();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -4620,7 +4768,7 @@ int main() {
                            &test_search_falls_back,
                            &test_pokes_and_repeats,
                            &test_stickers,
-                           &test_view_sticker,
+                           &test_view_image,
                            &test_voice_examples,
                            &test_text_repeat,
                            &test_several_calls_a_round,
@@ -4662,7 +4810,8 @@ int main() {
                            &test_gate_bypass_window_and_refresh_no_embed,
                            &test_sender_names_cache_and_send_sticker_by_id,
                            &test_sticker_cache_and_invalidation,
-                           &test_adaptive_image_resolution}) {
+                           &test_adaptive_image_resolution,
+                           &test_ambient_image_skip}) {
             lighter::EventLoop loop;
             auto task = test();
             loop.schedule(task);
