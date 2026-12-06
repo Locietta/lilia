@@ -364,9 +364,48 @@ void apply_move_anchor(Responder::ChatState &state, const ChatConfig &settings, 
     state.window_earlier.reset();
     state.image_anchor_row.reset();
     state.frozen_rows.clear();
+    std::erase_if(state.ambient_by_row, [&](const auto &entry) { return entry.first.first <= anchor; });
 }
 
 } // namespace
+
+void Responder::ChatState::remember_ambient(i64 row_id, const std::string &sha1, bool ambient) {
+    if (row_id <= 0 || sha1.empty()) return;
+    constexpr usize k_ambient_row_cap = 512;
+    if (!ambient_by_row.contains({row_id, sha1}) && ambient_by_row.size() >= k_ambient_row_cap) {
+        ambient_by_row.erase(ambient_by_row.begin());
+    }
+    ambient_by_row.insert_or_assign({row_id, sha1}, ambient);
+}
+
+std::optional<bool> Responder::ChatState::ambient_of(i64 row_id, const std::string &sha1) const {
+    if (row_id <= 0 || sha1.empty()) return std::nullopt;
+    if (const auto it = ambient_by_row.find({row_id, sha1}); it != ambient_by_row.end()) return it->second;
+    return std::nullopt;
+}
+
+usize Responder::ChatState::count_row_images(const store::StoredMessage &row, const LineEdges *edge,
+                                             const std::map<i64, std::vector<store::MediaRecord>> &unfrozen_media,
+                                             const std::set<i64> &quoted_rows, bool check_ambient_skip) const {
+    if (const auto frozen = frozen_rows.find(row.row_id); frozen != frozen_rows.end()) {
+        return frozen->second.media.size();
+    }
+    usize count = 0;
+    if (edge && edge->quoted_row > 0) {
+        if (const auto q = frozen_rows.find(edge->quoted_row); q != frozen_rows.end()) {
+            count += q->second.omitted_media.size();
+        }
+    }
+    const auto it = unfrozen_media.find(row.message_id);
+    if (it == unfrozen_media.end()) return count;
+    const bool image_only = check_ambient_skip && !quoted_rows.contains(row.row_id) && is_image_only_row(row, edge);
+    for (const auto &record : it->second) {
+        if (!is_shown_chat_media(record)) continue;
+        if (image_only && record.kind == "image" && ambient_of(row.row_id, record.sha1).value_or(false)) continue;
+        ++count;
+    }
+    return count;
+}
 
 namespace detail {
 
@@ -386,26 +425,19 @@ bool sync_window_images(Responder *r, const store::ChatKey &chat, std::vector<st
     if (!unfrozen_ids.empty()) {
         if (auto res = r->store.messages_media(chat, unfrozen_ids); res.has_value()) unfrozen_media = *std::move(res);
     }
+    std::set<i64> quoted_rows;
+    for (const auto &row : rows) {
+        if (const auto edge_it = state.edges.find(row.row_id); edge_it != state.edges.end() && edge_it->second.quoted_row > 0) {
+            quoted_rows.insert(edge_it->second.quoted_row);
+        }
+    }
     const bool check_skip = r->decision && r->config.decision.enabled && r->config.decision.image_skip && chat.type == "group";
-    const auto row_images = [&](const store::StoredMessage &row) -> usize {
-        if (const auto frozen = state.frozen_rows.find(row.row_id); frozen != state.frozen_rows.end()) {
-            return frozen->second.media.size();
-        }
-        const auto it = unfrozen_media.find(row.message_id);
-        if (it == unfrozen_media.end()) return 0;
-        const auto edge_it = state.edges.find(row.row_id);
-        const bool image_only = check_skip && is_image_only_row(row, edge_it != state.edges.end() ? &edge_it->second : nullptr);
-        usize count = 0;
-        for (const auto &record : it->second) {
-            if (!is_shown_chat_media(record)) continue;
-            if (image_only && record.kind == "image" && r->picture_cache.ambient_of(record.sha1).value_or(false)) continue;
-            ++count;
-        }
-        return count;
-    };
     usize shown = 0;
     for (const auto &row : rows) {
-        if (row.row_id > *state.image_anchor_row) shown += row_images(row);
+        if (row.row_id <= *state.image_anchor_row) continue;
+        const auto edge_it = state.edges.find(row.row_id);
+        const LineEdges *edge = edge_it != state.edges.end() ? &edge_it->second : nullptr;
+        shown += state.count_row_images(row, edge, unfrozen_media, quoted_rows, check_skip);
     }
     if (shown <= 2 * settings.context_images) return false;
 
@@ -471,8 +503,10 @@ void force_trim_context(Responder *r, const store::ChatKey &chat, u64 cycle, std
     state.frozen_rows.clear();
     if (!rows.empty()) {
         std::erase_if(state.edges, [&](const auto &entry) { return entry.first < rows.front().row_id; });
+        std::erase_if(state.ambient_by_row, [&](const auto &entry) { return entry.first.first < rows.front().row_id; });
         state.image_anchor_row = rows.back().row_id;
     } else {
+        state.ambient_by_row.clear();
         state.image_anchor_row.reset();
     }
 
@@ -584,6 +618,7 @@ std::vector<store::StoredMessage> Responder::log_window(const store::ChatKey &ch
         state.window_earlier.reset();
         state.image_anchor_row.reset();
         state.frozen_rows.clear();
+        state.ambient_by_row.clear();
         return {};
     }
     const bool first = !state.log_anchor;

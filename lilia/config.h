@@ -328,7 +328,7 @@ struct DecisionFallback {
     std::string provider = "google";
     /// Empty inherits `decision.base_url` for "google", or OpenCode Go root for "opencode".
     std::string base_url;
-    /// Secret; empty inherits `decision.api_key` (or `model.api_key`).
+    /// Secret; empty inherits `decision.api_key` only when `provider == decision.provider`.
     std::string api_key;
     bool bearer = false;
     /// Empty inherits `decision.model`.

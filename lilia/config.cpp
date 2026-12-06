@@ -163,8 +163,45 @@ Result<Config> parse_config(std::string_view text) {
         !in_unit(dec.image_resolution_high_threshold) || !in_unit(dec.image_skip_threshold)) {
         return lighter::outcome_error(Error::config("decision: thresholds must be in [0, 1]"));
     }
+    const auto is_valid_http_url = [](std::string_view url) {
+        if (!url.starts_with("http://") && !url.starts_with("https://")) return false;
+        const auto scheme_end = url.find("://");
+        const auto rest = url.substr(scheme_end + 3);
+        return !rest.empty() && rest.front() != '/' && rest.find_first_of(" \t\r\n") == std::string_view::npos;
+    };
+    const auto same_decision_auth_domain = [](std::string_view decision_provider, std::string_view model_provider) {
+        if (decision_provider == "opencode") return model_provider == "opencode";
+        if (decision_provider == "google") return model_provider == "google";
+        return false;
+    };
+    const auto is_google_host = [](std::string_view url) { return url.starts_with("https://generativelanguage.googleapis.com"); };
+    const auto is_opencode_host = [](std::string_view url) { return url.starts_with("https://opencode.ai/"); };
+    if (!dec.base_url.empty() && !is_valid_http_url(dec.base_url)) {
+        return lighter::outcome_error(Error::config("decision: base_url must be a valid http(s) URL"));
+    }
+    if (dec.provider == "google" && is_opencode_host(dec.base_url)) {
+        return lighter::outcome_error(Error::config("decision: google provider cannot use OpenCode's API host"));
+    }
     if (dec.enabled && (dec.model.empty() || (dec.base_url.empty() && dec.provider != "opencode"))) {
         return lighter::outcome_error(Error::config("decision: model and base_url are required when enabled"));
+    }
+    if (dec.enabled && dec.api_key.empty() && !model.api_key.empty() && !same_decision_auth_domain(dec.provider, model.provider)) {
+        return lighter::outcome_error(Error::config("decision: api_key is required when decision.provider differs from model.provider"));
+    }
+    for (const auto &fallback : dec.fallbacks) {
+        if (fallback.provider != dec.provider && fallback.api_key.empty()) {
+            return lighter::outcome_error(Error::config("decision.fallbacks: cross-provider fallback requires an explicit api_key"));
+        }
+        if (!fallback.base_url.empty() && !is_valid_http_url(fallback.base_url)) {
+            return lighter::outcome_error(Error::config("decision.fallbacks: base_url must be a valid http(s) URL"));
+        }
+        if ((fallback.provider == "opencode" && is_google_host(fallback.base_url)) ||
+            (fallback.provider == "google" && is_opencode_host(fallback.base_url))) {
+            return lighter::outcome_error(Error::config("decision.fallbacks: base_url does not match fallback provider"));
+        }
+        if (fallback.provider == "google" && fallback.base_url.empty() && dec.provider == "google" && dec.base_url.empty()) {
+            return lighter::outcome_error(Error::config("decision.fallbacks: base_url is required when decision.base_url is empty"));
+        }
     }
     return config;
 }

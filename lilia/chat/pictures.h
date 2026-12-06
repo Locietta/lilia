@@ -1,12 +1,14 @@
 #pragma once
 
 #include <chrono>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <map>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <lilia/chat/session.h>
@@ -43,11 +45,11 @@ struct PictureCache {
     /// Cached per-image resolution decision ("high" / "medium") keyed by SHA-1,
     /// kept separately from base64 payload eviction so resolution stays stable.
     std::unordered_map<std::string, std::string> resolution_by_sha1;
-    /// Cached per-image ambient/art-drop classification keyed by SHA-1.
-    /// True means the image itself is standalone art/beauty/wallpaper with no
-    /// discussion/screenshot/meme content; row-level omission still requires
-    /// the row to be image-only and unquoted in the current window.
-    std::unordered_map<std::string, bool> ambient_by_sha1;
+    std::deque<std::string> resolution_order;
+    /// Negative cache of image SHA-1s rejected by decision content-policy blocks
+    /// (e.g. HTTP 400 prohibited_content), so they are never re-submitted to decision models.
+    std::unordered_set<std::string> decision_blocked_by_sha1;
+    std::deque<std::string> decision_blocked_order;
 
     /// Both success caches share an 88 MiB base64 payload budget (~64 MiB raw) and a 256-entry limit.
     /// Validated entries must be usable viewer previews (PNG/JPEG only).
@@ -56,8 +58,8 @@ struct PictureCache {
     void remember_chat_failure(const std::filesystem::path &path);
     void remember_resolution(const std::string &sha1, std::string resolution);
     std::optional<std::string> resolution_of(const std::string &sha1) const;
-    void remember_ambient(const std::string &sha1, bool ambient);
-    std::optional<bool> ambient_of(const std::string &sha1) const;
+    void mark_decision_blocked(const std::string &sha1);
+    bool is_decision_blocked(const std::string &sha1) const;
 };
 
 /// Whether a stored media record is shown inline as a chat picture.

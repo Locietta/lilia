@@ -53,7 +53,7 @@ struct DecisionChain {
     std::chrono::seconds link_timeout{0};
 };
 
-/// The chain of `links`, or its only decision client.
+/// Decision chain wrapping `links` with cooldowns, timeouts, and failure hooks.
 DecisionClient make_decision_chain(std::vector<DecisionLink> links, std::chrono::seconds link_timeout = {},
                                    FallbackBreaker::Clock clock = {}, std::shared_ptr<FallbackBreaker::State> shared_state = nullptr);
 

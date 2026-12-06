@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <limits>
 #include <utility>
 
 #include <glaze/json.hpp>
@@ -20,6 +21,70 @@ using Object = Json::object_t;
 using Array = Json::array_t;
 
 constexpr std::chrono::seconds k_longest_retry_wait{5};
+constexpr usize k_max_error_snippet_bytes = 240;
+constexpr double k_max_safe_json_int = 9'007'199'254'740'992.0; // 2^53
+
+std::string to_lower_ascii(std::string_view input) {
+    std::string out(input);
+    for (char &c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
+
+std::string body_snippet(std::string_view raw) {
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t' || raw.front() == '\r' || raw.front() == '\n')) {
+        raw.remove_prefix(1);
+    }
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t' || raw.back() == '\r' || raw.back() == '\n')) {
+        raw.remove_suffix(1);
+    }
+    if (raw.empty()) return {};
+    const bool truncated = raw.size() > k_max_error_snippet_bytes;
+    auto slice = truncated ? raw.substr(0, k_max_error_snippet_bytes) : raw;
+    if (truncated) {
+        while (!slice.empty() && (static_cast<unsigned char>(slice.back()) & 0xC0) == 0x80) {
+            slice.remove_suffix(1);
+        }
+        if (!slice.empty() && (static_cast<unsigned char>(slice.back()) & 0x80) != 0) {
+            slice.remove_suffix(1);
+        }
+    }
+    std::string out(slice);
+    for (char &c : out) {
+        if (c == '\r' || c == '\n') c = ' ';
+    }
+    if (truncated) out += "...";
+    return out;
+}
+
+std::optional<int> safe_http_code(const Json *value) {
+    if (!value || !value->is_number()) return std::nullopt;
+    const double number = value->get_number();
+    if (!std::isfinite(number) || std::trunc(number) != number) return std::nullopt;
+    if (number < 100.0 || number > 999.0) return std::nullopt;
+    return static_cast<int>(number);
+}
+
+u64 safe_usage_count(const Json *value) {
+    if (!value || !value->is_number()) return 0;
+    const double number = value->get_number();
+    if (!std::isfinite(number) || number < 0.0 || number > k_max_safe_json_int) return 0;
+    return static_cast<u64>(number);
+}
+
+void classify_content_blocked(Error &error) {
+    if (error.code != ErrorCode::NONE || error.kind != ErrorKind::HTTP_STATUS || error.status != 400) return;
+    const auto lower_type = to_lower_ascii(error.api_type);
+    if (lower_type == "prohibited_content") {
+        error.code = ErrorCode::CONTENT_BLOCKED;
+        return;
+    }
+    const auto lower_detail = to_lower_ascii(error.detail);
+    if (lower_detail.contains("prohibited_content") || lower_detail.contains("input blocked") || lower_detail.contains("violates google")) {
+        error.code = ErrorCode::CONTENT_BLOCKED;
+    }
+}
 
 const Json *field(const Json &value, std::string_view key) {
     if (!value.is_object()) return nullptr;
@@ -69,8 +134,9 @@ std::string request_url(const ClientOptions &options) {
 
 Result<std::string> encode_request(const provider::DecisionRequest &request, const ClientOptions &options) {
     if (options.model.empty()) return lighter::outcome_error(Error::config("decision model is required"));
-    if (request.input.empty()) return lighter::outcome_error(Error::protocol("decision request has no input"));
-    if (request.questions.empty()) return lighter::outcome_error(Error::protocol("decision request has no questions"));
+    if (request.input.empty()) return lighter::outcome_error(Error::protocol("decision request has no input", ErrorCode::INVALID_REQUEST));
+    if (request.questions.empty())
+        return lighter::outcome_error(Error::protocol("decision request has no questions", ErrorCode::INVALID_REQUEST));
 
     const bool systemone = options.provider == "opencode";
     const std::string input_key = systemone ? "state" : "input";
@@ -80,7 +146,8 @@ Result<std::string> encode_request(const provider::DecisionRequest &request, con
 
     if (request.input.size() == 1 && std::holds_alternative<provider::DecisionTextPart>(request.input.front())) {
         const auto &part = std::get<provider::DecisionTextPart>(request.input.front());
-        if (part.text.empty()) return lighter::outcome_error(Error::protocol("decision request text input is empty"));
+        if (part.text.empty())
+            return lighter::outcome_error(Error::protocol("decision request text input is empty", ErrorCode::INVALID_REQUEST));
         body[input_key] = part.text;
     } else {
         Array parts;
@@ -98,22 +165,33 @@ Result<std::string> encode_request(const provider::DecisionRequest &request, con
                 }
             }
         }
-        if (parts.empty()) return lighter::outcome_error(Error::protocol("decision request has no non-empty input parts"));
+        if (parts.empty())
+            return lighter::outcome_error(Error::protocol("decision request has no non-empty input parts", ErrorCode::INVALID_REQUEST));
         body[input_key] = std::move(parts);
     }
 
     Object questions;
     for (const auto &[id, spec] : request.questions) {
-        if (id.empty() || spec.instructions.empty())
-            return lighter::outcome_error(Error::protocol("decision question id and instructions must be non-empty"));
+        if (id.empty() || spec.instructions.empty()) {
+            return lighter::outcome_error(
+                Error::protocol("decision question id and instructions must be non-empty", ErrorCode::INVALID_REQUEST));
+        }
         Object q{{"instructions", spec.instructions}};
         if (spec.kind == provider::DecisionQuestionKind::NOUL) {
             q["type"] = "noul";
         } else {
-            if (spec.criteria.empty()) return lighter::outcome_error(Error::protocol("choice decision question requires criteria"));
+            if (spec.criteria.empty()) {
+                return lighter::outcome_error(Error::protocol("choice decision question requires criteria", ErrorCode::INVALID_REQUEST));
+            }
             q["type"] = "choice";
             Object criteria;
-            for (const auto &[opt, desc] : spec.criteria) criteria[opt] = desc;
+            for (const auto &[opt, desc] : spec.criteria) {
+                if (opt.empty()) {
+                    return lighter::outcome_error(
+                        Error::protocol("choice decision option key must be non-empty", ErrorCode::INVALID_REQUEST));
+                }
+                criteria[opt] = desc;
+            }
             q["criteria"] = std::move(criteria);
         }
         questions[id] = std::move(q);
@@ -121,7 +199,7 @@ Result<std::string> encode_request(const provider::DecisionRequest &request, con
     body["questions"] = std::move(questions);
 
     auto encoded = glz::write_json(body);
-    if (!encoded) return lighter::outcome_error(Error::protocol("cannot encode Gemini Decisions request"));
+    if (!encoded) return lighter::outcome_error(Error::protocol("cannot encode Gemini Decisions request", ErrorCode::INVALID_REQUEST));
     return *std::move(encoded);
 }
 
@@ -136,12 +214,15 @@ Error decode_status_error(int status, std::string_view body, std::string request
         if (type.empty()) type = text(*error_object, "code");
         if (auto message = text(*error_object, "message"); !message.empty()) detail = std::move(message);
         if (status == 0) {
-            if (const auto *code = field(*error_object, "code"); code && code->is_number()) status = static_cast<int>(code->get_number());
+            if (const auto parsed_code = safe_http_code(field(*error_object, "code"))) status = *parsed_code;
         }
+    } else if (auto snippet = body_snippet(body); !snippet.empty()) {
+        detail = std::move(snippet);
     }
     auto error = Error::http_status(status, std::move(type), std::move(detail), std::move(request_id), retry_after);
     if (error_object) provider::detail::apply_google_error_details(*error_object, error);
     provider::detail::classify_quota_error(error);
+    classify_content_blocked(error);
     return error;
 }
 
@@ -153,16 +234,17 @@ Result<provider::DecisionResult> decode_response(std::string_view body, const pr
     provider::DecisionResult out{.model = std::string(model)};
     if (auto returned_model = text(*value, "model"); !returned_model.empty()) out.model = std::move(returned_model);
     if (const auto *usage = field(*value, "usage")) {
-        const auto count = [&](std::string_view key) -> u64 {
-            const auto *n = field(*usage, key);
-            return n && n->is_number() && n->get_number() >= 0 ? static_cast<u64>(n->get_number()) : 0;
-        };
+        const auto count = [&](std::string_view key) -> u64 { return safe_usage_count(field(*usage, key)); };
         out.usage.input_tokens = count("total_input_tokens");
         if (out.usage.input_tokens == 0) out.usage.input_tokens = count("input_tokens");
         out.usage.output_tokens = count("total_output_tokens");
         if (out.usage.output_tokens == 0) out.usage.output_tokens = count("output_tokens");
         out.usage.total_tokens = count("total_tokens");
-        if (out.usage.total_tokens == 0) out.usage.total_tokens = out.usage.input_tokens + out.usage.output_tokens;
+        if (out.usage.total_tokens == 0) {
+            const u64 max_u64 = std::numeric_limits<u64>::max();
+            out.usage.total_tokens =
+                out.usage.input_tokens > max_u64 - out.usage.output_tokens ? max_u64 : out.usage.input_tokens + out.usage.output_tokens;
+        }
     }
 
     const auto *answers = field(*value, "answers");
@@ -187,11 +269,20 @@ Result<provider::DecisionResult> decode_response(std::string_view body, const pr
                 return lighter::outcome_error(Error::protocol("unexpected answer type for choice question: " + id));
             parsed.choice = text(*raw, "choice");
             if (parsed.choice.empty()) return lighter::outcome_error(Error::protocol("missing choice value for question: " + id));
+            if (!spec.criteria.contains(parsed.choice)) {
+                return lighter::outcome_error(Error::protocol("unknown choice value for question " + id + ": " + parsed.choice));
+            }
             if (!valid_probability(field(*raw, "confidence"), parsed.confidence))
                 return lighter::outcome_error(Error::protocol("invalid choice confidence for question: " + id));
             parsed.probability = parsed.confidence;
-            if (const auto *probs = field(*raw, "probabilities"); probs && probs->is_object()) {
+            if (const auto *probs = field(*raw, "probabilities")) {
+                if (!probs->is_object()) {
+                    return lighter::outcome_error(Error::protocol("invalid probabilities field for choice question: " + id));
+                }
                 for (const auto &[opt, pval] : probs->get_object()) {
+                    if (!spec.criteria.contains(opt)) {
+                        return lighter::outcome_error(Error::protocol("unknown option in probabilities for question " + id + ": " + opt));
+                    }
                     double p = 0.0;
                     if (!valid_probability(&pval, p))
                         return lighter::outcome_error(Error::protocol("invalid option probability in choice question: " + id));

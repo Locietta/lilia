@@ -38,6 +38,10 @@ enum struct ErrorCode {
     /// history, invalid role sequence, unmatched tool outcome). Never the
     /// endpoint's fault.
     INVALID_REQUEST,
+    /// The provider blocked the request input due to content/safety policy.
+    /// Request-intrinsic: retrying or failing over to another key/endpoint
+    /// with the same payload will not succeed.
+    CONTENT_BLOCKED,
 };
 
 struct Error {
@@ -62,7 +66,7 @@ struct Error {
     /// True if the failure is transient and the request may be re-sent verbatim.
     /// Callers must additionally ensure no output was already shown to the user.
     bool retryable() const noexcept {
-        if (code == ErrorCode::QUOTA_EXHAUSTED) return false;
+        if (code == ErrorCode::QUOTA_EXHAUSTED || code == ErrorCode::CONTENT_BLOCKED || code == ErrorCode::INVALID_REQUEST) return false;
         switch (kind) {
             case ErrorKind::HTTP: return true;
             case ErrorKind::HTTP_STATUS:

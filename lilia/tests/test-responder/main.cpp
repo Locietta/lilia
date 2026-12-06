@@ -4714,7 +4714,7 @@ Task<> test_ambient_image_skip() {
     co_await h.responder->run_turn(k_chat);
     require(h.model->requests.empty() && dec_state->requests.size() == 1 && dec_state->requests.front().questions.contains("img_skip_1"),
             "ambient art drop piggybacks img_skip_1 and stays silent without waking chat model");
-    require(h.responder->picture_cache.ambient_of(sha_art) == true, "ambient verdict cached by sha1");
+    require(h.responder->chats[k_chat].ambient_of(1, sha_art) == true, "ambient verdict cached per chat and row");
 
     // 2. Subsequent unrelated text turn wakes chat model, omits row 1's ambient image, and freezes it into omitted_media.
     dec_state->answer = [&](const provider::DecisionRequest &) { return gate_result(0.85, "group", 0.10); };
@@ -4965,6 +4965,439 @@ Task<> test_phase1_gate_optimizations() {
     std::filesystem::remove_all(dir, ec);
 }
 
+Task<> test_decision_blocked_and_scoped_ambient() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("lilia-test-blocked-scoped-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir / "media");
+    const auto png_blk =
+        *net::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==");
+    const auto png_blk_gate =
+        *net::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=");
+    const auto png_multi_a =
+        *net::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mP8z8AAAAMBAQAY3Y2wAAAAAElFTkSuQmCC");
+    const auto png_multi_b =
+        *net::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==");
+    const auto sha_blk = net::sha1_hex(png_blk);
+    const auto sha_blk_gate = net::sha1_hex(png_blk_gate);
+    const auto sha_multi_a = net::sha1_hex(png_multi_a);
+    const auto sha_multi_b = net::sha1_hex(png_multi_b);
+    std::ofstream(dir / "media" / "blk.png", std::ios::binary) << png_blk;
+    std::ofstream(dir / "media" / "blk_gate.png", std::ios::binary) << png_blk_gate;
+    std::ofstream(dir / "media" / "multi_a.png", std::ios::binary) << png_multi_a;
+    std::ofstream(dir / "media" / "multi_b.png", std::ios::binary) << png_multi_b;
+
+    constexpr i64 k_group_b = 666;
+    const store::ChatKey k_chat_b{.type = "group", .id = k_group_b};
+    h.config.chat.groups = {k_group, k_group_b};
+    h.config.data_dir = dir.string();
+    h.config.decision.enabled = true;
+    h.config.decision.speaking_gate = true;
+    h.config.decision.gate_images = true;
+    h.config.decision.image_resolution = true;
+    h.config.decision.image_skip = true;
+    h.config.decision.image_skip_threshold = 0.80;
+    h.config.decision.gate_bypass_window_seconds = 0;
+
+    auto dec_state = std::make_shared<test::FakeDecisionClient::State>();
+    h.responder->decision = test::fake_decision_client(dec_state);
+    h.model->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        return std::vector{test::tool_call("stay_silent", R"({"reason":"ok"})")};
+    };
+
+    const auto count_decision_images = [](const provider::DecisionRequest &req) {
+        usize n = 0;
+        for (const auto &part : req.input)
+            if (std::holds_alternative<provider::DecisionImagePart>(part)) ++n;
+        return n;
+    };
+    const auto count_history_images = [](const provider::History &history) {
+        usize n = 0;
+        for (const auto &item : history)
+            for (const auto &part : item.parts)
+                if (std::holds_alternative<provider::ImagePart>(part)) ++n;
+        return n;
+    };
+
+    // 1. Single-image 400 prohibited_content in classify_one_image negative-caches sha1 and records resolution="high",
+    //    so a subsequent turn with the same image skips re-submitting it to decision (and omits it from speaking_gate).
+    dec_state->answer = nullptr;
+    dec_state->failure = Error::http_status(400, "prohibited_content", "Input blocked by policy", "");
+    dec_state->failure.code = ErrorCode::CONTENT_BLOCKED;
+    std::ignore = h.say(1, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 看图 [图片]")});
+    require(
+        h.store.add_media({.chat = k_chat, .message_id = 1, .kind = "image", .status = "stored", .sha1 = sha_blk, .path = "media/blk.png"})
+            .has_value(),
+        "add blocked image 1");
+    co_await h.responder->run_turn(k_chat);
+    require(dec_state->requests.size() == 1 && h.responder->picture_cache.is_decision_blocked(sha_blk) &&
+                h.responder->picture_cache.resolution_of(sha_blk) == "high",
+            "400 prohibited_content in classify_one_image negative-caches sha1 and fails open to high resolution");
+
+    // Re-sending the same blocked sha1 in an unaddressed turn: speaking_gate runs text-only (0 images attached) and does not re-classify.
+    dec_state->answer = [](const provider::DecisionRequest &) { return gate_result(0.85, "group", 0.05); };
+    std::ignore = h.say(2, 20002, "小红", {onebot::text_segment("[图片]")});
+    require(
+        h.store.add_media({.chat = k_chat, .message_id = 2, .kind = "image", .status = "stored", .sha1 = sha_blk, .path = "media/blk.png"})
+            .has_value(),
+        "add blocked image 2");
+    co_await h.responder->run_turn(k_chat);
+    require(dec_state->requests.size() == 2 && count_decision_images(dec_state->requests.back()) == 0,
+            "decision_blocked image is omitted from subsequent speaking_gate and never re-classified");
+
+    // 2. Single-image speaking_gate 400 prohibited_content negative-caches that single sha1;
+    //    multi-image speaking_gate 400 prohibited_content does NOT mark all images blocked.
+    dec_state->answer = nullptr;
+    dec_state->failure = Error::http_status(400, "invalid_request_error", "Input blocked", "");
+    dec_state->failure.code = ErrorCode::CONTENT_BLOCKED;
+    std::ignore = h.say(3, 20001, "小明", {onebot::text_segment("看这个 [图片]")});
+    require(
+        h.store
+            .add_media(
+                {.chat = k_chat, .message_id = 3, .kind = "image", .status = "stored", .sha1 = sha_blk_gate, .path = "media/blk_gate.png"})
+            .has_value(),
+        "add single gate blocked image");
+    co_await h.responder->run_turn(k_chat);
+    require(h.responder->picture_cache.is_decision_blocked(sha_blk_gate) &&
+                h.responder->picture_cache.resolution_of(sha_blk_gate) == "high",
+            "single-image speaking_gate content block negative-caches that image");
+
+    // Multi-image speaking_gate content block: neither image is blindly marked blocked by the gate failure itself
+    // (disable image_resolution so Round-0 classify_window_images doesn't individually probe them right after).
+    h.config.decision.image_resolution = false;
+    h.config.decision.image_skip = false;
+    std::ignore = h.say(4, 20001, "小明", {onebot::text_segment("两张图 [图片][图片]")});
+    require(
+        h.store
+            .add_media(
+                {.chat = k_chat, .message_id = 4, .kind = "image", .status = "stored", .sha1 = sha_multi_a, .path = "media/multi_a.png"})
+            .has_value(),
+        "add multi image a");
+    require(h.store
+                .add_media({.chat = k_chat,
+                            .message_id = 4,
+                            .segment_index = 1,
+                            .kind = "image",
+                            .status = "stored",
+                            .sha1 = sha_multi_b,
+                            .path = "media/multi_b.png"})
+                .has_value(),
+            "add multi image b");
+    co_await h.responder->run_turn(k_chat);
+    require(!h.responder->picture_cache.is_decision_blocked(sha_multi_a) && !h.responder->picture_cache.is_decision_blocked(sha_multi_b),
+            "multi-image speaking_gate content block does not mark all images blocked");
+
+    // 3. Ambient image skip is scoped per chat and row:
+    //    sha_multi_a marked ambient on row 5 in group A does NOT silence/omit it in group B or on a later row in group A.
+    h.config.decision.image_skip = true;
+    const usize model_before_amb = h.model->requests.size();
+    dec_state->answer = [](const provider::DecisionRequest &req) {
+        auto out = gate_result(0.70, "group", 0.05);
+        if (req.questions.contains("img_skip_1"))
+            out.answers["img_skip_1"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.94, .confidence = 0.94};
+        return out;
+    };
+    std::ignore = h.say(5, 20001, "小明", {onebot::text_segment("[图片]")});
+    require(
+        h.store
+            .add_media(
+                {.chat = k_chat, .message_id = 5, .kind = "image", .status = "stored", .sha1 = sha_multi_a, .path = "media/multi_a.png"})
+            .has_value(),
+        "add ambient image in chat A");
+    co_await h.responder->run_turn(k_chat);
+    require(h.model->requests.size() == model_before_amb && h.responder->chats[k_chat].ambient_of(5, sha_multi_a) == true,
+            "row 5 in chat A is marked ambient and stays silent");
+
+    // Same sha_multi_a dropped in chat B: decision says NOT ambient -> chat B wakes and renders the image!
+    dec_state->answer = [](const provider::DecisionRequest &req) {
+        require(req.questions.contains("img_skip_1"), "chat B still evaluates img_skip_1 independently for same sha1");
+        auto out = gate_result(0.85, "group", 0.05);
+        out.answers["img_skip_1"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.10, .confidence = 0.90};
+        return out;
+    };
+    h.clock += 5;
+    std::ignore = h.responder->ingest({
+        .time = h.clock,
+        .self_id = k_self,
+        .message_type = "group",
+        .message_id = 101,
+        .user_id = 20001,
+        .group_id = k_group_b,
+        .group_name = "测试群B",
+        .sender = {.user_id = 20001, .nickname = "小明"},
+        .message = {onebot::text_segment("[图片]")},
+    });
+    require(h.store
+                .add_media({.chat = k_chat_b,
+                            .message_id = 101,
+                            .kind = "image",
+                            .status = "stored",
+                            .sha1 = sha_multi_a,
+                            .path = "media/multi_a.png"})
+                .has_value(),
+            "add same sha1 in chat B");
+    co_await h.responder->run_turn(k_chat_b);
+    require(h.model->requests.size() == model_before_amb + 1 && count_history_images(h.model->requests.back()) == 1,
+            "same sha1 marked ambient in chat A is NOT falsely silenced or omitted in chat B");
+
+    // Same sha_multi_a dropped on a later row (row 6) in chat A when on-topic (decision says non-ambient) -> wakes and shows row 6's image!
+    const usize model_before_row6 = h.model->requests.size();
+    std::ignore = h.say(6, 20002, "小红", {onebot::text_segment("[图片]")});
+    require(
+        h.store
+            .add_media(
+                {.chat = k_chat, .message_id = 6, .kind = "image", .status = "stored", .sha1 = sha_multi_a, .path = "media/multi_a.png"})
+            .has_value(),
+        "add same sha1 on later row 6 in chat A");
+    co_await h.responder->run_turn(k_chat);
+    const i64 row6_id = (*h.store.message(k_chat, 6))->row_id;
+    require(h.model->requests.size() == model_before_row6 + 1 && h.responder->chats[k_chat].ambient_of(row6_id, sha_multi_a) == false &&
+                h.responder->chats[k_chat].frozen_rows.at(5).omitted_media.size() == 1 &&
+                h.responder->chats[k_chat].frozen_rows.at(row6_id).media.size() == 1,
+            "same sha1 on a later row in chat A is evaluated independently while earlier row 5 stays omitted");
+
+    // 4. gate_images == false && image_skip == true still filters pure-ambient-image drops silently.
+    h.config.decision.gate_images = false;
+    h.config.decision.image_skip = true;
+    const usize model_before_no_gate_img = h.model->requests.size();
+    const usize dec_before_no_gate_img = dec_state->requests.size();
+    dec_state->answer = [](const provider::DecisionRequest &req) {
+        if (req.questions.contains("should_engage")) {
+            return gate_result(0.75, "group", 0.05);
+        }
+        provider::DecisionResult out;
+        if (req.questions.contains("skip_ambient_image")) {
+            out.answers["skip_ambient_image"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.95, .confidence = 0.95};
+        }
+        return out;
+    };
+    std::ignore = h.say(7, 20001, "小明", {onebot::text_segment("[图片]")});
+    require(
+        h.store
+            .add_media(
+                {.chat = k_chat, .message_id = 7, .kind = "image", .status = "stored", .sha1 = sha_multi_b, .path = "media/multi_b.png"})
+            .has_value(),
+        "add ambient image with gate_images=false");
+    co_await h.responder->run_turn(k_chat);
+    const i64 row7_id = (*h.store.message(k_chat, 7))->row_id;
+    require(h.model->requests.size() == model_before_no_gate_img && dec_state->requests.size() == dec_before_no_gate_img + 2 &&
+                h.responder->chats[k_chat].ambient_of(row7_id, sha_multi_b) == true,
+            "gate_images=false && image_skip=true still runs ambient image filter and drops turn silently");
+
+    co_await tasks.join();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+Task<> test_gate_fast_actions_freshness_and_stickers_cooldown() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("lilia-test-fa-fresh-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir / "stickers");
+    const auto png_bytes =
+        *net::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nVQAAAAASUVORK5CYII=");
+    {
+        std::ofstream f(dir / "stickers/1.png", std::ios::binary);
+        f.write(png_bytes.data(), static_cast<std::streamsize>(png_bytes.size()));
+    }
+
+    h.config.data_dir = dir.string();
+    h.config.decision.enabled = true;
+    h.config.decision.speaking_gate = true;
+    h.config.decision.gate_fast_actions = true;
+    h.config.decision.tail_gating = true;
+    h.config.decision.gate_bypass_window_seconds = 0;
+    h.config.stickers.enabled = true;
+    h.config.stickers.cooldown_seconds = 120;
+    h.config.memory.enabled = true;
+
+    sticker::Collector collector(h.config.stickers, dir, h.store, [&](Task<> task) { tasks.spawn(std::move(task)); });
+    h.responder->stickers = &collector;
+    const i64 sticker_id =
+        *h.store.add_sticker({.sha1 = "sha_cd", .path = "stickers/1.png", .media_type = "image/png", .first_seen = h.clock});
+    require(h.store.describe_sticker(sticker_id, "笑哭猫猫", "好笑", "registered").has_value(), "describe sticker");
+
+    retrieval::Retriever retriever(h.config.memory, h.store);
+    retriever.backend = [](std::vector<std::string> inputs, std::string) -> Task<Result<std::vector<retrieval::Vector>>> {
+        co_return std::vector<retrieval::Vector>(inputs.size(), retrieval::Vector{1.0f, 0.0f});
+    };
+    memory::Memory memory(h.config.memory, "莉莉娅", 480, h.store, retriever);
+    memory.now = [&h] { return h.clock; };
+    h.responder->memory = &memory;
+    h.responder->spawn = [](Task<>) {};
+
+    auto dec_state = std::make_shared<test::FakeDecisionClient::State>();
+    h.responder->decision = test::fake_decision_client(dec_state);
+    h.model->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        return std::vector{test::tool_call("stay_silent", R"({"reason":"ok"})")};
+    };
+
+    // 1. speaking_gate omits need_stickers when stickers are in cooldown, and logs fa= in planner_turns.reason when SILENT.
+    h.responder->chats[k_chat].last_sticker = h.clock;
+    dec_state->answer = [](const provider::DecisionRequest &req) {
+        require(!req.questions.contains("need_stickers"), "speaking_gate omits need_stickers while stickers are in cooldown");
+        auto out = gate_result(0.10, "others", 0.02);
+        out.answers["fast_action"] = {.kind = provider::DecisionQuestionKind::CHOICE,
+                                      .probability = 0.80,
+                                      .confidence = 0.80,
+                                      .choice = "silent",
+                                      .probabilities = {{"reply", 0.05}, {"react_only", 0.15}, {"silent", 0.80}}};
+        return out;
+    };
+    std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("随便聊聊")});
+    co_await h.responder->run_turn(k_chat);
+    const auto turns1 = h.store.planner_turns(k_chat, 0);
+    require(turns1 && !turns1->empty() && turns1->back().tool == "gate_silent" && turns1->back().reason.contains("fa=silent(0.150)"),
+            "gate_silent records fa= observability field in planner_turns.reason");
+
+    // Also omitted when stickers collector is unavailable even after cooldown expires.
+    h.clock += 300;
+    h.responder->stickers = nullptr;
+    dec_state->answer = [](const provider::DecisionRequest &req) {
+        require(!req.questions.contains("need_stickers"), "speaking_gate omits need_stickers when stickers are unavailable");
+        return gate_result(0.10, "others", 0.02);
+    };
+    std::ignore = h.say(2, 20002, "小红", {onebot::text_segment("再来一条")});
+    co_await h.responder->run_turn(k_chat);
+
+    // 2. GateAction::REPEAT aborts when a newer human message arrives while gate is in flight;
+    //    does NOT send the stale repeat and wakes the chat model with the fresh @lilia message!
+    const usize sent_before_stale_repeat = h.sent.size();
+    const usize model_before_stale_repeat = h.model->requests.size();
+    bool injected_during_repeat = false;
+    dec_state->answer = [&](const provider::DecisionRequest &req) {
+        if (!injected_during_repeat && req.questions.contains("should_repeat")) {
+            injected_during_repeat = true;
+            std::ignore = h.say(5, 20003, "小刚", {onebot::at_segment(k_self), onebot::text_segment(" 别复读了帮我看下报错")});
+        }
+        auto out = gate_result(0.80, "group", 0.05);
+        out.answers["should_repeat"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.95, .confidence = 0.95};
+        return out;
+    };
+    std::ignore = h.say(3, 20001, "小明", {onebot::text_segment("666")});
+    std::ignore = h.say(4, 20002, "小红", {onebot::text_segment("666")});
+    co_await h.responder->run_turn(k_chat);
+    require(h.sent.size() == sent_before_stale_repeat && h.model->requests.size() == model_before_stale_repeat + 1 &&
+                text_of(h.model->requests.back().back()).contains("别复读了帮我看下报错"),
+            "stale GateAction::REPEAT aborts on newer in-flight human message and falls through to chat model with fresh log");
+    const auto turns2 = h.store.planner_turns(k_chat, 0);
+    require(turns2 && std::ranges::none_of(*turns2, [](const auto &t) { return t.tool == "gate_repeat"; }),
+            "aborted stale repeat does not record gate_repeat");
+
+    // 3. GateAction::REACT aborts when a newer human message arrives while gate is in flight.
+    const usize model_before_stale_react = h.model->requests.size();
+    bool injected_during_react = false;
+    dec_state->answer = [&](const provider::DecisionRequest &req) {
+        if (!injected_during_react && req.questions.contains("fast_action")) {
+            injected_during_react = true;
+            std::ignore = h.say(7, 20002, "小红", {onebot::text_segment("刚说完又来一条新消息")});
+        }
+        auto out = gate_result(0.75, "group", 0.05);
+        out.answers["fast_action"] = {.kind = provider::DecisionQuestionKind::CHOICE,
+                                      .probability = 0.90,
+                                      .confidence = 0.90,
+                                      .choice = "react_only",
+                                      .probabilities = {{"reply", 0.05}, {"react_only", 0.90}, {"silent", 0.05}}};
+        out.answers["react_emoji"] = {.kind = provider::DecisionQuestionKind::CHOICE, .probability = 0.85, .choice = "👍"};
+        return out;
+    };
+    std::ignore = h.say(6, 20001, "小明", {onebot::text_segment("太强了")});
+    co_await h.responder->run_turn(k_chat);
+    require(h.model->requests.size() == model_before_stale_react + 1 &&
+                text_of(h.model->requests.back().back()).contains("刚说完又来一条新消息"),
+            "stale GateAction::REACT aborts on newer in-flight human message and falls through to chat model");
+    const auto turns3 = h.store.planner_turns(k_chat, 0);
+    require(turns3 && std::ranges::none_of(*turns3, [](const auto &t) { return t.tool == "gate_react"; }),
+            "aborted stale react does not record gate_react");
+
+    co_await tasks.join();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+Task<> test_sync_window_images_quoted_omitted() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+    Harness h(tasks);
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("lilia-test-sync-quoted-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir / "media");
+    const auto png = *net::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nVQAAAAASUVORK5CYII=");
+    const auto sha1 = net::sha1_hex(png);
+    std::ofstream(dir / "media" / "p.png", std::ios::binary) << png;
+
+    h.config.data_dir = dir.string();
+    h.config.chat.context_messages = 6;
+    h.config.chat.context_images = 2; // 2x = 4; 1.3x messages = 7.8 -> 8 messages
+    h.config.decision.enabled = true;
+    h.config.decision.speaking_gate = true;
+    h.config.decision.gate_images = true;
+    h.config.decision.image_skip = true;
+    h.config.decision.image_skip_threshold = 0.80;
+
+    auto dec_state = std::make_shared<test::FakeDecisionClient::State>();
+    h.responder->decision = test::fake_decision_client(dec_state);
+    h.model->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+        return std::vector{test::tool_call("stay_silent", R"({"reason":"ok"})")};
+    };
+
+    const auto count_images = [](const provider::History &history) -> usize {
+        usize n = 0;
+        for (const auto &item : history)
+            for (const auto &part : item.parts)
+                if (std::holds_alternative<provider::ImagePart>(part)) ++n;
+        return n;
+    };
+
+    // Turn 1: Row 1 is an ambient art drop (omitted & frozen into omitted_media), plus rows 2 & 3 carry 2 normal images.
+    dec_state->answer = [](const provider::DecisionRequest &req) {
+        auto out = gate_result(0.85, "group", 0.05);
+        if (req.questions.contains("img_skip_1"))
+            out.answers["img_skip_1"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.95, .confidence = 0.95};
+        return out;
+    };
+    std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("[图片]")});
+    require(h.store.add_media({.chat = k_chat, .message_id = 1, .kind = "image", .status = "stored", .sha1 = sha1, .path = "media/p.png"})
+                .has_value(),
+            "add ambient row 1");
+    co_await h.responder->run_turn(k_chat); // drops silently, caches row 1 ambient=true
+
+    std::ignore = h.say(2, 20002, "小红", {onebot::at_segment(k_self), onebot::text_segment(" 图2 [图片]")});
+    require(h.store.add_media({.chat = k_chat, .message_id = 2, .kind = "image", .status = "stored", .sha1 = sha1, .path = "media/p.png"})
+                .has_value(),
+            "add normal row 2");
+    std::ignore = h.say(3, 20002, "小红", {onebot::text_segment("图3 [图片]")});
+    require(h.store.add_media({.chat = k_chat, .message_id = 3, .kind = "image", .status = "stored", .sha1 = sha1, .path = "media/p.png"})
+                .has_value(),
+            "add normal row 3");
+    co_await h.responder->run_turn(k_chat);
+    const i64 anchor1 = *h.responder->chats[k_chat].log_anchor;
+    require(h.responder->chats[k_chat].frozen_rows.at(1).omitted_media.size() == 1 && count_images(h.model->requests.back()) == 2,
+            "row 1 is frozen with 1 omitted_media and initial turn shows 2 images");
+
+    // Turn 2 (called == true so speaking_gate does NOT run!):
+    // Add 3 plain texts (rows 4,5,6), 2 normal images (rows 7,8 -> 2+2 = 4 images <= 2x),
+    // and row 9 quoting row 1 with @lilia (9 messages >= 1.3x of 6, and row 9's quoted omitted image tips shown images to 5 > 4!).
+    // sync_window_images MUST populate edges first and count row 9's quoted omitted image so log_anchor slides cleanly!
+    for (i64 id = 4; id <= 6; ++id) std::ignore = h.say(id, 20001, "小明", {onebot::text_segment(std::format("文字{}", id))});
+    for (i64 id = 7; id <= 8; ++id) {
+        std::ignore = h.say(id, 20001, "小明", {onebot::text_segment(std::format("图{} [图片]", id))});
+        require(
+            h.store.add_media({.chat = k_chat, .message_id = id, .kind = "image", .status = "stored", .sha1 = sha1, .path = "media/p.png"})
+                .has_value(),
+            "add normal image");
+    }
+    std::ignore = h.say(9, 20002, "小红", {onebot::reply_segment(1), onebot::at_segment(k_self), onebot::text_segment(" 这张是谁画的")});
+    co_await h.responder->run_turn(k_chat);
+    require(*h.responder->chats[k_chat].log_anchor > anchor1 && count_images(h.model->requests.back()) == 2,
+            "sync_window_images counts quoted omitted media on called path and slides log_anchor + image_anchor_row in sync");
+
+    co_await tasks.join();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -5036,7 +5469,10 @@ int main() {
                            &test_sticker_cache_and_invalidation,
                            &test_adaptive_image_resolution,
                            &test_ambient_image_skip,
-                           &test_phase1_gate_optimizations}) {
+                           &test_phase1_gate_optimizations,
+                           &test_decision_blocked_and_scoped_ambient,
+                           &test_gate_fast_actions_freshness_and_stickers_cooldown,
+                           &test_sync_window_images_quoted_omitted}) {
             lighter::EventLoop loop;
             auto task = test();
             loop.schedule(task);

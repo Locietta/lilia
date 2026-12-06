@@ -458,6 +458,17 @@ Result<void> Store::set_jargon_scope(i64 id, std::string_view scope) {
     return {};
 }
 
+Result<bool> Store::set_jargon_scope_if_unset(i64 id, std::string_view scope) {
+    auto statement = database.prepare("UPDATE jargon SET scope = ?2 WHERE id = ?1 AND created_by != 'MANUAL' AND scope = ''");
+    if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
+    statement->bind(1, id);
+    statement->bind(2, scope);
+    if (auto ran = statement->run(); ran.has_error()) return lighter::outcome_error(std::move(ran).error());
+    const bool updated = database.changes() > 0;
+    if (updated) ++jargon_version;
+    return updated;
+}
+
 Result<void> Store::set_jargon_manual(std::string_view content, std::string_view meaning, i64 now) {
     auto statement =
         database.prepare("INSERT INTO jargon (content, meaning, is_jargon, complete, created_by, first_seen, last_seen, scope) "

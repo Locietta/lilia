@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <format>
+#include <unordered_map>
 #include <utility>
 
 #include <glaze/json.hpp>
@@ -112,6 +113,21 @@ provider::DecisionQuestion inline_jargon_question(std::string_view jargon_terms)
     };
 }
 
+void strip_trailing_line_endings(std::string &line) {
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+}
+
+double to_lilia_upper_bound(const provider::DecisionAnswer &answer) {
+    if (!answer.probabilities.empty()) {
+        if (const auto it = answer.probabilities.find("to_lilia"); it != answer.probabilities.end()) return it->second;
+        double known_mass = 0.0;
+        for (const auto &[_, prob] : answer.probabilities) known_mass += prob;
+        return std::clamp(1.0 - known_mass, 0.0, 1.0);
+    }
+    if (answer.choice == "to_lilia") return answer.confidence;
+    return std::clamp(1.0 - answer.confidence, 0.0, 1.0);
+}
+
 } // namespace
 
 bool decision_supported_image(std::string_view media_type) {
@@ -187,6 +203,7 @@ provider::DecisionRequest build_speaking_gate_request(const ChatInfo &info, cons
                                                       bool include_resolution, const std::set<i64> *skip_eligible_rows,
                                                       const GateOptions &options) {
     if (image_slots) image_slots->clear();
+    if (options.attached_sha1s) options.attached_sha1s->clear();
     provider::DecisionRequest request;
     const std::string name = sanitize_untrusted_text(info.name, 100);
     const std::string group = sanitize_untrusted_text(info.chat_name, 120);
@@ -205,6 +222,8 @@ provider::DecisionRequest build_speaking_gate_request(const ChatInfo &info, cons
     const usize start = rows.size() > k_gate_context_lines ? rows.size() - k_gate_context_lines : 0;
     std::string text_chunk;
     usize attached_images = 0;
+    std::set<std::string> seen_sha1;
+    std::unordered_map<std::string, usize> sha1_slot_index;
 
     const auto flush_text = [&] {
         if (!text_chunk.empty()) {
@@ -221,19 +240,45 @@ provider::DecisionRequest build_speaking_gate_request(const ChatInfo &info, cons
                 for (usize p = 0; p < pic->second.parts.size() && attached_images < k_gate_max_images; ++p) {
                     const auto &part = pic->second.parts[p];
                     if (!decision_supported_image(part.media_type) || part.data.empty()) continue;
+                    const std::string sha1 = p < pic->second.sha1s.size() ? pic->second.sha1s[p] : std::string();
+                    if (!sha1.empty() && options.picture_cache && options.picture_cache->is_decision_blocked(sha1)) continue;
                     const bool animated = p < pic->second.notes.size() && !pic->second.notes[p].empty();
-                    const bool want_res = image_slots && !animated && include_resolution;
-                    const bool want_skip = image_slots && !animated && skip_eligible_rows && skip_eligible_rows->contains(row.row_id);
+                    const bool has_cached_skip =
+                        !sha1.empty() && options.ambient_by_row && options.ambient_by_row->contains({row.row_id, sha1});
+                    const bool want_skip =
+                        image_slots && !animated && skip_eligible_rows && skip_eligible_rows->contains(row.row_id) && !has_cached_skip;
+                    if (!sha1.empty() && !seen_sha1.insert(sha1).second) {
+                        if (want_skip) {
+                            if (const auto slot_it = sha1_slot_index.find(sha1); slot_it != sha1_slot_index.end()) {
+                                auto &slot = (*image_slots)[slot_it->second];
+                                if (slot.skip_question_id.empty()) {
+                                    const usize slot_num = slot_it->second + 1;
+                                    slot.skip_question_id = std::format("img_skip_{}", slot_num);
+                                    request.questions.emplace(slot.skip_question_id,
+                                                              provider::DecisionQuestion{
+                                                                  .kind = provider::DecisionQuestionKind::NOUL,
+                                                                  .instructions = std::format("针对上面编号 img_{}（#{}）的图片，{}",
+                                                                                              slot_num, row.row_id, k_image_skip_rubric),
+                                                              });
+                                }
+                                if (slot.row_id != row.row_id && !std::ranges::contains(slot.skip_row_ids, row.row_id)) {
+                                    slot.skip_row_ids.push_back(row.row_id);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    const bool has_cached_res =
+                        !sha1.empty() && options.picture_cache && options.picture_cache->resolution_of(sha1).has_value();
+                    const bool want_res = image_slots && !animated && include_resolution && !has_cached_res;
                     if (want_res || want_skip) {
                         const usize slot_num = image_slots->size() + 1;
                         std::string res_qid = want_res ? std::format("img_res_{}", slot_num) : std::string();
                         std::string skip_qid = want_skip ? std::format("img_skip_{}", slot_num) : std::string();
                         text_chunk += std::format("#{} 的图片（编号 img_{}）：\n", row.row_id, slot_num);
-                        image_slots->push_back({.row_id = row.row_id,
-                                                .part_index = p,
-                                                .sha1 = p < pic->second.sha1s.size() ? pic->second.sha1s[p] : std::string(),
-                                                .question_id = res_qid,
-                                                .skip_question_id = skip_qid});
+                        if (!sha1.empty()) sha1_slot_index.emplace(sha1, image_slots->size());
+                        image_slots->push_back(
+                            {.row_id = row.row_id, .part_index = p, .sha1 = sha1, .question_id = res_qid, .skip_question_id = skip_qid});
                         if (want_res) {
                             request.questions.emplace(std::move(res_qid),
                                                       provider::DecisionQuestion{
@@ -256,12 +301,14 @@ provider::DecisionRequest build_speaking_gate_request(const ChatInfo &info, cons
                     if (animated) text_chunk += sanitize_untrusted_text(pic->second.notes[p], 200) + "\n";
                     flush_text();
                     request.input.push_back(provider::DecisionImagePart{.media_type = part.media_type, .data = part.data});
+                    if (options.attached_sha1s) options.attached_sha1s->push_back(sha1);
                     ++attached_images;
                 }
             }
         }
         const LineEdges *line_edge = i < edges.size() ? &edges[i] : nullptr;
         std::string line = session_line(row, utc_offset_minutes, line_edge);
+        strip_trailing_line_endings(line);
         if (line.size() > 400) line = bounded_utf8(line, 400) + "…";
         text_chunk += line;
         if (is_new) text_chunk += " [NEW]";
@@ -358,7 +405,7 @@ provider::DecisionRequest build_speaking_gate_request(const ChatInfo &info, cons
     }
 
     if (options.tail_gating) {
-        request.questions.emplace("need_stickers", need_stickers_question(name));
+        if (options.tail_gating_stickers) request.questions.emplace("need_stickers", need_stickers_question(name));
         if (options.has_jargon_matches) {
             request.questions.emplace("inline_jargon", inline_jargon_question(options.jargon_terms));
         }
@@ -374,7 +421,7 @@ std::optional<GateVerdict> evaluate_speaking_gate(const provider::DecisionResult
     if (eng == result.answers.end() || addr == result.answers.end() || burst == result.answers.end()) return std::nullopt;
 
     const double p_engage = eng->second.probability;
-    const double p_to_lilia = addr->second.option_probability("to_lilia");
+    const double p_to_lilia = to_lilia_upper_bound(addr->second);
     const double p_burst = burst->second.probability;
     const std::string &addressee = addr->second.choice;
 
@@ -386,6 +433,19 @@ std::optional<GateVerdict> evaluate_speaking_gate(const provider::DecisionResult
         .addressee = addressee,
         .reason = std::format("engage={:.3f} to_her={:.3f} addr={} burst={:.3f}", p_engage, p_to_lilia, addressee, p_burst),
     };
+
+    const auto fa = result.answers.find("fast_action");
+    const auto em = result.answers.find("react_emoji");
+    const auto rep = result.answers.find("should_repeat");
+    if (config.gate_fast_actions) {
+        if (fa != result.answers.end()) {
+            const double p_react = fa->second.option_probability("react_only");
+            verdict.reason += std::format(" fa={}({:.3f})", fa->second.choice.empty() ? "?" : fa->second.choice, p_react);
+        }
+        if (rep != result.answers.end()) {
+            verdict.reason += std::format(" rep={:.3f}", rep->second.probability);
+        }
+    }
 
     if (const auto it = result.answers.find("need_stickers"); it != result.answers.end()) {
         verdict.need_stickers = it->second.probability >= config.tail_sticker_threshold;
@@ -411,19 +471,17 @@ std::optional<GateVerdict> evaluate_speaking_gate(const provider::DecisionResult
     }
 
     if (verdict.action == GateAction::PASS && config.gate_fast_actions && p_to_lilia < config.gate_to_her_guard) {
-        if (const auto rep = result.answers.find("should_repeat");
-            rep != result.answers.end() && rep->second.probability >= config.gate_repeat_threshold) {
+        if (rep != result.answers.end() && rep->second.probability >= config.gate_repeat_threshold) {
             verdict.action = GateAction::REPEAT;
             verdict.reason += std::format(" repeat={:.3f}", rep->second.probability);
             return verdict;
         }
-        const auto fa = result.answers.find("fast_action");
-        const auto em = result.answers.find("react_emoji");
         if (fa != result.answers.end() && em != result.answers.end() && fa->second.choice == "react_only" &&
             fa->second.option_probability("react_only") >= config.gate_react_threshold && !em->second.choice.empty()) {
+            const double p_react = fa->second.option_probability("react_only");
             verdict.action = GateAction::REACT;
             verdict.react_emoji = em->second.choice;
-            verdict.reason += std::format(" react={}({:.3f})", verdict.react_emoji, fa->second.option_probability("react_only"));
+            verdict.reason += std::format(" react={}({:.3f})", verdict.react_emoji, p_react);
             return verdict;
         }
     }
@@ -445,6 +503,7 @@ provider::DecisionRequest build_tail_gate_request(const ChatInfo &info, const st
         const bool is_new = first_new_row > 0 && row.row_id >= first_new_row && !row.from_self && !is_notice(row);
         const LineEdges *line_edge = i < edges.size() ? &edges[i] : nullptr;
         std::string line = session_line(row, utc_offset_minutes, line_edge);
+        strip_trailing_line_endings(line);
         if (line.size() > 300) line = bounded_utf8(line, 300) + "…";
         text += line;
         if (is_new) text += " [NEW]";

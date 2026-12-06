@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -168,6 +169,8 @@ struct Responder {
             std::vector<store::MediaRecord> omitted_media;
         };
         std::map<i64, FrozenRow> frozen_rows;
+        /// Context-dependent ambient-image skip verdicts scoped per `(row_id, sha1)` in this chat.
+        std::map<std::pair<i64, std::string>, bool> ambient_by_row;
         /// Whom each shown row is said to, by row; a row's never change.
         std::map<i64, LineEdges> edges;
         /// Cached display names/cards seen in this chat (for typo name
@@ -175,6 +178,15 @@ struct Responder {
         std::optional<std::unordered_set<std::string>> sender_names;
         /// Set when a message comes in; ends a model wait in a private chat.
         std::shared_ptr<lighter::Event> arrival = std::make_shared<lighter::Event>();
+
+        void remember_ambient(i64 row_id, const std::string &sha1, bool ambient);
+        std::optional<bool> ambient_of(i64 row_id, const std::string &sha1) const;
+        /// Counts inline images rendered for `row` in the current window, accounting
+        /// for frozen rows, unquoted ambient-image omission, and quoted omitted-media
+        /// re-attachment from earlier frozen rows.
+        usize count_row_images(const store::StoredMessage &row, const LineEdges *edge,
+                               const std::map<i64, std::vector<store::MediaRecord>> &unfrozen_media, const std::set<i64> &quoted_rows,
+                               bool check_ambient_skip) const;
     };
 
     /// The chat log a turn shows, oldest first: everything after the chat's

@@ -56,10 +56,21 @@ void PictureCache::remember_chat_failure(const std::filesystem::path &path) {
     chat_failures.insert_or_assign(key, inserted_at + std::chrono::minutes(1));
 }
 
+constexpr usize k_metadata_cache_cap = 512;
+
 void PictureCache::remember_resolution(const std::string &sha1, std::string resolution) {
     if (sha1.empty() || resolution.empty()) return;
-    if (resolution_by_sha1.size() >= 512 && !resolution_by_sha1.contains(sha1)) resolution_by_sha1.clear();
-    resolution_by_sha1.insert_or_assign(sha1, std::move(resolution));
+    if (const auto it = resolution_by_sha1.find(sha1); it != resolution_by_sha1.end()) {
+        it->second = std::move(resolution);
+        return;
+    }
+    while (resolution_by_sha1.size() >= k_metadata_cache_cap && !resolution_order.empty()) {
+        resolution_by_sha1.erase(resolution_order.front());
+        resolution_order.pop_front();
+    }
+    if (resolution_by_sha1.size() >= k_metadata_cache_cap) resolution_by_sha1.clear();
+    resolution_by_sha1.emplace(sha1, std::move(resolution));
+    resolution_order.push_back(sha1);
 }
 
 std::optional<std::string> PictureCache::resolution_of(const std::string &sha1) const {
@@ -67,16 +78,18 @@ std::optional<std::string> PictureCache::resolution_of(const std::string &sha1) 
     return std::nullopt;
 }
 
-void PictureCache::remember_ambient(const std::string &sha1, bool ambient) {
-    if (sha1.empty()) return;
-    if (ambient_by_sha1.size() >= 512 && !ambient_by_sha1.contains(sha1)) ambient_by_sha1.clear();
-    ambient_by_sha1.insert_or_assign(sha1, ambient);
+void PictureCache::mark_decision_blocked(const std::string &sha1) {
+    if (sha1.empty() || decision_blocked_by_sha1.contains(sha1)) return;
+    while (decision_blocked_by_sha1.size() >= k_metadata_cache_cap && !decision_blocked_order.empty()) {
+        decision_blocked_by_sha1.erase(decision_blocked_order.front());
+        decision_blocked_order.pop_front();
+    }
+    if (decision_blocked_by_sha1.size() >= k_metadata_cache_cap) decision_blocked_by_sha1.clear();
+    decision_blocked_by_sha1.insert(sha1);
+    decision_blocked_order.push_back(sha1);
 }
 
-std::optional<bool> PictureCache::ambient_of(const std::string &sha1) const {
-    if (const auto it = ambient_by_sha1.find(sha1); it != ambient_by_sha1.end()) return it->second;
-    return std::nullopt;
-}
+bool PictureCache::is_decision_blocked(const std::string &sha1) const { return !sha1.empty() && decision_blocked_by_sha1.contains(sha1); }
 
 bool is_shown_chat_media(const store::MediaRecord &record) {
     if (record.status != "stored" || record.sha1.empty()) return false;

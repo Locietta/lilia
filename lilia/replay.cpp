@@ -295,30 +295,89 @@ std::optional<provider::DecisionClient> make_decision(const Config &config,
                                                       std::shared_ptr<provider::FallbackBreaker::State> shared_breaker) {
     const auto &dec = config.decision;
     if (!dec.enabled) return std::nullopt;
-    const auto default_key = [&]() -> const std::string & { return !dec.api_key.empty() ? dec.api_key : config.model.api_key; };
-    const bool default_bearer = !dec.api_key.empty() ? dec.bearer : config.model.bearer;
-    const auto make_link = [&](const std::string &provider_kind, const std::string &base_url, const std::string &api_key, bool bearer,
-                               const std::string &model_name) -> provider::DecisionLink {
-        const std::string effective_url =
-            !base_url.empty() ? base_url : (provider_kind == "opencode" ? std::string(opencode::k_base_url) : dec.base_url);
-        const bool effective_bearer = provider_kind == "opencode" ? true : bearer;
-        const std::string label = provider_kind == "opencode" ? "opencode:" + model_name : model_name;
-        return {
-            .label = label,
-            .client = pro::make_proxy<provider::DecisionFacade, google_decision::Client>(google_decision::ClientOptions{
-                .auth = provider::api_key_auth(api_key, effective_bearer),
-                .provider = provider_kind,
-                .base_url = effective_url,
-                .model = model_name,
-            }),
-        };
+    constexpr std::string_view k_google_decision_base_url = "https://generativelanguage.googleapis.com";
+    const auto strip_slash = [](std::string_view url) {
+        while (url.ends_with('/')) url.remove_suffix(1);
+        return url;
     };
-    std::vector<provider::DecisionLink> links;
-    links.push_back(make_link(dec.provider, dec.base_url, default_key(), default_bearer, dec.model));
+    const auto is_google_default = [&](std::string_view url) { return strip_slash(url) == k_google_decision_base_url; };
+    const auto is_opencode_default = [&](std::string_view url) { return strip_slash(url) == strip_slash(opencode::k_base_url); };
+    const auto resolve_url = [&](std::string_view provider_kind, std::string_view raw_url, bool inherit_primary,
+                                 std::string_view primary_url) -> std::string {
+        if (provider_kind == "opencode") {
+            if (!raw_url.empty() && !is_google_default(raw_url)) return std::string(raw_url);
+            if (inherit_primary && !primary_url.empty() && !is_google_default(primary_url)) return std::string(primary_url);
+            return std::string(opencode::k_base_url);
+        }
+        if (!raw_url.empty() && !is_opencode_default(raw_url)) return std::string(raw_url);
+        if (inherit_primary && !primary_url.empty() && !is_opencode_default(primary_url)) return std::string(primary_url);
+        return std::string(k_google_decision_base_url);
+    };
+
+    const bool inherit_model_key = dec.api_key.empty() && config.model.provider == dec.provider;
+    const std::string primary_key = !dec.api_key.empty() ? dec.api_key : (inherit_model_key ? config.model.api_key : std::string());
+    const bool primary_bearer = !dec.api_key.empty() ? dec.bearer : (inherit_model_key ? config.model.bearer : false);
+    const std::string primary_url = resolve_url(dec.provider, dec.base_url, false, {});
+
+    struct DecisionLinkSpec {
+        std::string provider_kind;
+        std::string base_url;
+        std::string api_key;
+        bool bearer = false;
+        std::string model_name;
+    };
+    std::vector<DecisionLinkSpec> specs;
+    specs.push_back({
+        .provider_kind = dec.provider,
+        .base_url = primary_url,
+        .api_key = primary_key,
+        .bearer = dec.provider == "opencode" ? true : primary_bearer,
+        .model_name = dec.model,
+    });
     for (const auto &fallback : dec.fallbacks) {
+        const bool same_provider = fallback.provider == dec.provider;
         const bool own_key = !fallback.api_key.empty();
-        links.push_back(make_link(fallback.provider, fallback.base_url, own_key ? fallback.api_key : default_key(),
-                                  own_key ? fallback.bearer : default_bearer, fallback.model.empty() ? dec.model : fallback.model));
+        const std::string key = own_key ? fallback.api_key : (same_provider ? primary_key : std::string());
+        const bool bearer = own_key ? fallback.bearer : (same_provider ? primary_bearer : false);
+        specs.push_back({
+            .provider_kind = fallback.provider,
+            .base_url = resolve_url(fallback.provider, fallback.base_url, same_provider, primary_url),
+            .api_key = key,
+            .bearer = fallback.provider == "opencode" ? true : bearer,
+            .model_name = fallback.model.empty() ? dec.model : fallback.model,
+        });
+    }
+
+    std::map<std::pair<std::string, std::string>, usize> totals;
+    for (const auto &spec : specs) ++totals[{spec.provider_kind, spec.model_name}];
+    std::map<std::pair<std::string, std::string>, usize> seen;
+    const usize inner_retries = specs.size() > 1 ? 0 : 1;
+
+    std::vector<provider::DecisionLink> links;
+    links.reserve(specs.size());
+    for (auto &spec : specs) {
+        const auto key = std::make_pair(spec.provider_kind, spec.model_name);
+        const usize ordinal = ++seen[key];
+        std::string label;
+        if (totals[key] > 1) {
+            label = std::format("{}#{}:{}", spec.provider_kind, ordinal, spec.model_name);
+        } else if (spec.provider_kind == "opencode") {
+            label = "opencode:" + spec.model_name;
+        } else if (specs.size() > 1) {
+            label = std::format("{}:{}", spec.provider_kind, spec.model_name);
+        } else {
+            label = spec.model_name;
+        }
+        links.push_back({
+            .label = std::move(label),
+            .client = pro::make_proxy<provider::DecisionFacade, google_decision::Client>(google_decision::ClientOptions{
+                .auth = provider::api_key_auth(spec.api_key, spec.bearer),
+                .provider = std::move(spec.provider_kind),
+                .base_url = std::move(spec.base_url),
+                .model = std::move(spec.model_name),
+                .max_retries = inner_retries,
+            }),
+        });
     }
     return provider::make_decision_chain(std::move(links), std::chrono::seconds(dec.timeout_seconds), {}, std::move(shared_breaker));
 }
@@ -1266,6 +1325,10 @@ Task<int> review_expressions(Config config, bool apply, std::vector<std::string>
     }
     // The dry run cannot record its review calls in a read-only database.
     auto scratch = store::Store::open_memory();
+    if (scratch.has_error()) {
+        std::fprintf(stderr, "%s\n", scratch.error().message().c_str());
+        co_return 1;
+    }
     lighter::TaskGroup tasks(lighter::EventLoop::current());
     learn::Learner learner(config.learning, config.chat.name, config.chat.aliases, apply ? *store : *scratch, make_learner(config.model),
                            [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
@@ -1323,6 +1386,8 @@ Task<int> classify_jargon_scope(Config config, usize limit) {
         co_return 0;
     }
     usize updated = 0;
+    usize skipped_concurrent = 0;
+    usize failed = 0;
     usize global_count = 0;
     usize group_count = 0;
     if (auto decision = make_decision(config)) {
@@ -1341,13 +1406,23 @@ Task<int> classify_jargon_scope(Config config, usize limit) {
             auto result = co_await decide_recorded(*decision, request, deadline, *store, call);
             if (result.has_error()) {
                 log::warn("decision:jargon_scope batch failed: {}", call.error);
+                failed += batch.size();
                 continue;
             }
             const auto verdicts = learn::parse_jargon_scope_decision(*result, batch.size());
             for (usize i = 0; i < batch.size(); ++i) {
-                if (!verdicts[i]) continue;
-                if (auto set = store->set_jargon_scope(batch[i].id, *verdicts[i]); set.has_error()) {
+                if (!verdicts[i]) {
+                    ++failed;
+                    continue;
+                }
+                auto set = store->set_jargon_scope_if_unset(batch[i].id, *verdicts[i]);
+                if (set.has_error()) {
                     log::error("cannot set jargon scope for {}: {}", batch[i].id, set.error().message());
+                    ++failed;
+                    continue;
+                }
+                if (!*set) {
+                    ++skipped_concurrent;
                     continue;
                 }
                 ++updated;
@@ -1357,9 +1432,9 @@ Task<int> classify_jargon_scope(Config config, usize limit) {
                     ++group_count;
             }
         }
-        print(std::format("已通过 decision 模型分类 {}/{} 条历史黑话范围（global: {}，group: {}）", updated, terms->size(), global_count,
-                          group_count));
-        co_return 0;
+        print(std::format("已通过 decision 模型分类 {}/{} 条历史黑话范围（global: {}，group: {}，并发已更新跳过: {}，失败: {}）", updated,
+                          terms->size(), global_count, group_count, skipped_concurrent, failed));
+        co_return failed == 0 ? 0 : 1;
     }
     lighter::TaskGroup tasks(lighter::EventLoop::current());
     learn::Learner learner(config.learning, config.chat.name, config.chat.aliases, *store, make_learner(config.model),
@@ -1372,11 +1447,14 @@ Task<int> classify_jargon_scope(Config config, usize limit) {
                 ++global_count;
             else
                 ++group_count;
+        } else {
+            ++failed;
         }
     }
-    print(std::format("已分类 {}/{} 条历史黑话范围（global: {}，group: {}）", updated, terms->size(), global_count, group_count));
+    print(std::format("已分类 {}/{} 条历史黑话范围（global: {}，group: {}，失败: {}）", updated, terms->size(), global_count, group_count,
+                      failed));
     co_await tasks.join();
-    co_return 0;
+    co_return failed == 0 ? 0 : 1;
 }
 
 int manage_expressions(const std::filesystem::path &database, const Manage &request) {

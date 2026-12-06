@@ -11,8 +11,10 @@
 #include <glaze/json.hpp>
 
 #include <lighter/async/io/loop.h>
+#include <lighter/async/runtime/sync.h>
 #include <lighter/async/runtime/timeout.h>
 #include <lighter/async/runtime/when.h>
+#include <lighter/async/vocab/cancellation.h>
 
 #include <lilia/calls.h>
 #include <lilia/config.h>
@@ -589,14 +591,21 @@ void test_google_decision() {
                 field(parts[1], "data")->get_string() == "AAAA" && field(parts[1], "mime_type")->get_string() == "image/png",
             "multimodal parts match Gemini Decisions schema");
 
-    // Validation failures
-    require(encode_request({}, {.model = "gemini-decision-1"}).has_error(), "empty request rejected");
+    // Validation failures must carry ErrorCode::INVALID_REQUEST and be non-retryable.
+    const auto empty_req = encode_request({}, {.model = "gemini-decision-1"});
+    require(empty_req.has_error() && empty_req.error().code == ErrorCode::INVALID_REQUEST && !empty_req.error().retryable(),
+            "empty request rejected as INVALID_REQUEST");
     require(encode_request(req, {.model = ""}).has_error(), "empty model rejected");
+    provider::DecisionRequest no_questions{.input = {provider::DecisionTextPart{.text = "x"}}};
+    const auto no_q_err = encode_request(no_questions, {.model = "gemini-decision-1"});
+    require(no_q_err.has_error() && no_q_err.error().code == ErrorCode::INVALID_REQUEST, "missing questions rejected as INVALID_REQUEST");
     provider::DecisionRequest bad_choice{
         .input = {provider::DecisionTextPart{.text = "x"}},
         .questions = {{"c", {.kind = provider::DecisionQuestionKind::CHOICE, .instructions = "pick"}}},
     };
-    require(encode_request(bad_choice, {.model = "gemini-decision-1"}).has_error(), "choice without criteria rejected");
+    const auto bad_choice_err = encode_request(bad_choice, {.model = "gemini-decision-1"});
+    require(bad_choice_err.has_error() && bad_choice_err.error().code == ErrorCode::INVALID_REQUEST,
+            "choice without criteria rejected as INVALID_REQUEST");
 
     // Valid response decoding
     const std::string ok_body = R"({
@@ -611,13 +620,83 @@ void test_google_decision() {
     require(decoded->usage.input_tokens == 321 && decoded->usage.output_tokens == 0 && decoded->usage.total_tokens == 321,
             "decision usage decoded");
     require(decoded->answers.at("ok").probability == 0.88 && decoded->answers.at("cat").choice == "a" &&
-                decoded->answers.at("cat").option_probability("b") == 0.09,
+                decoded->answers.at("cat").has_probabilities() && decoded->answers.at("cat").option_probability("b") == 0.09,
             "decision answers decoded");
+
+    // Choice without probabilities falls back to confidence for winning option.
+    const std::string no_probs_body = R"({
+        "answers": {
+            "ok": {"type": "noul", "noul": 0.4},
+            "cat": {"type": "choice", "choice": "b", "confidence": 0.83}
+        }
+    })";
+    const auto no_probs = decode_response(no_probs_body, req, "gemini-decision-1");
+    require(no_probs.has_value() && !no_probs->answers.at("cat").has_probabilities() &&
+                no_probs->answers.at("cat").option_probability("b") == 0.83 && no_probs->answers.at("cat").option_probability("a") == 0.0,
+            "option_probability falls back to confidence when probabilities is empty");
 
     // Error envelopes & malformed responses
     const auto err400 = decode_status_error(400, R"({"error":{"message":"Unknown parameter","code":"invalid_request"}})");
     require(err400.status == 400 && !err400.retryable() && err400.api_type == "invalid_request" && err400.detail == "Unknown parameter",
             "string error code decoded");
+    const auto blocked_google = decode_status_error(
+        400, R"({"error":{"code":400,"status":"prohibited_content","message":"The input violates Google's content policy"}})");
+    require(blocked_google.code == ErrorCode::CONTENT_BLOCKED && !blocked_google.retryable(),
+            "Google 400 prohibited_content classified as CONTENT_BLOCKED");
+    const auto blocked_sys1 =
+        decode_status_error(400, R"({"error":{"type":"invalid_request_error","message":"Input blocked: content violates safety rules"}})");
+    require(blocked_sys1.code == ErrorCode::CONTENT_BLOCKED && !blocked_sys1.retryable(),
+            "SystemOne 400 Input blocked classified as CONTENT_BLOCKED");
+    const auto non_json_err = decode_status_error(502, "  <html>Bad Gateway</html>\n");
+    require(non_json_err.status == 502 && non_json_err.retryable() && non_json_err.detail == "<html>Bad Gateway</html>",
+            "non-JSON error body snippet preserved");
+    const std::string long_raw(400, 'x');
+    const auto long_err = decode_status_error(503, long_raw);
+    require(long_err.detail.size() <= 243 && long_err.detail.ends_with("..."), "non-JSON error snippet bounded");
+    const auto huge_code = decode_status_error(0, R"({"error":{"code":1e30,"message":"overflow"}})");
+    require(huge_code.status == 0 && huge_code.detail == "overflow", "out-of-range JSON error code ignored safely");
+    const auto frac_code = decode_status_error(0, R"({"error":{"code":429.5,"message":"fractional"}})");
+    require(frac_code.status == 0, "non-integral JSON error code ignored safely");
+    const auto ok_code = decode_status_error(0, R"({"error":{"code":429,"message":"rate limit"}})");
+    require(ok_code.status == 429 && ok_code.retryable(), "valid embedded JSON HTTP code decoded");
+
+    // Out-of-range float usage fields are handled safely without UB.
+    const std::string bad_usage_body = R"({
+        "answers": {
+            "ok": {"type": "noul", "noul": 0.5},
+            "cat": {"type": "choice", "choice": "a", "confidence": 0.9}
+        },
+        "usage": {"total_input_tokens": 1e30, "total_output_tokens": -5, "total_tokens": 1e100}
+    })";
+    const auto bad_usage = decode_response(bad_usage_body, req, "m");
+    require(bad_usage.has_value() && bad_usage->usage.input_tokens == 0 && bad_usage->usage.output_tokens == 0 &&
+                bad_usage->usage.total_tokens == 0,
+            "out-of-range float usage fields safely clamped to 0");
+
+    // Unknown choice and malformed probabilities rejected as protocol errors.
+    require(decode_response(R"({"answers":{"ok":{"type":"noul","noul":0.5},"cat":{"type":"choice","choice":"unknown","confidence":0.9}}})",
+                            req, "m")
+                .has_error(),
+            "unknown choice value rejected");
+    require(
+        decode_response(
+            R"({"answers":{"ok":{"type":"noul","noul":0.5},"cat":{"type":"choice","choice":"a","confidence":0.9,"probabilities":[0.9,0.1]}}})",
+            req, "m")
+            .has_error(),
+        "non-object probabilities array rejected");
+    require(
+        decode_response(
+            R"({"answers":{"ok":{"type":"noul","noul":0.5},"cat":{"type":"choice","choice":"a","confidence":0.9,"probabilities":null}}})",
+            req, "m")
+            .has_error(),
+        "null probabilities rejected");
+    require(
+        decode_response(
+            R"({"answers":{"ok":{"type":"noul","noul":0.5},"cat":{"type":"choice","choice":"a","confidence":0.9,"probabilities":{"a":0.5,"bogus":0.5}}}})",
+            req, "m")
+            .has_error(),
+        "unknown option key in probabilities rejected");
+
     require(decode_status_error(429, R"({"error":{"message":"quota","status":"RESOURCE_EXHAUSTED"}})").retryable(), "429 is retryable");
     require(decode_response(R"({"answers":{"ok":{"type":"noul","noul":0.5}}})", req, "m").has_error(), "missing answer rejected");
     require(
@@ -716,6 +795,30 @@ void test_google_decision() {
     require(parse_config(R"({"decision":{"image_skip_threshold":-0.1}})").has_error(), "negative image_skip_threshold rejected");
     require(parse_config(R"({"decision":{"timeout_seconds":0}})").has_error(), "zero timeout rejected");
     require(parse_config(R"({"decision":{"enabled":true,"model":""}})").has_error(), "empty model when enabled rejected");
+    require(parse_config(R"({"decision":{"provider":"google","api_key":"$G","fallbacks":[{"provider":"opencode"}]}})").has_error(),
+            "google->opencode fallback without explicit api_key rejected");
+    require(parse_config(R"({"decision":{"provider":"opencode","api_key":"$O","fallbacks":[{"provider":"google"}]}})").has_error(),
+            "opencode->google fallback without explicit api_key rejected");
+    require(parse_config(R"({"decision":{"base_url":"not-a-url"}})").has_error(), "invalid decision base_url rejected");
+    require(parse_config(R"({"decision":{"fallbacks":[{"provider":"google","base_url":"ftp://bad.example"}]}})").has_error(),
+            "invalid decision fallback base_url rejected");
+    require(
+        parse_config(
+            R"({"decision":{"provider":"google","fallbacks":[{"provider":"opencode","api_key":"$O","base_url":"https://generativelanguage.googleapis.com"}]}})")
+            .has_error(),
+        "opencode fallback pointing to Google API host rejected");
+    require(
+        parse_config(R"({"decision":{"provider":"google","base_url":"","fallbacks":[{"provider":"google","api_key":"$G2"}]}})").has_error(),
+        "empty google fallback base_url when primary base_url is empty rejected");
+    require(
+        parse_config(R"({"model":{"provider":"anthropic","api_key":"$DS"},"decision":{"enabled":true,"provider":"google"}})").has_error(),
+        "enabled decision with mismatched model auth domain and no api_key rejected");
+    require(parse_config(R"({"model":{"provider":"google","api_key":"$G"},"decision":{"enabled":true,"provider":"google"}})").has_value(),
+            "enabled google decision inheriting google model key accepted");
+    require(parse_config(
+                R"({"decision":{"enabled":true,"provider":"opencode","api_key":"$O","fallbacks":[{"provider":"google","api_key":"$G"}]}})")
+                .has_value(),
+            "opencode primary with google fallback having explicit api_key accepted");
 }
 
 lighter::Task<> test_decision_chain() {
@@ -873,6 +976,9 @@ void test_fallback_breaker() {
     auto ctx_err = Error::http_status(400, "INVALID_ARGUMENT", "too long", "");
     ctx_err.code = ErrorCode::CONTEXT_EXHAUSTED;
     require(breaker.record_failure(0, ctx_err) == 0 && breaker.down_until(0) == 0, "CONTEXT_EXHAUSTED does not cool down");
+    auto blocked_err = Error::http_status(400, "prohibited_content", "Input blocked", "");
+    blocked_err.code = ErrorCode::CONTENT_BLOCKED;
+    require(breaker.record_failure(0, blocked_err) == 0 && breaker.down_until(0) == 0, "CONTENT_BLOCKED does not cool down");
     const auto invalid_req = Error::protocol("Google request must end with a user turn", ErrorCode::INVALID_REQUEST);
     require(breaker.record_failure(0, invalid_req) == 0 && breaker.record_failure(0, invalid_req) == 0 && breaker.down_until(0) == 0,
             "local INVALID_REQUEST encode error never cools down a link");
@@ -937,6 +1043,48 @@ void test_fallback_breaker() {
     clock += 30;
     require(breaker.select(2).candidates == std::vector<usize>{0}, "after 30s, probes single earliest-expiring soft link");
     require(breaker.select(2).candidates.empty(), "subsequent call within 30s fails fast again");
+
+    // Concurrent race guards:
+    // 1. Sibling cools down link 0 -> second caller's begin_attempt rejects link 0.
+    breaker.record_success(0);
+    breaker.record_success(1);
+    const auto plan_before = breaker.select(2);
+    require(plan_before.candidates == std::vector<usize>({0, 1}), "both healthy");
+    require(breaker.record_failure(0, Error::http_status(429, "rate_limit_error", "rpm", "")) == 60, "sibling trips 429 cooldown");
+    require(!breaker.begin_attempt(0), "second caller skips link 0 cooled down by sibling");
+
+    // 2. Half-open probe stampede prevented when cooldown expires.
+    clock += 60;
+    {
+        auto probe1 = breaker.begin_attempt(0);
+        require(static_cast<bool>(probe1), "first caller acquires half-open probe");
+        auto probe2 = breaker.begin_attempt(0);
+        require(!probe2, "concurrent caller cannot stampede probing link 0");
+    }
+    require(static_cast<bool>(breaker.begin_attempt(0)), "probe slot released after guard drops");
+    breaker.record_success(0);
+
+    // 3. Concurrent failures while already cooling down do NOT double-escalate cooldown_level.
+    require(breaker.record_failure(0, Error::http_status(429, "rate_limit_error", "rpm1", "")) == 60, "first 429 rests 60s");
+    const i64 expected_until = clock + 60;
+    require(breaker.record_failure(0, Error::http_status(429, "rate_limit_error", "rpm2", "")) == 0 &&
+                breaker.down_until(0) == expected_until && breaker.shared_state()->links[0].cooldown_level == 1,
+            "concurrent 429 while already down does not double-escalate cooldown_level");
+    clock = expected_until;
+    require(breaker.record_failure(0, Error::http_status(429, "rate_limit_error", "rpm3", "")) == 300,
+            "after expiry, failed probe escalates cleanly to tier 1 (300s, not 600s)");
+    breaker.record_success(0);
+
+    // 4. Stale late record_success cannot clear a newer hard failure.
+    {
+        auto g_old = breaker.begin_attempt(0);
+        require(static_cast<bool>(g_old), "caller A acquires healthy link 0");
+        require(breaker.record_failure(0, quota_err) == 1800, "caller B trips QUOTA_EXHAUSTED");
+        const i64 hard_until = breaker.down_until(0);
+        require(!breaker.record_success(0, g_old.epoch) && breaker.down_until(0) == hard_until &&
+                    breaker.shared_state()->links[0].hard_down,
+                "stale success with old epoch does not clear newer hard cooldown");
+    }
 }
 
 lighter::Task<> test_chain_cooldown_and_shared_decision() {
@@ -1216,6 +1364,411 @@ lighter::Task<> test_provider_factories() {
     }
 }
 
+struct HangingDecisionClient {
+    struct State {
+        lighter::Event started;
+        lighter::Event release;
+        usize calls = 0;
+        bool cancelled = false;
+        std::optional<provider::DecisionResult> answer;
+        Error failure = Error::api("overloaded_error", "hanging failure", "", true);
+    };
+    std::shared_ptr<State> state;
+
+    lighter::Task<provider::DecisionResult, Error> decide(const provider::DecisionRequest &) {
+        struct CancelGuard {
+            bool *flag;
+            bool done = false;
+            ~CancelGuard() {
+                if (!done) *flag = true;
+            }
+        } guard{&state->cancelled};
+        ++state->calls;
+        state->started.set();
+        co_await state->release.wait();
+        guard.done = true;
+        if (!state->answer) co_await lighter::fail(state->failure);
+        co_return *state->answer;
+    }
+};
+
+provider::DecisionClient hanging_decision_client(std::shared_ptr<HangingDecisionClient::State> state) {
+    return pro::make_proxy<provider::DecisionFacade, HangingDecisionClient>(HangingDecisionClient{.state = std::move(state)});
+}
+
+struct HangingProvider {
+    struct State {
+        lighter::Event started;
+        lighter::Event release;
+        usize calls = 0;
+        bool cancelled = false;
+        std::optional<std::vector<provider::OutputItem>> answer;
+        Error failure = Error::api("overloaded_error", "hanging provider failure", "", true);
+    };
+    std::shared_ptr<State> state;
+
+    lighter::Task<provider::ProviderCallCompletion, Error> complete(const provider::History &,
+                                                                    const std::vector<provider::ToolDefinition> &,
+                                                                    const provider::StreamCallbacks &callbacks,
+                                                                    const provider::CallContext &) {
+        struct CancelGuard {
+            bool *flag;
+            bool done = false;
+            ~CancelGuard() {
+                if (!done) *flag = true;
+            }
+        } guard{&state->cancelled};
+        ++state->calls;
+        state->started.set();
+        co_await state->release.wait();
+        guard.done = true;
+        if (!state->answer) co_await lighter::fail(state->failure);
+        for (const auto &item : *state->answer) {
+            if (callbacks.on_item_completed) callbacks.on_item_completed(item);
+        }
+        co_return provider::ProviderCallCompletion{.stop = provider::StopKind::DONE};
+    }
+};
+
+provider::Provider hanging_provider(std::shared_ptr<HangingProvider::State> state) {
+    return pro::make_proxy<provider::ProviderFacade, HangingProvider>(HangingProvider{.state = std::move(state)});
+}
+
+template <typename T>
+lighter::Task<Result<T>> settle_task(lighter::Task<T, Error> call) {
+    auto outcome = co_await std::move(call);
+    co_return outcome;
+}
+
+lighter::Task<> trigger_cancel_on_start(lighter::Event &started, lighter::CancellationSource &source) {
+    co_await started.wait();
+    source.cancel();
+}
+
+lighter::Task<> test_cancellation_unwinding() {
+    provider::DecisionRequest req{
+        .input = {provider::DecisionTextPart{.text = "hi"}},
+        .questions = {{"q", {.kind = provider::DecisionQuestionKind::NOUL, .instructions = "ok?"}}},
+    };
+    provider::History history;
+    provider::append_user(history, "hi");
+
+    // 1. Outer shorter timeout (50ms) cancels inner decide_link (link_timeout = 10s) during a half-open probe:
+    //    no std::bad_variant_access, ProbeGuard released, no link failure counted, no failover triggered.
+    {
+        i64 clock = 1000;
+        auto shared = std::make_shared<provider::FallbackBreaker::State>();
+        {
+            provider::FallbackBreaker seed(2, [&] { return clock; }, shared);
+            require(seed.record_failure(0, Error::http_status(429, "rate_limit_error", "rpm", "")) == 60, "seed link 0 cooldown");
+        }
+        clock = 1060; // Link 0 expired -> next attempt acquires half-open ProbeGuard (probing = true).
+
+        auto slow0 = std::make_shared<HangingDecisionClient::State>();
+        auto backup1 = std::make_shared<test::FakeDecisionClient::State>();
+        std::vector<provider::DecisionLink> links;
+        links.push_back({"google#1:gemini-decision-1", hanging_decision_client(slow0)});
+        links.push_back({"opencode:gemini-decision-1", test::fake_decision_client(backup1)});
+        auto chain = provider::make_decision_chain(std::move(links), std::chrono::seconds(10), [&] { return clock; }, shared);
+
+        usize failure_callbacks = 0;
+        auto req_with_cb = req;
+        req_with_cb.on_link_failure = [&](std::string_view, const Error &) { ++failure_callbacks; };
+
+        auto outer = co_await lighter::with_timeout(settle_task(chain->decide(req_with_cb)), std::chrono::milliseconds(50));
+        require(outer.has_error(), "outer 50ms timeout beats inner 10s decide_link cleanly");
+        require(slow0->calls == 1 && slow0->cancelled, "inner hanging decision link was cancelled");
+        require(backup1->requests.empty(), "cancelled link did not trigger failover");
+        require(!shared->links[0].probing && shared->links[0].down_until == 1060 && shared->links[0].cooldown_level == 1,
+                "ProbeGuard released and no failure counted on cancellation");
+        require(failure_callbacks == 0, "on_link_failure not called on cancellation");
+    }
+
+    // 2. Same for call_link (Chain + call_recorded): outer 50ms timeout cancels inner 10s link_timeout cleanly.
+    {
+        i64 clock = 2000;
+        auto shared = std::make_shared<provider::FallbackBreaker::State>();
+        {
+            provider::FallbackBreaker seed(2, [&] { return clock; }, shared);
+            require(seed.record_failure(0, Error::http_status(429, "rate_limit_error", "rpm", "")) == 60, "seed provider link 0");
+        }
+        clock = 2060;
+
+        auto slow0 = std::make_shared<HangingProvider::State>();
+        auto backup1 = std::make_shared<test::FakeProvider::State>();
+        std::vector<provider::Link> links;
+        links.push_back({"primary", hanging_provider(slow0)});
+        links.push_back({"backup", test::fake_provider(backup1)});
+        auto chain = provider::make_chain(std::move(links), std::chrono::seconds(10), [&] { return clock; }, shared);
+
+        auto store = store::Store::open_memory();
+        require(store.has_value(), "open store for call_recorded cancellation");
+        store::LlmCall call{.time = 100, .chat = {.type = "group", .id = 1}, .model = "primary", .purpose = "chat"};
+        auto outer = co_await lighter::with_timeout(call_recorded(chain, history, {}, std::chrono::seconds(10), *store, call),
+                                                    std::chrono::milliseconds(50));
+        require(outer.has_error(), "outer 50ms timeout cancels call_recorded + Chain::call_link cleanly");
+        require(slow0->calls == 1 && slow0->cancelled && backup1->requests.empty(), "inner provider link cancelled without failover");
+        require(!shared->links[0].probing && shared->links[0].down_until == 2060 && shared->links[0].cooldown_level == 1,
+                "provider ProbeGuard released and no failure counted on cancellation");
+    }
+
+    // 3. External CancellationToken cancelling decide_recorded and call_recorded cleanly.
+    {
+        auto store = store::Store::open_memory();
+        require(store.has_value(), "open store for external cancel");
+        auto count_llm_calls = [&]() -> i64 {
+            auto stmt = store->database.prepare("SELECT count(*) FROM llm_calls");
+            require(stmt.has_value(), "prepare count");
+            const auto stepped = stmt->step();
+            require(stepped.has_value() && *stepped, "step count");
+            return stmt->column_int(0);
+        };
+
+        auto slow_dec = std::make_shared<HangingDecisionClient::State>();
+        std::vector<provider::DecisionLink> dlinks;
+        dlinks.push_back({"google:gemini-decision-1", hanging_decision_client(slow_dec)});
+        auto dchain = provider::make_decision_chain(std::move(dlinks), std::chrono::seconds(10));
+        store::LlmCall dcall{.time = 100, .chat = {.type = "group", .id = 2}, .model = "gemini-decision-1", .purpose = "decision:gate"};
+        lighter::CancellationSource dcancel;
+        auto doutcome = co_await lighter::when_all(
+            lighter::with_token(decide_recorded(dchain, req, std::chrono::seconds(10), *store, dcall), dcancel.token()),
+            trigger_cancel_on_start(slow_dec->started, dcancel));
+        require(doutcome.is_cancelled() && slow_dec->cancelled, "external token cancels decide_recorded cleanly");
+        require(count_llm_calls() == 0, "cancelled decide_recorded writes no bogus llm_calls row");
+
+        auto slow_prov = std::make_shared<HangingProvider::State>();
+        auto pclient = hanging_provider(slow_prov);
+        store::LlmCall pcall{.time = 100, .chat = {.type = "group", .id = 2}, .model = "m", .purpose = "chat"};
+        lighter::CancellationSource pcancel;
+        auto poutcome = co_await lighter::when_all(
+            lighter::with_token(call_recorded(pclient, history, {}, std::chrono::seconds(10), *store, pcall), pcancel.token()),
+            trigger_cancel_on_start(slow_prov->started, pcancel));
+        require(poutcome.is_cancelled() && slow_prov->cancelled, "external token cancels call_recorded cleanly");
+        require(count_llm_calls() == 0, "cancelled call_recorded writes no bogus llm_calls row");
+    }
+
+    // 4. when_all with 1 fast link + 1 slow link hitting outer timeout -> clean unwind, no std::bad_variant_access.
+    {
+        auto fast_state = std::make_shared<test::FakeDecisionClient::State>();
+        fast_state->answer = [](const provider::DecisionRequest &) {
+            return provider::DecisionResult{
+                .answers = {{"q", {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.6, .confidence = 0.6}}},
+                .model = "gemini-decision-1",
+            };
+        };
+        auto slow_state = std::make_shared<HangingDecisionClient::State>();
+        std::vector<provider::DecisionLink> fast_links;
+        fast_links.push_back({"google:fast", test::fake_decision_client(fast_state)});
+        std::vector<provider::DecisionLink> slow_links;
+        slow_links.push_back({"google:slow", hanging_decision_client(slow_state)});
+        auto fast_chain = provider::make_decision_chain(std::move(fast_links), std::chrono::seconds(10));
+        auto slow_chain = provider::make_decision_chain(std::move(slow_links), std::chrono::seconds(10));
+
+        auto decide_ok = [&](provider::DecisionClient &client) -> lighter::Task<bool> {
+            auto outcome = co_await client->decide(req);
+            co_return outcome.has_value();
+        };
+        auto both = [&]() -> lighter::Task<bool> {
+            auto [r1, r2] = co_await lighter::when_all(decide_ok(fast_chain), decide_ok(slow_chain));
+            co_return r1 &&r2;
+        };
+        auto timed = co_await lighter::with_timeout(both(), std::chrono::milliseconds(50));
+        require(timed.has_error() && fast_state->requests.size() == 1 && slow_state->calls == 1 && slow_state->cancelled,
+                "when_all(fast, slow) under outer timeout unwinds cleanly");
+    }
+}
+
+lighter::Task<> test_decision_short_circuit_and_budget() {
+    provider::DecisionRequest req{
+        .input = {provider::DecisionTextPart{.text = "hi"}},
+        .questions = {{"q", {.kind = provider::DecisionQuestionKind::NOUL, .instructions = "ok?"}}},
+    };
+
+    // 1. 400 prohibited_content & SystemOne Input blocked short-circuit DecisionChain after Link 0 with 0 cooldown.
+    for (const auto &err : {
+             google_decision::protocol::decode_status_error(
+                 400, R"({"error":{"code":400,"status":"prohibited_content","message":"violates Google policy"}})"),
+             google_decision::protocol::decode_status_error(400, R"({"error":{"type":"invalid_request_error","message":"Input blocked"}})"),
+             Error::protocol("decision request has no input", ErrorCode::INVALID_REQUEST),
+         }) {
+        auto shared = std::make_shared<provider::FallbackBreaker::State>();
+        auto link0 = std::make_shared<test::FakeDecisionClient::State>();
+        link0->failure = err;
+        auto link1 = std::make_shared<test::FakeDecisionClient::State>();
+        auto link2 = std::make_shared<test::FakeDecisionClient::State>();
+        std::vector<provider::DecisionLink> links;
+        links.push_back({"google#1:gemini-decision-1", test::fake_decision_client(link0)});
+        links.push_back({"google#2:gemini-decision-1", test::fake_decision_client(link1)});
+        links.push_back({"opencode:gemini-decision-1", test::fake_decision_client(link2)});
+        auto chain = provider::make_decision_chain(std::move(links), {}, {}, shared);
+
+        std::vector<std::string> failed_labels;
+        auto req_cb = req;
+        req_cb.on_link_failure = [&](std::string_view label, const Error &) { failed_labels.emplace_back(label); };
+        const auto res = co_await chain->decide(req_cb);
+        require(res.has_error() && res.error().code == err.code, "short-circuit preserves request-intrinsic error code");
+        require(link0->requests.size() == 1 && link1->requests.empty() && link2->requests.empty(),
+                "DecisionChain stops after Link 0 on request-intrinsic error (0 calls to Link 1/2)");
+        require(shared->links[0].down_until == 0 && shared->links[0].cooldown_level == 0, "Link 0 is not cooled down");
+        require(failed_labels == std::vector<std::string>{"google#1:gemini-decision-1"}, "on_link_failure reported Link 0 failure once");
+    }
+
+    // 2. Single-link make_decision_chain enforces QUOTA_EXHAUSTED cooldown.
+    {
+        i64 clock = 9000;
+        auto sole = std::make_shared<test::FakeDecisionClient::State>();
+        sole->failure = Error::http_status(429, "RESOURCE_EXHAUSTED", "monthly spending cap", "");
+        sole->failure.code = ErrorCode::QUOTA_EXHAUSTED;
+        std::vector<provider::DecisionLink> single;
+        single.push_back({"google:gemini-decision-1", test::fake_decision_client(sole)});
+        auto chain = provider::make_decision_chain(std::move(single), {}, [&] { return clock; });
+
+        const auto r1 = co_await chain->decide(req);
+        require(r1.has_error() && r1.error().code == ErrorCode::QUOTA_EXHAUSTED && sole->requests.size() == 1,
+                "single-link DecisionChain tries sole link once and records QUOTA_EXHAUSTED");
+        const auto r2 = co_await chain->decide(req);
+        require(r2.has_error() && r2.error().api_type == "cooldown" && sole->requests.size() == 1,
+                "single-link DecisionChain enforces quota cooldown and fails fast");
+        clock += 1800;
+        sole->answer = [](const provider::DecisionRequest &) {
+            return provider::DecisionResult{
+                .answers = {{"q", {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.5, .confidence = 0.5}}},
+                .model = "gemini-decision-1",
+            };
+        };
+        const auto r3 = co_await chain->decide(req);
+        require(r3.has_value() && sole->requests.size() == 2 && r3->model == "google:gemini-decision-1",
+                "single-link DecisionChain probes after cooldown expiry and preserves link label attribution");
+    }
+
+    // 3. total_budget caps slow Link 0 so Link 1 still succeeds, and decide_recorded logs per-link failures without double-recording.
+    {
+        auto store = store::Store::open_memory();
+        require(store.has_value(), "open store for budget & telemetry");
+        auto count_model = [&](std::string_view model, bool only_errors) -> i64 {
+            auto stmt = store->database.prepare(only_errors ? "SELECT count(*) FROM llm_calls WHERE model = ?1 AND error != ''" :
+                                                              "SELECT count(*) FROM llm_calls WHERE model = ?1");
+            require(stmt.has_value(), "prepare count_model");
+            stmt->bind(1, model);
+            const auto stepped = stmt->step();
+            require(stepped.has_value() && *stepped, "step count_model");
+            return stmt->column_int(0);
+        };
+
+        auto slow0 = std::make_shared<HangingDecisionClient::State>();
+        auto fast1 = std::make_shared<test::FakeDecisionClient::State>();
+        fast1->answer = [](const provider::DecisionRequest &) {
+            return provider::DecisionResult{
+                .answers = {{"q", {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.75, .confidence = 0.75}}},
+                .usage = {.total_tokens = 42, .input_tokens = 42, .output_tokens = 0},
+                .model = "gemini-decision-1",
+                .request_id = "req-fallback",
+            };
+        };
+        std::vector<provider::DecisionLink> links;
+        links.push_back({"google#1:gemini-decision-1", hanging_decision_client(slow0)});
+        links.push_back({"opencode:gemini-decision-1", test::fake_decision_client(fast1)});
+        auto chain = provider::make_decision_chain(std::move(links), std::chrono::seconds(10));
+
+        auto budgeted = req;
+        budgeted.total_budget = std::chrono::milliseconds(200);
+        store::LlmCall call{.time = 200, .chat = {.type = "group", .id = 9}, .model = "gemini-decision-1", .purpose = "decision:gate"};
+        const auto res = co_await decide_recorded(chain, budgeted, std::chrono::seconds(5), *store, call);
+        require(res.has_value() && slow0->cancelled && fast1->requests.size() == 1,
+                "total_budget caps hanging Link 0 and lets Link 1 succeed");
+        require(res->model == "opencode:gemini-decision-1" && call.model == "opencode:gemini-decision-1",
+                "winning link attribution preserved in DecisionResult and LlmCall");
+        require(count_model("google#1:gemini-decision-1", true) == 1 && count_model("opencode:gemini-decision-1", false) == 1 &&
+                    count_model("opencode:gemini-decision-1", true) == 0,
+                "decide_recorded logs failed Link 0 and succeeded Link 1 under exact link labels");
+
+        // All links fail -> each link recorded once, final error NOT double-recorded.
+        auto fail0 = std::make_shared<test::FakeDecisionClient::State>();
+        auto fail1 = std::make_shared<test::FakeDecisionClient::State>();
+        std::vector<provider::DecisionLink> fail_links;
+        fail_links.push_back({"google#1:fail", test::fake_decision_client(fail0)});
+        fail_links.push_back({"opencode:fail", test::fake_decision_client(fail1)});
+        auto fail_chain = provider::make_decision_chain(std::move(fail_links));
+        store::LlmCall fail_call{.time = 201, .chat = {.type = "group", .id = 9}, .model = "gemini-decision-1", .purpose = "decision:gate"};
+        const auto failed = co_await decide_recorded(fail_chain, req, std::chrono::seconds(5), *store, fail_call);
+        require(failed.has_error(), "all-fail chain returns error");
+        require(count_model("google#1:fail", true) == 1 && count_model("opencode:fail", true) == 1,
+                "decide_recorded records each failing link exactly once with no duplicate final error row");
+    }
+
+    // 7. Review regression checks:
+    //    (a) HTTP 400 with ErrorCode::QUOTA_EXHAUSTED (e.g. BILLING_DISABLED) is NOT request-intrinsic: cools down and fails over.
+    //    (b) Budget-truncated timeouts (attempt_timeout < link_timeout) fail over WITHOUT tripping shared FallbackBreaker.
+    //    (c) Heterogeneous Chain::complete fails over on remote HTTP 400, but short-circuits local ErrorCode::INVALID_REQUEST.
+    {
+        auto q_state = std::make_shared<provider::FallbackBreaker::State>();
+        i64 now = 5000;
+        auto q0 = std::make_shared<test::FakeDecisionClient::State>();
+        q0->failure = Error::http_status(400, "FAILED_PRECONDITION", "BILLING_DISABLED", "");
+        q0->failure.code = ErrorCode::QUOTA_EXHAUSTED;
+        auto q1 = std::make_shared<test::FakeDecisionClient::State>();
+        q1->answer = [](const provider::DecisionRequest &) {
+            return provider::DecisionResult{
+                .answers = {{"q", {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.9, .confidence = 0.9}}},
+                .model = "gemini-decision-1"};
+        };
+        std::vector<provider::DecisionLink> qlinks;
+        qlinks.push_back({"google#1:gemini-decision-1", test::fake_decision_client(q0)});
+        qlinks.push_back({"google#2:gemini-decision-1", test::fake_decision_client(q1)});
+        auto qchain = provider::make_decision_chain(std::move(qlinks), std::chrono::seconds(10), [&] { return now; }, q_state);
+        const auto qres = co_await qchain->decide(req);
+        require(qres.has_value() && q0->requests.size() == 1 && q1->requests.size() == 1 && q_state->links[0].hard_down &&
+                    q_state->links[0].down_until > now,
+                "HTTP 400 QUOTA_EXHAUSTED cools down Link 0 and fails over to Link 1");
+
+        // (b) Budget-truncated timeouts do not cool down Link 0 even across repeated calls.
+        auto b_state = std::make_shared<provider::FallbackBreaker::State>();
+        auto slow0 = std::make_shared<HangingDecisionClient::State>();
+        auto fast1 = std::make_shared<test::FakeDecisionClient::State>();
+        fast1->answer = [](const provider::DecisionRequest &) {
+            return provider::DecisionResult{
+                .answers = {{"q", {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.6, .confidence = 0.6}}},
+                .model = "gemini-decision-1"};
+        };
+        std::vector<provider::DecisionLink> blinks;
+        blinks.push_back({"google#1:gemini-decision-1", hanging_decision_client(slow0)});
+        blinks.push_back({"google#2:gemini-decision-1", test::fake_decision_client(fast1)});
+        auto bchain = provider::make_decision_chain(std::move(blinks), std::chrono::seconds(10), [&] { return now; }, b_state);
+        auto short_budget = req;
+        short_budget.total_budget = std::chrono::milliseconds(120);
+        for (int iter = 0; iter < 2; ++iter) {
+            const auto bres = co_await bchain->decide(short_budget);
+            require(bres.has_value(), "budget-truncated timeout fails over to healthy Link 1");
+        }
+        require(b_state->links[0].consecutive_failures == 0 && b_state->links[0].down_until == 0,
+                "budget-truncated timeouts do not trip shared FallbackBreaker cooldown");
+
+        // (c) Heterogeneous Chain::complete fails over on remote 400, short-circuits local INVALID_REQUEST.
+        auto p0 = std::make_shared<test::FakeProvider::State>();
+        auto p1 = std::make_shared<test::FakeProvider::State>();
+        p1->answer = [](const provider::History &, const std::vector<provider::ToolDefinition> &) {
+            return std::vector<provider::OutputItem>{provider::AssistantMessageItem{.parts = {provider::TextPart{.text = "ok"}}}};
+        };
+        std::vector<provider::Link> plinks;
+        plinks.push_back({"opencode-primary", test::fake_provider(p0)});
+        plinks.push_back({"anthropic-fallback", test::fake_provider(p1)});
+        auto pchain = provider::make_chain(std::move(plinks), std::chrono::seconds(10));
+
+        provider::History hi;
+        provider::append_user(hi, "hi");
+        p0->failure = Error::http_status(400, "invalid_request_error", "image unsupported on primary", "");
+        const auto p_ok = co_await pchain->complete(hi, {}, {}, {});
+        require(p_ok.has_value() && p0->requests.size() == 1 && p1->requests.size() == 1,
+                "heterogeneous Chain::complete fails over on remote HTTP 400");
+
+        p0->failure = Error::protocol("local history invalid", ErrorCode::INVALID_REQUEST);
+        const auto p_bad = co_await pchain->complete(hi, {}, {}, {});
+        require(p_bad.has_error() && p_bad.error().code == ErrorCode::INVALID_REQUEST && p0->requests.size() == 2 &&
+                    p1->requests.size() == 1,
+                "Chain::complete short-circuits local ErrorCode::INVALID_REQUEST without failover");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1241,6 +1794,10 @@ int main() {
         loop.schedule(decision_chain);
         auto cooldown_chains = test_chain_cooldown_and_shared_decision();
         loop.schedule(cooldown_chains);
+        auto cancel_unwind = test_cancellation_unwinding();
+        loop.schedule(cancel_unwind);
+        auto short_circuit_budget = test_decision_short_circuit_and_budget();
+        loop.schedule(short_circuit_budget);
         auto factories = test_provider_factories();
         loop.schedule(factories);
         loop.run();
@@ -1250,6 +1807,8 @@ int main() {
         std::ignore = recorded.value();
         std::ignore = decision_chain.value();
         std::ignore = cooldown_chains.value();
+        std::ignore = cancel_unwind.value();
+        std::ignore = short_circuit_budget.value();
         std::ignore = factories.value();
         return 0;
     } catch (const std::exception &e) {
