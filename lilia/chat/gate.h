@@ -1,13 +1,16 @@
 #pragma once
 
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <lilia/chat/addressee.h>
 #include <lilia/chat/context.h>
+#include <lilia/chat/pictures.h>
 #include <lilia/chat/session.h>
 #include <lilia/config.h>
 #include <lilia/provider/decision.h>
@@ -39,8 +42,15 @@ struct GateOptions {
     bool fast_actions = false;
     bool has_repeat_chain = false;
     bool tail_gating = false;
+    bool tail_gating_stickers = true;
     bool has_jargon_matches = false;
     std::string jargon_terms;
+    /// Optional cache for skipping already-cached image resolutions and decision-blocked images.
+    const PictureCache *picture_cache = nullptr;
+    /// Optional per-chat/row ambient cache for skipping already-classified ambient images.
+    const std::map<std::pair<i64, std::string>, bool> *ambient_by_row = nullptr;
+    /// Optional output list of SHA-1s for images actually attached to `request.input`.
+    std::vector<std::string> *attached_sha1s = nullptr;
 };
 
 struct TailGateVerdict {
@@ -54,6 +64,8 @@ struct GateImageSlot {
     std::string sha1;
     std::string question_id;
     std::string skip_question_id;
+    /// Additional skip-eligible rows in the same batch sharing this deduplicated image.
+    std::vector<i64> skip_row_ids;
 };
 
 struct ImageResolutionVerdict {

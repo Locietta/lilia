@@ -86,6 +86,22 @@ void test_picture_cache() {
     now += std::chrono::minutes(2);
     cache.remember_chat_failure("fresh");
     require(cache.chat_failures.size() == 1, "expired chat failures are removed before insertion");
+
+    // Bounded FIFO eviction (512 cap, no abrupt cliff-clear) for resolution & decision_blocked caches.
+    for (int i = 0; i < 514; ++i) {
+        cache.remember_resolution(std::format("res_{}", i), i % 2 == 0 ? "high" : "medium");
+        cache.mark_decision_blocked(std::format("blk_{}", i));
+    }
+    require(cache.resolution_by_sha1.size() == 512 && !cache.resolution_of("res_0").has_value() &&
+                !cache.resolution_of("res_1").has_value() && cache.resolution_of("res_2") == "high" &&
+                cache.resolution_of("res_513") == "medium",
+            "resolution_by_sha1 evicts oldest FIFO at 512 without clearing newer entries");
+    require(cache.decision_blocked_by_sha1.size() == 512 && !cache.is_decision_blocked("blk_0") && !cache.is_decision_blocked("blk_1") &&
+                cache.is_decision_blocked("blk_2") && cache.is_decision_blocked("blk_513"),
+            "decision_blocked_by_sha1 evicts oldest FIFO at 512 without clearing newer entries");
+    cache.remember_resolution("res_513", "high");
+    require(cache.resolution_by_sha1.size() == 512 && cache.resolution_of("res_513") == "high" && cache.resolution_of("res_2") == "high",
+            "updating an existing cached resolution does not evict other entries");
 }
 
 void test_picture_failures() {
@@ -1294,6 +1310,81 @@ void test_image_resolution_gate_helpers() {
     const auto log_pos = bounded_header.find("\n\nQQ群聊");
     require(log_pos != std::string::npos && log_pos < 1000 && bounded_header.substr(0, log_pos).ends_with("…"),
             "long persona summary is bounded cleanly with an ellipsis");
+
+    // [NEW] stays on the same line as the message (no preceding newline) in both speaking_gate and tail_gate.
+    const auto join_text = [](const provider::DecisionRequest &req) {
+        std::string all;
+        for (const auto &part : req.input) {
+            if (const auto *t = std::get_if<provider::DecisionTextPart>(&part)) all += t->text;
+        }
+        return all;
+    };
+    const auto gate_text = join_text(base_req);
+    require(gate_text.contains("[图片] [NEW]\n") && !gate_text.contains("\n [NEW]"),
+            "speaking_gate places [NEW] on the same line as its message: " + gate_text);
+    const auto tail_new_req = chat::build_tail_gate_request(group_info(), rows, {}, 2, 480, true, false);
+    const auto tail_text = join_text(tail_new_req);
+    require(tail_text.contains("[图片] [NEW]\n") && !tail_text.contains("\n [NEW]"),
+            "tail_gate places [NEW] on the same line as its message: " + tail_text);
+
+    // Deduplicate repeated sha1 within batch, skip cached img_res_*, and omit decision_blocked images entirely.
+    chat::PictureCache gate_cache;
+    gate_cache.remember_resolution("sha_cached_res", "medium");
+    gate_cache.mark_decision_blocked("sha_blocked");
+    const std::vector<store::StoredMessage> dedup_rows{
+        {.chat = group_info().chat,
+         .message_id = 21,
+         .sender_id = 20001,
+         .sender_name = "小明",
+         .time = 100,
+         .text = "[图片]",
+         .row_id = 1},
+        {.chat = group_info().chat,
+         .message_id = 22,
+         .sender_id = 20002,
+         .sender_name = "小红",
+         .time = 101,
+         .text = "[图片]",
+         .row_id = 2},
+        {.chat = group_info().chat,
+         .message_id = 23,
+         .sender_id = 20003,
+         .sender_name = "小刚",
+         .time = 102,
+         .text = "[图片]",
+         .row_id = 3},
+        {.chat = group_info().chat,
+         .message_id = 24,
+         .sender_id = 20004,
+         .sender_name = "小美",
+         .time = 103,
+         .text = "[图片]",
+         .row_id = 4},
+    };
+    const chat::Pictures dedup_pics{
+        {1, {.parts = {provider::ImagePart{.media_type = "image/png", .data = "AA=="}}, .notes = {""}, .sha1s = {"sha_dup"}}},
+        {2, {.parts = {provider::ImagePart{.media_type = "image/png", .data = "AA=="}}, .notes = {""}, .sha1s = {"sha_dup"}}},
+        {3, {.parts = {provider::ImagePart{.media_type = "image/png", .data = "BB=="}}, .notes = {""}, .sha1s = {"sha_cached_res"}}},
+        {4, {.parts = {provider::ImagePart{.media_type = "image/png", .data = "CC=="}}, .notes = {""}, .sha1s = {"sha_blocked"}}},
+    };
+    std::vector<chat::GateImageSlot> dedup_slots;
+    std::vector<std::string> attached_sha1s;
+    const std::set<i64> dedup_skip{1, 2, 4};
+    const chat::GateOptions dedup_opts{.picture_cache = &gate_cache, .attached_sha1s = &attached_sha1s};
+    const auto dedup_req = chat::build_speaking_gate_request(group_info(), dedup_rows, {}, 1, 480, {}, {}, dedup_pics, true, &dedup_slots,
+                                                             {}, true, &dedup_skip, dedup_opts);
+    usize attached_img_parts = 0;
+    for (const auto &part : dedup_req.input) {
+        if (std::holds_alternative<provider::DecisionImagePart>(part)) ++attached_img_parts;
+    }
+    require(attached_img_parts == 2 && attached_sha1s == std::vector<std::string>{"sha_dup", "sha_cached_res"},
+            "speaking_gate deduplicates repeated sha1 and omits decision_blocked images from request input");
+    require(dedup_slots.size() == 1 && dedup_slots.front().sha1 == "sha_dup" && dedup_slots.front().question_id == "img_res_1" &&
+                dedup_slots.front().skip_question_id == "img_skip_1" && dedup_slots.front().skip_row_ids == std::vector<i64>{2},
+            "speaking_gate records shared skip_row_ids for deduplicated sha1 and skips img_res for cached resolution");
+    require(dedup_req.questions.contains("img_res_1") && dedup_req.questions.contains("img_skip_1") &&
+                !dedup_req.questions.contains("img_res_2") && !dedup_req.questions.contains("img_skip_2"),
+            "no duplicate or cached-resolution image questions are added");
 }
 
 void test_phase1_gate_helpers() {
@@ -1402,6 +1493,17 @@ void test_phase1_gate_helpers() {
                 partial_req.questions.contains("need_stickers") && !partial_req.questions.contains("inline_jargon"),
             "optional should_repeat and inline_jargon omitted when not applicable");
 
+    const chat::GateOptions no_sticker_opts{
+        .tail_gating = true,
+        .tail_gating_stickers = false,
+        .has_jargon_matches = true,
+        .jargon_terms = "T0",
+    };
+    const auto no_sticker_req =
+        chat::build_speaking_gate_request(group_info(), rows, {}, 1, 480, {}, {}, {}, false, nullptr, {}, true, nullptr, no_sticker_opts);
+    require(!no_sticker_req.questions.contains("need_stickers") && no_sticker_req.questions.contains("inline_jargon"),
+            "tail_gating_stickers=false omits need_stickers while keeping inline_jargon");
+
     // 4. evaluate_speaking_gate: default 0.30 threshold, REPEAT, REACT, to_lilia guard, and tail_gating fields.
     DecisionConfig cfg;
     require(cfg.gate_silent_threshold == 0.30, "default gate_silent_threshold is 0.30");
@@ -1451,11 +1553,50 @@ void test_phase1_gate_helpers() {
     const auto guarded_v = chat::evaluate_speaking_gate(guarded_res, cfg, true);
     require(guarded_v && guarded_v->action == chat::GateAction::PASS, "high p(to_lilia) guards against REACT/REPEAT override");
 
-    // gate_fast_actions=false keeps PASS.
+    // gate_fast_actions=false keeps PASS and omits fa=/rep= observability fields.
     DecisionConfig cfg_no_fast = cfg;
     cfg_no_fast.gate_fast_actions = false;
     const auto disabled_v = chat::evaluate_speaking_gate(react_res, cfg_no_fast, true);
-    require(disabled_v && disabled_v->action == chat::GateAction::PASS, "gate_fast_actions=false disables fast actions");
+    require(disabled_v && disabled_v->action == chat::GateAction::PASS && !disabled_v->reason.contains("fa="),
+            "gate_fast_actions=false disables fast actions and omits fa= observability");
+
+    // Fast-action observability fields (fa=/rep=) are appended even when fast action does not trigger.
+    auto untriggered_fa_res = make_base_res(0.65, 0.05);
+    untriggered_fa_res.answers["fast_action"] = {.kind = provider::DecisionQuestionKind::CHOICE,
+                                                 .probability = 0.72,
+                                                 .confidence = 0.72,
+                                                 .choice = "reply",
+                                                 .probabilities = {{"reply", 0.72}, {"react_only", 0.21}, {"silent", 0.07}}};
+    untriggered_fa_res.answers["should_repeat"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.42, .confidence = 0.58};
+    const auto untriggered_v = chat::evaluate_speaking_gate(untriggered_fa_res, cfg, true);
+    require(untriggered_v && untriggered_v->action == chat::GateAction::PASS && untriggered_v->reason.contains("fa=reply(0.210)") &&
+                untriggered_v->reason.contains("rep=0.420"),
+            "gate_fast_actions logs fa= and rep= observability fields even when PASS: " + untriggered_v->reason);
+
+    // Empty probabilities map falls back to confidence for choice and conservatively bounds p_to_lilia to 1 - confidence.
+    provider::DecisionResult empty_probs_uncertain;
+    empty_probs_uncertain.answers["should_engage"] = {
+        .kind = provider::DecisionQuestionKind::NOUL, .probability = 0.15, .confidence = 0.85};
+    empty_probs_uncertain.answers["addressee"] = {
+        .kind = provider::DecisionQuestionKind::CHOICE, .probability = 0.60, .confidence = 0.60, .choice = "others"};
+    empty_probs_uncertain.answers["mid_burst"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.05, .confidence = 0.95};
+    const auto uncertain_v = chat::evaluate_speaking_gate(empty_probs_uncertain, cfg, true);
+    require(uncertain_v && uncertain_v->action == chat::GateAction::PASS && uncertain_v->to_lilia >= 0.39,
+            "empty probabilities with uncertain others(0.60) conservatively guards p_to_lilia <= 0.40");
+
+    provider::DecisionResult empty_probs_react;
+    empty_probs_react.answers["should_engage"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.70, .confidence = 0.70};
+    empty_probs_react.answers["addressee"] = {
+        .kind = provider::DecisionQuestionKind::CHOICE, .probability = 0.95, .confidence = 0.95, .choice = "group"};
+    empty_probs_react.answers["mid_burst"] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.05, .confidence = 0.95};
+    empty_probs_react.answers["fast_action"] = {
+        .kind = provider::DecisionQuestionKind::CHOICE, .probability = 0.85, .confidence = 0.85, .choice = "react_only"};
+    empty_probs_react.answers["react_emoji"] = {
+        .kind = provider::DecisionQuestionKind::CHOICE, .probability = 0.80, .confidence = 0.80, .choice = "👍"};
+    const auto empty_react_v = chat::evaluate_speaking_gate(empty_probs_react, cfg, true);
+    require(empty_react_v && empty_react_v->action == chat::GateAction::REACT && empty_react_v->react_emoji == "👍" &&
+                empty_react_v->reason.contains("fa=react_only(0.850)"),
+            "empty probabilities falls back to confidence for react_only and confident group(0.95)");
 
     // 5. build_tail_gate_request + evaluate_tail_gate.
     const auto tail_req = chat::build_tail_gate_request(group_info(), rows, {}, 1, 480, true, true, "黑话A");

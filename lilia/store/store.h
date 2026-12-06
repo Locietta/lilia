@@ -140,6 +140,11 @@ struct Store {
     /// Updates `scope` ("global" or "group") for an AI-managed term.
     Result<void> set_jargon_scope(i64 id, std::string_view scope);
 
+    /// Updates `scope` ("global" or "group") for an AI-managed term only while
+    /// `scope` is still unset (`''`). Returns true if updated, false if already
+    /// set concurrently (or manual/missing).
+    Result<bool> set_jargon_scope_if_unset(i64 id, std::string_view scope);
+
     /// A person defines (or redefines) a term; inference leaves it alone.
     Result<void> set_jargon_manual(std::string_view content, std::string_view meaning, i64 now);
 

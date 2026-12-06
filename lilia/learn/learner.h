@@ -111,7 +111,7 @@ std::optional<std::vector<Rejected>> parse_review(const std::vector<provider::Ou
 provider::DecisionRequest build_review_decision(const std::vector<Learned> &learned, const std::vector<Line> &lines = {},
                                                 std::string_view self_name = {});
 
-/// nullopt when any candidate answer is missing from the decision result.
+/// nullopt when any candidate answer is missing or carries an unknown choice.
 std::optional<std::vector<Rejected>> parse_review_decision(const provider::DecisionResult &result, const std::vector<Learned> &learned,
                                                            double keep_threshold, double behaviour_threshold);
 

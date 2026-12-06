@@ -417,12 +417,24 @@ deadline (2026-10-11).
 Model calls (2026-10-11):
 
 - Per-link `provider::FallbackBreaker` (`provider/cooldown.*`, shared across
-  `call_chat`, `provider::Chain` and `provider::DecisionChain`) puts failing
-  endpoints into tiered cooldowns (hard/quota/auth 30–60 min, 429 1–10 min,
-  soft after two consecutive failures 2–10 min) with single-flight probes;
-  `ErrorCode::QUOTA_EXHAUSTED` fails over immediately without retrying, while
-  request-intrinsic errors (`400`/`422`/`CONTEXT_EXHAUSTED`/`INVALID_REQUEST`)
-  never cool down a healthy link.
+  `call_chat`, `provider::Chain` and `provider::DecisionChain`, including
+  single-link decision chains) puts failing endpoints into tiered cooldowns
+  (hard/quota/auth 30–60 min, 429 1–10 min, soft after two consecutive failures
+  2–10 min) with send-time re-check, single-flight probe exclusivity, monotonic
+  link epochs (so stale late responses cannot clear newer failures), and
+  concurrent failure deduplication; `ErrorCode::QUOTA_EXHAUSTED` (even on HTTP
+  400 billing/quota responses) fails over immediately without retrying, while
+  request-intrinsic errors (`400`/`422`/`CONTEXT_EXHAUSTED`/`INVALID_REQUEST`/
+  `CONTENT_BLOCKED`) never cool down a healthy link. Homogeneous
+  `DecisionChain` short-circuits request-intrinsic failures instead of cascading
+  across fallbacks, budgets per-link timeouts within `DecisionRequest::total_budget`
+  without letting budget-truncated timeouts trip the shared breaker, records
+  per-link failure telemetry in `llm_calls`, and propagates outer coroutine
+  cancellation cleanly out of `with_timeout(settle(...))`. Heterogeneous
+  `Chain` only short-circuits local `ErrorCode::INVALID_REQUEST`. Single-image
+  `CONTENT_BLOCKED` failures are negative-cached in `PictureCache`
+  (`decision_blocked_by_sha1`) while ambient-image skip results are scoped per
+  chat/row (`ChatState::ambient_by_row`).
 - The summary recall runs before the model loop (in parallel with round-0
   expression retrieval).
 - `provider::Usage::input_tokens` and `llm_calls.input_tokens` universally store

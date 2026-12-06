@@ -120,25 +120,33 @@ Task<Result<std::vector<provider::OutputItem>>> call_chat(Responder *r, std::str
     }
     std::optional<Error> context_error;
     std::optional<Error> last_error;
+    bool attempted = false;
     for (const usize idx : plan.candidates) {
-        auto guard = r->chat_breaker.begin_attempt(idx);
+        auto guard = r->chat_breaker.begin_attempt(idx, plan.allow_early_probe);
+        if (!guard) continue;
+        attempted = true;
         provider::Provider &provider = idx == 0 ? r->model : r->fallbacks[idx - 1].provider;
         const std::string &model = idx == 0 ? r->config.model.model : r->fallbacks[idx - 1].model;
         if (idx > 0) log::warn("model fallback for {}: {}", describe(chat), model);
         Error failure;
         auto items = co_await call_model(r, provider, model, purpose, chat, history, tools, &failure);
         if (items) {
-            r->chat_breaker.record_success(idx);
+            r->chat_breaker.record_success(idx, guard.epoch);
             guard.release();
             co_return *std::move(items);
         }
-        const auto rested = r->chat_breaker.record_failure(idx, failure);
+        const auto rested = r->chat_breaker.record_failure(idx, failure, guard.epoch);
         guard.release();
         if (rested > 0) {
             log::warn("model {} is resting for {}s; other links answer meanwhile", model, rested);
         }
         if (failure.code == ErrorCode::CONTEXT_EXHAUSTED && !context_error) context_error = failure;
         last_error = std::move(failure);
+    }
+    if (!attempted) {
+        log::warn("all chat models cooling down for {}; earliest retry in {}s", describe(chat), plan.retry_in_seconds);
+        co_return lighter::outcome_error(
+            Error::api("cooldown", std::format("all chat models cooling down; earliest retry in {}s", plan.retry_in_seconds), "", true));
     }
     if (context_error) co_return lighter::outcome_error(*std::move(context_error));
     co_return lighter::outcome_error(last_error ? *std::move(last_error) : Error::protocol("chat model call failed"));

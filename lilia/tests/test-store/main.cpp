@@ -442,6 +442,37 @@ void test_jargon_store_and_versions() {
             "active_jargon returns confirmed terms and ChatKey lists in bulk");
 }
 
+void test_jargon_scope_if_unset() {
+    auto db = store::Store::open_memory();
+    require(db.has_value(), "open jargon scope store");
+    const store::ChatKey g1{.type = "group", .id = 1};
+
+    auto legacy = *db->add_jargon_hit("遗留词", g1, "g1", 100, 5);
+    require(db->set_jargon_inference(legacy.id, "历史释义", 1, 4, false, "").has_value(), "infer without scope");
+    require((*db->jargon_by_content("遗留词"))->scope.empty(), "scope starts unset");
+
+    const u64 jv0 = db->jargon_version;
+    auto first = db->set_jargon_scope_if_unset(legacy.id, "global");
+    require(first.has_value() && *first && (*db->jargon_by_content("遗留词"))->scope == "global" && db->jargon_version == jv0 + 1,
+            "set_jargon_scope_if_unset updates unset scope and bumps jargon_version");
+
+    auto second = db->set_jargon_scope_if_unset(legacy.id, "group");
+    require(second.has_value() && !*second && (*db->jargon_by_content("遗留词"))->scope == "global" && db->jargon_version == jv0 + 1,
+            "set_jargon_scope_if_unset preserves existing global scope and returns false");
+
+    auto local = *db->add_jargon_hit("群私梗", g1, "g1", 101, 5);
+    require(db->set_jargon_inference(local.id, "本群外号", 1, 4, false, "group").has_value(), "infer group scope");
+    auto conflict = db->set_jargon_scope_if_unset(local.id, "global");
+    require(conflict.has_value() && !*conflict && (*db->jargon_by_content("群私梗"))->scope == "group",
+            "set_jargon_scope_if_unset preserves existing group scope");
+
+    require(db->set_jargon_manual("人工词", "人工释义", 102).has_value(), "manual jargon");
+    const auto manual = *db->jargon_by_content("人工词");
+    auto manual_res = db->set_jargon_scope_if_unset(manual->id, "group");
+    require(manual_res.has_value() && !*manual_res && (*db->jargon_by_content("人工词"))->scope == "global",
+            "set_jargon_scope_if_unset never modifies MANUAL jargon");
+}
+
 void test_messages_media_batch() {
     auto db = store::Store::open_memory();
     require(db.has_value(), "open batch media store");
@@ -641,6 +672,7 @@ int main() {
         test_fact_mutation_scope();
         test_config();
         test_jargon_store_and_versions();
+        test_jargon_scope_if_unset();
         test_messages_media_batch();
         test_hot_path_primitives();
         lighter::EventLoop loop;
