@@ -15,11 +15,13 @@ is ignored) and delete it when done.
 """
 
 import argparse
+import contextlib
 import html
 import json
 import os
 import random
 import sqlite3
+from pathlib import Path
 
 PAGE = """<!doctype html>
 <html lang="zh"><head><meta charset="utf-8"><title>lilia addressee labels</title>
@@ -95,13 +97,17 @@ def main():
     parser.add_argument("--db", help="a lilia.db to read instead of the data dir's")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
-    path = os.path.expanduser(args.db or os.path.join(args.data_dir, "lilia.db"))
-    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    rows = db.execute(
-        "SELECT id, message_id, sender_id, sender_name, text, from_self, segments FROM messages "
-        "WHERE chat_type = 'group' AND chat_id = ? ORDER BY id",
-        (args.group,),
-    ).fetchall()
+    path = (
+        Path(args.db or os.path.join(args.data_dir, "lilia.db")).expanduser().resolve()
+    )
+    with contextlib.closing(
+        sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+    ) as db:
+        rows = db.execute(
+            "SELECT id, message_id, sender_id, sender_name, text, from_self, segments FROM messages "
+            "WHERE chat_type = 'group' AND chat_id = ? ORDER BY id",
+            (args.group,),
+        ).fetchall()
     index = {row[0]: i for i, row in enumerate(rows)}
     # People's lines (not hers, not notices).
     candidates = [row for row in rows if not row[5] and row[2] != 0]
@@ -149,10 +155,17 @@ def main():
                 {"text": text, "target": other[0] == row[0], "self": bool(other[5])}
             )
         items.append({"chat_id": args.group, "message_id": row[1], "lines": lines})
-    page = PAGE.replace("__ITEMS__", json.dumps(items, ensure_ascii=False))
-    with open(args.out, "w", encoding="utf-8") as out:
-        out.write(page)
-    os.chmod(args.out, 0o600)
+    page = PAGE.replace(
+        "__ITEMS__", json.dumps(items, ensure_ascii=False).replace("</", "<\\/")
+    )
+    if os.name == "posix":
+        fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(page)
+        os.chmod(args.out, 0o600)
+    else:
+        with open(args.out, "w", encoding="utf-8") as out:
+            out.write(page)
     print(f"{len(items)} lines -> {args.out}")
 
 

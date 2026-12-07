@@ -1,6 +1,2 @@
-Diagnostics:
-  Suppress:
-    - "unused-includes"
-
 CompileFlags:
-  Add: ["/clang:-std=c++26"]
+  Add: ["-std=c++26"]

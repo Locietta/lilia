@@ -2,10 +2,11 @@
 """Install project git hooks by symlinking hooks/ into .git/hooks/.
 
 Usage:
-    uv run scripts/setup_hooks.py
+    python scripts/setup_hooks.py
 """
 
 import os
+import shutil
 import subprocess
 import sys
 
@@ -35,10 +36,15 @@ def main():
         if os.path.lexists(dst):
             os.remove(dst)
 
-        # Use a relative symlink so the repo stays relocatable.
+        # Use a relative symlink so the repo stays relocatable; fall back to a
+        # copy on Windows when Developer Mode / symlink privilege is absent.
         rel = os.path.relpath(src, dst_dir)
-        os.symlink(rel, dst)
-        print(f"  {name} -> {rel}")
+        try:
+            os.symlink(rel, dst)
+            print(f"  {name} -> {rel}")
+        except OSError:
+            shutil.copy2(src, dst)
+            print(f"  {name} (copied from {rel}; rerun after hook updates)")
 
     print(f"\nInstalled {len(hooks)} hook(s).")
     return 0

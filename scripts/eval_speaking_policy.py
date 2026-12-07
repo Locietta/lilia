@@ -302,7 +302,7 @@ def compose_prompt(template: str, group_prompt: str) -> str:
 
 
 def make_run_config(base: dict[str, Any], data_dir: Path) -> dict[str, Any]:
-    """Deep-copy the base config and change only the four evaluation knobs."""
+    """Deep-copy the base config and change only the evaluation knobs."""
 
     config = copy.deepcopy(base)
     model = config.get("model")
@@ -310,6 +310,9 @@ def make_run_config(base: dict[str, Any], data_dir: Path) -> dict[str, Any]:
         raise ConfigError("config must contain a model object")
     model["fallbacks"] = []
     model["helper_fallbacks"] = []
+    decision = config.get("decision")
+    if isinstance(decision, dict):
+        decision["enabled"] = False
     config["data_dir"] = str(data_dir)
     return config
 
@@ -364,11 +367,16 @@ def ensure_private_dir(path: Path) -> None:
 def write_private(path: Path, text: str) -> None:
     ensure_private_dir(path.parent)
     try:
-        path.write_text(text, encoding="utf-8", newline="\n")
+        if os.name == "posix":
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+            fd = os.open(path, flags, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(text)
+            os.chmod(path, 0o600)
+        else:
+            path.write_text(text, encoding="utf-8", newline="\n")
     except OSError:
         raise EvalError(f"cannot write output file: {path}") from None
-    if os.name == "posix":
-        os.chmod(path, 0o600)
 
 
 def write_json_private(path: Path, value: Any) -> None:
