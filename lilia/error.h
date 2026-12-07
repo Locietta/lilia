@@ -25,7 +25,6 @@ enum struct ErrorKind {
 
 enum struct ErrorCode {
     NONE,
-    NOT_FOUND,
     AUTH_NOT_CONFIGURED,
     /// The provider rejected the request because its input no longer fits
     /// the model's context window. Only the provider knows its own error

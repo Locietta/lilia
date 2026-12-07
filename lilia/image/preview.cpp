@@ -49,7 +49,6 @@ struct GifControl {
     usize end = 0;
     u8 disposal = 0;
     bool transparent = false;
-    u8 transparent_index = 0;
 };
 
 struct GifFrame {
@@ -119,7 +118,6 @@ std::optional<GifInfo> gif_info(std::string_view bytes, u64 pixels_per_frame, u6
                 if (byte(payload) == 4) {
                     control.disposal = (byte(payload + 1) >> 2) & 7;
                     control.transparent = (byte(payload + 1) & 1) != 0;
-                    if (control.transparent) control.transparent_index = byte(payload + 4);
                 }
             } else if (extension == 0x01) {
                 // Plain text is a graphic rendering block too, so it consumes

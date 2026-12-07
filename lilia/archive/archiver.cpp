@@ -1,7 +1,6 @@
 #include "archiver.h"
 
 #include <algorithm>
-#include <array>
 #include <cctype>
 #include <chrono>
 #include <format>
@@ -9,14 +8,13 @@
 #include <system_error>
 #include <tuple>
 #include <utility>
-#include <variant>
 
 #include <curl/curl.h>
 #include <glaze/json.hpp>
 
-#include <lighter/async/runtime/timeout.h>
 #include <lighter/http/bound_client.h>
 
+#include <lilia/async.h>
 #include <lilia/log.h>
 #include <lilia/net/codec.h>
 #include <lilia/onebot/message.h>
@@ -43,7 +41,6 @@ using FetchResult = lighter::Outcome<Fetched, FetchError>;
 struct FileInfo {
     std::optional<std::string> file;
     std::optional<std::string> url;
-    std::optional<std::string> file_name;
 };
 
 struct FileUrl {
@@ -153,6 +150,7 @@ Task<Result<void>> write_content(std::filesystem::path target, std::string_view 
     if (ec) co_return lighter::outcome_error(Error::storage("cannot create " + target.parent_path().string() + ": " + ec.message()));
     auto temporary = target;
     temporary += std::format(".partial-{}", ++writes);
+    bool write_ok = true;
     {
         std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
         for (usize at = 0; file && at < bytes.size(); at += k_io_chunk) {
@@ -160,7 +158,12 @@ Task<Result<void>> write_content(std::filesystem::path target, std::string_view 
             file.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
             if (at + k_io_chunk < bytes.size()) co_await lighter::yield();
         }
-        if (!file) co_return lighter::outcome_error(Error::storage("cannot write " + temporary.string()));
+        write_ok = static_cast<bool>(file);
+    }
+    if (!write_ok) {
+        std::error_code ignored;
+        std::filesystem::remove(temporary, ignored);
+        co_return lighter::outcome_error(Error::storage("cannot write " + temporary.string()));
     }
     std::filesystem::rename(temporary, target, ec);
     if (ec) {
@@ -402,7 +405,7 @@ Task<> Archiver::wait_for(store::ChatKey chat, std::vector<i64> message_ids, std
         auto event = it->second; // keeps the event alive if archive() finishes meanwhile
         const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
         if (left <= std::chrono::milliseconds(0)) co_return;
-        std::ignore = co_await lighter::with_timeout(event->wait(), left);
+        std::ignore = co_await with_timeout(event->wait(), left);
     }
 }
 

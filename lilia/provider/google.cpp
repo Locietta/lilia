@@ -8,9 +8,11 @@
 
 #include <lighter/async/io/watcher.h>
 
+#include <lilia/json.h>
 #include <lilia/provider/detail/completion_retry.h>
 #include <lilia/provider/detail/error_classify.h>
 #include <lilia/provider/detail/google_protocol.h>
+#include <lilia/text.h>
 
 namespace lilia::google {
 namespace {
@@ -18,16 +20,16 @@ using Json = glz::generic;
 using Object = Json::object_t;
 using Array = Json::array_t;
 
-const Json *field(const Json &value, std::string_view key) {
-    if (!value.is_object()) return nullptr;
-    const auto &object = value.get_object();
-    auto it = object.find(key);
-    return it == object.end() ? nullptr : &it->second;
+void strip_additional_properties(Json &schema) {
+    if (schema.is_object()) {
+        auto &obj = schema.get_object();
+        obj.erase("additionalProperties");
+        for (auto &[key, child] : obj) strip_additional_properties(child);
+    } else if (schema.is_array()) {
+        for (auto &child : schema.get_array()) strip_additional_properties(child);
+    }
 }
-std::string text(const Json &value, std::string_view key) {
-    auto item = field(value, key);
-    return item && item->is_string() ? item->get_string() : std::string();
-}
+
 Result<Json> parse(std::string_view body) {
     Json value;
     if (glz::read<glz::opts{.null_terminated = false}>(value, body))
@@ -49,7 +51,7 @@ Result<Json> thinking_config(const ClientOptions &options) {
         model.remove_prefix(7);
         std::from_chars(model.data(), model.data() + model.size(), generation);
     }
-    auto level = text(config, "thinkingLevel");
+    auto level = string_field(config, "thinkingLevel");
     for (auto &c : level)
         if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
     if (field(config, "thinkingLevel") && level != "MINIMAL" && level != "LOW" && level != "MEDIUM" && level != "HIGH")
@@ -84,8 +86,7 @@ std::optional<std::string> normalize_media_resolution(std::string_view value) {
 
 namespace protocol {
 std::string request_url(const ClientOptions &options) {
-    std::string root = options.base_url;
-    while (root.ends_with('/')) root.pop_back();
+    std::string root(strip_trailing_slash(options.base_url));
     const bool vertex = options.kind == "google-vertex";
     const auto authority = root.find("://");
     const auto path = root.find('/', authority == std::string::npos ? 0 : authority + 3);
@@ -162,7 +163,9 @@ Result<std::string> encode_complete_request(const provider::History &history, co
                     Object inline_part{{"inlineData", Object{{"mimeType", image->media_type}, {"data", image->data}}}};
                     if (image->media_resolution) {
                         auto resolution = normalize_media_resolution(*image->media_resolution);
-                        if (!resolution) return lighter::outcome_error(Error::config("Google mediaResolution must be low, medium or high"));
+                        if (!resolution)
+                            return lighter::outcome_error(
+                                Error::protocol("Google mediaResolution must be low, medium or high", ErrorCode::INVALID_REQUEST));
                         inline_part["mediaResolution"] = Object{{"level", *std::move(resolution)}};
                     }
                     parts.push_back(std::move(inline_part));
@@ -175,7 +178,7 @@ Result<std::string> encode_complete_request(const provider::History &history, co
             for (auto &part : parts) system.push_back(std::move(part));
         } else if (!parts.empty()) {
             const std::string role = !has_outcome && item.role == provider::Role::ASSISTANT ? "model" : "user";
-            if (!contents.empty() && text(contents.back(), "role") == role) {
+            if (!contents.empty() && string_view_field(contents.back(), "role") == role) {
                 auto &tail = contents.back()["parts"].get_array();
                 for (auto &part : parts) tail.push_back(std::move(part));
             } else
@@ -184,9 +187,9 @@ Result<std::string> encode_complete_request(const provider::History &history, co
     }
     if (contents.empty())
         return lighter::outcome_error(Error::protocol("Google request has no conversation contents", ErrorCode::INVALID_REQUEST));
-    if (text(contents.front(), "role") != "user")
+    if (string_view_field(contents.front(), "role") != "user")
         return lighter::outcome_error(Error::protocol("Google request must start with a user turn", ErrorCode::INVALID_REQUEST));
-    if (text(contents.back(), "role") != "user")
+    if (string_view_field(contents.back(), "role") != "user")
         return lighter::outcome_error(Error::protocol("Google request must end with a user turn", ErrorCode::INVALID_REQUEST));
     if (!system.empty()) request["systemInstruction"] = Object{{"parts", std::move(system)}};
     request["contents"] = std::move(contents);
@@ -206,17 +209,17 @@ Result<std::string> encode_complete_request(const provider::History &history, co
     Array declarations;
     for (const auto &tool : tools) {
         if (tool.kind != provider::ToolKind::FUNCTION)
-            return lighter::outcome_error(Error::config("Google client requires function tools"));
+            return lighter::outcome_error(Error::protocol("Google client requires function tools", ErrorCode::INVALID_REQUEST));
         Json schema;
         if (tool.raw_schema)
             schema = *tool.raw_schema;
         else {
             auto encoded = glz::write_json(tool.input_schema);
             if (!encoded || glz::read_json(schema, *encoded))
-                return lighter::outcome_error(Error::protocol("cannot encode Google tool schema"));
+                return lighter::outcome_error(Error::protocol("cannot encode Google tool schema", ErrorCode::INVALID_REQUEST));
         }
         // Gemini's Schema subset does not accept additionalProperties.
-        if (schema.is_object()) schema.get_object().erase("additionalProperties");
+        strip_additional_properties(schema);
         declarations.push_back(Object{{"name", tool.name}, {"description", tool.description}, {"parameters", std::move(schema)}});
     }
     if (!declarations.empty()) {
@@ -229,22 +232,27 @@ Result<std::string> encode_complete_request(const provider::History &history, co
 }
 
 Error decode_status_error(int status, std::string_view body, std::string request_id, std::optional<std::chrono::milliseconds> retry_after) {
-    std::string type, detail = "Google request failed";
+    std::string type;
+    std::string detail = "Google request failed";
     auto value = parse(body);
     const Json *error_object = value ? field(*value, "error") : nullptr;
     if (error_object) {
-        type = text(*error_object, "status");
-        detail = text(*error_object, "message");
+        type = string_field(*error_object, "status");
+        if (auto message = string_field(*error_object, "message"); !message.empty()) detail = std::move(message);
         if (status == 0) {
-            if (auto code = field(*error_object, "code"); code && code->is_number()) status = static_cast<int>(code->get_number());
+            if (const auto parsed_code = provider::detail::safe_http_code(field(*error_object, "code"))) status = *parsed_code;
         }
+    } else if (auto snippet = provider::detail::error_body_snippet(body); !snippet.empty()) {
+        detail = std::move(snippet);
     }
     auto error = Error::http_status(status, std::move(type), std::move(detail), std::move(request_id), retry_after);
-    if (status == 400 && error.api_type == "INVALID_ARGUMENT" && error.detail.contains("The input token count") &&
-        error.detail.contains("exceeds"))
-        error.code = ErrorCode::CONTEXT_EXHAUSTED;
+    if (status == 0 && (error.api_type == "UNAVAILABLE" || error.api_type == "RESOURCE_EXHAUSTED" || error.api_type == "INTERNAL")) {
+        error.transient = true;
+    }
+    provider::detail::classify_google_context_exhausted(error);
     if (error_object) provider::detail::apply_google_error_details(*error_object, error);
     provider::detail::classify_quota_error(error);
+    provider::detail::classify_content_blocked(error);
     return error;
 }
 
@@ -254,13 +262,10 @@ Result<provider::ProviderCallCompletion> decode_response(std::string_view body, 
     if (!value) return lighter::outcome_error(std::move(value).error());
     if (field(*value, "error")) return lighter::outcome_error(decode_status_error(0, body));
     provider::ProviderCallCompletion done{.model = std::string(model)};
-    done.request_id = text(*value, "responseId");
-    if (auto version = text(*value, "modelVersion"); !version.empty()) done.model = std::move(version);
+    done.request_id = string_field(*value, "responseId");
+    if (auto version = string_field(*value, "modelVersion"); !version.empty()) done.model = std::move(version);
     if (auto usage = field(*value, "usageMetadata")) {
-        const auto count = [&](std::string_view key) -> u64 {
-            const auto n = field(*usage, key);
-            return n && n->is_number() && n->get_number() >= 0 ? static_cast<u64>(n->get_number()) : 0;
-        };
+        const auto count = [&](std::string_view key) -> u64 { return provider::detail::safe_usage_count(field(*usage, key)); };
         const u64 prompt_tokens = count("promptTokenCount");
         const u64 cached_tokens = std::min(count("cachedContentTokenCount"), prompt_tokens);
         done.usage.input_tokens = prompt_tokens - cached_tokens;
@@ -270,15 +275,15 @@ Result<provider::ProviderCallCompletion> decode_response(std::string_view body, 
     }
     const auto candidates = field(*value, "candidates");
     if (!candidates || !candidates->is_array() || candidates->get_array().empty()) {
-        if (const auto feedback = field(*value, "promptFeedback"); feedback && !text(*feedback, "blockReason").empty()) {
+        if (const auto feedback = field(*value, "promptFeedback"); feedback && !string_view_field(*feedback, "blockReason").empty()) {
             done.stop = provider::StopKind::REFUSED;
-            done.stop_detail = text(*feedback, "blockReason");
+            done.stop_detail = string_field(*feedback, "blockReason");
             return done;
         }
         return lighter::outcome_error(Error::protocol("Google response has no candidates"));
     }
     const auto &candidate = candidates->get_array().front();
-    done.stop_detail = text(candidate, "finishReason");
+    done.stop_detail = string_field(candidate, "finishReason");
     if (done.stop_detail == "STOP")
         done.stop = provider::StopKind::DONE;
     else if (done.stop_detail == "MAX_TOKENS")
@@ -298,12 +303,14 @@ Result<provider::ProviderCallCompletion> decode_response(std::string_view body, 
             const std::string id = prefix + std::to_string(index++);
             const bool thought = field(part, "thought") && field(part, "thought")->is_boolean() && field(part, "thought")->get_boolean();
             if (thought || field(part, "thoughtSignature")) {
+                auto encoded_part = glz::write_json(part);
+                if (!encoded_part) return lighter::outcome_error(Error::protocol("cannot re-encode Google opaque part"));
                 items.push_back(provider::ProviderOpaqueItem{.id = {id + "-opaque"},
-                                                             .part = {.provider_tag = "google", .payload = glz::write_json(part).value()}});
+                                                             .part = {.provider_tag = "google", .payload = *std::move(encoded_part)}});
             }
             if (const auto call = field(part, "functionCall")) {
                 const auto args = field(*call, "args");
-                const auto name = text(*call, "name");
+                const auto name = string_field(*call, "name");
                 if (name.empty() || (args && !args->is_object()))
                     return lighter::outcome_error(Error::protocol("invalid Google functionCall"));
                 items.push_back(
@@ -342,18 +349,14 @@ lighter::Task<provider::ProviderCallCompletion, Error> Client::complete(const pr
             if (!auth.bearer_token.empty()) request.bearer_auth(auth.bearer_token);
             auto response = co_await std::move(request).send();
             if (!response) co_await lighter::fail(Error::http(std::move(response).error()));
+            const auto request_id = std::string(response->header_value("x-request-id").value_or(""));
             if (!response->ok()) {
-                std::optional<std::chrono::milliseconds> retry_after;
-                if (const auto header = response->header_value("retry-after")) {
-                    u32 seconds = 0;
-                    const auto parsed = std::from_chars(header->data(), header->data() + header->size(), seconds);
-                    if (parsed.ec == std::errc{} && parsed.ptr == header->data() + header->size())
-                        retry_after = std::chrono::seconds(seconds);
-                }
-                co_await lighter::fail(protocol::decode_status_error(
-                    response->status, response->text(), std::string(response->header_value("x-request-id").value_or("")), retry_after));
+                co_await lighter::fail(
+                    protocol::decode_status_error(response->status, response->text(), request_id,
+                                                  provider::detail::parse_retry_after(response->header_value("retry-after"))));
             }
             auto result = protocol::decode_response(response->text(), callbacks, options.model);
+            if (result.has_error() && result.error().request_id.empty()) result.error().request_id = request_id;
             output_emitted = result.has_value();
             co_return co_await lighter::or_fail(std::move(result));
         },

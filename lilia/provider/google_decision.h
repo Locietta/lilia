@@ -18,7 +18,6 @@ struct ClientOptions {
     std::string provider = "google";
     std::string base_url = "https://generativelanguage.googleapis.com";
     std::string model = "gemini-decision-1";
-    std::string user_agent;
     usize max_retries = 1;
     std::chrono::milliseconds initial_retry_delay{300};
 };
@@ -33,7 +32,7 @@ Error decode_status_error(int status, std::string_view body, std::string request
 
 } // namespace protocol
 
-/// Client for Google's Gemini Decisions API (/v1beta/decisions).
+/// Client for Gemini Decisions (/v1beta/decisions) and OpenCode SystemOne (/systemone/v1/systemone).
 struct Client {
     explicit Client(ClientOptions options);
     lighter::Task<provider::DecisionResult, Error> decide(const provider::DecisionRequest &request);

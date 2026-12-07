@@ -104,6 +104,15 @@ Result<Config> parse_config(std::string_view text) {
     if (auto ec = glz::read<k_config_opts>(config, text)) {
         return lighter::outcome_error(Error::config("invalid config: " + glz::format_error(ec, text)));
     }
+    if (config.onebot.port < 1 || config.onebot.port > 65535) {
+        return lighter::outcome_error(Error::config("onebot.port must be in 1..65535"));
+    }
+    if (config.log_level != "debug" && config.log_level != "info" && config.log_level != "warn" && config.log_level != "error") {
+        return lighter::outcome_error(Error::config("log_level must be \"debug\", \"info\", \"warn\" or \"error\""));
+    }
+    if (!config.model.max_tokens || !config.model.timeout_seconds || !config.model.search_timeout_seconds) {
+        return lighter::outcome_error(Error::config("model: max_tokens, timeout_seconds and search_timeout_seconds must be positive"));
+    }
     if (config.memory.instruction_mode != "inline" && config.memory.instruction_mode != "field" &&
         config.memory.instruction_mode != "none") {
         return lighter::outcome_error(Error::config("memory.instruction_mode must be \"inline\", \"field\" or \"none\""));
@@ -147,6 +156,25 @@ Result<Config> parse_config(std::string_view text) {
             return lighter::outcome_error(Error::config("search.engines: kind must be \"deepseek\", \"tavily\" or \"exa\""));
     }
     const auto in_unit = [](double value) { return value >= 0.0 && value <= 1.0; };
+    if (!in_unit(config.chat.unaddressed_drop_probability) || !in_unit(config.chat.typos.error_rate) ||
+        !in_unit(config.chat.typos.tone_error_rate) || !in_unit(config.chat.typos.word_replace_rate)) {
+        return lighter::outcome_error(Error::config("chat: probabilities must be in [0, 1]"));
+    }
+    const auto is_valid_http_url = [](std::string_view url) {
+        if (!url.starts_with("http://") && !url.starts_with("https://")) return false;
+        const auto scheme_end = url.find("://");
+        const auto rest = url.substr(scheme_end + 3);
+        return !rest.empty() && rest.front() != '/' && rest.find_first_of(" \t\r\n") == std::string_view::npos;
+    };
+    const auto valid_optional_url = [&](std::string_view url) { return url.empty() || is_valid_http_url(url); };
+    if (!is_valid_http_url(model.base_url) || !valid_optional_url(model.chat_base_url) ||
+        !valid_optional_url(config.search.hosted.base_url) ||
+        !std::ranges::all_of(model.fallbacks, [&](const ModelFallback &f) { return valid_optional_url(f.base_url); }) ||
+        !std::ranges::all_of(model.helper_fallbacks, [&](const ModelFallback &f) { return valid_optional_url(f.base_url); }) ||
+        !std::ranges::all_of(config.search.engines, [&](const SearchEngineConfig &e) { return valid_optional_url(e.url); }) ||
+        (!is_reference(config.memory.embedding_url) && !valid_optional_url(config.memory.embedding_url))) {
+        return lighter::outcome_error(Error::config("endpoint URLs must be valid http(s) URLs"));
+    }
     const auto &dec = config.decision;
     const auto known_decision_provider = [](const std::string &kind) { return kind == "google" || kind == "opencode"; };
     if (!known_decision_provider(dec.provider) ||
@@ -163,12 +191,6 @@ Result<Config> parse_config(std::string_view text) {
         !in_unit(dec.image_resolution_high_threshold) || !in_unit(dec.image_skip_threshold)) {
         return lighter::outcome_error(Error::config("decision: thresholds must be in [0, 1]"));
     }
-    const auto is_valid_http_url = [](std::string_view url) {
-        if (!url.starts_with("http://") && !url.starts_with("https://")) return false;
-        const auto scheme_end = url.find("://");
-        const auto rest = url.substr(scheme_end + 3);
-        return !rest.empty() && rest.front() != '/' && rest.find_first_of(" \t\r\n") == std::string_view::npos;
-    };
     const auto same_decision_auth_domain = [](std::string_view decision_provider, std::string_view model_provider) {
         if (decision_provider == "opencode") return model_provider == "opencode";
         if (decision_provider == "google") return model_provider == "google";
@@ -208,7 +230,7 @@ Result<Config> parse_config(std::string_view text) {
 
 Result<Config> load_config(const std::filesystem::path &path, bool resolve_secrets) {
     std::ifstream file(path, std::ios::binary);
-    if (!file) return lighter::outcome_error(Error::config("cannot read " + path.string(), ErrorCode::NOT_FOUND));
+    if (!file) return lighter::outcome_error(Error::config("cannot read " + path.string()));
     std::ostringstream buffer;
     buffer << file.rdbuf();
 
@@ -227,16 +249,19 @@ Result<Config> load_config(const std::filesystem::path &path, bool resolve_secre
         return config;
     }
 
+    const auto disabled_field = [&](std::string_view field) {
+        return (!config->memory.enabled && field.starts_with("memory.")) || (!config->decision.enabled && field.starts_with("decision.")) ||
+               (!config->mcp.enabled && field.starts_with("mcp."));
+    };
     const auto literal = [](const std::string &secret) { return !secret.empty() && !is_reference(secret); };
-    if (std::ranges::any_of(secrets, [&](const auto &entry) { return literal(*entry.first); })) {
+    if (std::ranges::any_of(secrets, [&](const auto &entry) { return !disabled_field(entry.second) && literal(*entry.first); })) {
         auto checked = check_private(path);
         if (checked.has_error()) return lighter::outcome_error(std::move(checked).error());
     }
     auto fields = secrets;
     fields.insert(fields.end(), references.begin(), references.end());
     for (const auto &[secret, field] : fields) {
-        if ((!config->memory.enabled && field.starts_with("memory.") && is_reference(*secret)) ||
-            (!config->decision.enabled && field.starts_with("decision.") && is_reference(*secret))) {
+        if (disabled_field(field) && is_reference(*secret)) {
             secret->clear();
             continue;
         }

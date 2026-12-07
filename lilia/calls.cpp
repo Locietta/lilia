@@ -5,25 +5,13 @@
 #include <utility>
 #include <variant>
 
-#include <lighter/async/runtime/timeout.h>
-
+#include <lilia/async.h>
 #include <lilia/log.h>
 #include <lilia/net/codec.h>
 
 namespace lilia {
 
 using lighter::Task;
-
-namespace {
-
-/// with_timeout takes lighter's error type; hand the outcome through as a value.
-template <typename T>
-Task<Result<T>> settle(lighter::Task<T, Error> call) {
-    auto outcome = co_await std::move(call);
-    co_return outcome;
-}
-
-} // namespace
 
 std::string session_id(const store::ChatKey &chat) {
     return "lilia-" + net::sha1_hex(std::format("{}:{}", chat.type, chat.id)).substr(0, 16);
@@ -35,12 +23,10 @@ Task<Result<std::vector<provider::OutputItem>>> call_recorded(provider::Provider
     std::vector<provider::OutputItem> items;
     const provider::StreamCallbacks callbacks{.on_item_completed = [&items](const provider::OutputItem &item) { items.push_back(item); }};
     const provider::CallContext context{.session = session_id(call.chat)};
-    auto settled = co_await lighter::with_timeout(settle(provider->complete(history, tools, callbacks, context)), deadline);
-    if (settled.is_cancelled()) co_await lighter::cancel();
-    auto completion = settled.has_error() ?
-                          Result<provider::ProviderCallCompletion>(lighter::outcome_error(
-                              Error::api("timeout", std::format("the call exceeded its {}s deadline", deadline.count()), "", true))) :
-                          *std::move(settled);
+    auto settled = co_await with_timeout(provider->complete(history, tools, callbacks, context), deadline);
+    auto completion = !settled ? Result<provider::ProviderCallCompletion>(lighter::outcome_error(Error::api(
+                                     "timeout", std::format("the call exceeded its {}s deadline", deadline.count()), "", true))) :
+                                 *std::move(settled);
     if (completion.has_error()) {
         call.error = completion.error().message();
         call.request_id = completion.error().request_id;
@@ -96,9 +82,8 @@ Task<Result<provider::DecisionResult>> decide_recorded(provider::DecisionClient 
     const auto deadline_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline);
     const auto outer_deadline =
         deadline_ms.count() > 0 ? deadline_ms + std::chrono::milliseconds(std::clamp<i64>(deadline_ms.count() / 10, 50, 300)) : deadline_ms;
-    auto settled = co_await lighter::with_timeout(settle(client->decide(effective)), outer_deadline);
-    if (settled.is_cancelled()) co_await lighter::cancel();
-    const bool outer_timeout = settled.has_error();
+    auto settled = co_await with_timeout(client->decide(effective), outer_deadline);
+    const bool outer_timeout = !settled;
     auto decision = outer_timeout ?
                         Result<provider::DecisionResult>(lighter::outcome_error(Error::api(
                             "timeout", std::format("the decision call exceeded its {}s deadline", deadline.count()), "", true))) :
@@ -132,6 +117,13 @@ std::string answer_text(const std::vector<provider::OutputItem> &items) {
         }
     }
     return answer;
+}
+
+const glz::generic *tool_input(const std::vector<provider::OutputItem> &items, std::string_view name) {
+    for (const auto &item : items) {
+        if (const auto *call = std::get_if<provider::ToolCallItem>(&item); call && call->call.name == name) return &call->call.input;
+    }
+    return nullptr;
 }
 
 } // namespace lilia

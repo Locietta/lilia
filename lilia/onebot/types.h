@@ -2,7 +2,6 @@
 
 #include <optional>
 #include <string>
-#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -34,7 +33,6 @@ struct Sender {
     i64 user_id = 0;
     std::string nickname;
     std::string card;
-    std::string role;
 };
 
 struct MessageEvent {

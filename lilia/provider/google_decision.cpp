@@ -1,7 +1,6 @@
 #include "google_decision.h"
 
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <limits>
 #include <utility>
@@ -11,7 +10,9 @@
 
 #include <lighter/async/io/watcher.h>
 
+#include <lilia/json.h>
 #include <lilia/provider/detail/error_classify.h>
+#include <lilia/text.h>
 
 namespace lilia::google_decision {
 namespace {
@@ -21,82 +22,6 @@ using Object = Json::object_t;
 using Array = Json::array_t;
 
 constexpr std::chrono::seconds k_longest_retry_wait{5};
-constexpr usize k_max_error_snippet_bytes = 240;
-constexpr double k_max_safe_json_int = 9'007'199'254'740'992.0; // 2^53
-
-std::string to_lower_ascii(std::string_view input) {
-    std::string out(input);
-    for (char &c : out) {
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    }
-    return out;
-}
-
-std::string body_snippet(std::string_view raw) {
-    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t' || raw.front() == '\r' || raw.front() == '\n')) {
-        raw.remove_prefix(1);
-    }
-    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t' || raw.back() == '\r' || raw.back() == '\n')) {
-        raw.remove_suffix(1);
-    }
-    if (raw.empty()) return {};
-    const bool truncated = raw.size() > k_max_error_snippet_bytes;
-    auto slice = truncated ? raw.substr(0, k_max_error_snippet_bytes) : raw;
-    if (truncated) {
-        while (!slice.empty() && (static_cast<unsigned char>(slice.back()) & 0xC0) == 0x80) {
-            slice.remove_suffix(1);
-        }
-        if (!slice.empty() && (static_cast<unsigned char>(slice.back()) & 0x80) != 0) {
-            slice.remove_suffix(1);
-        }
-    }
-    std::string out(slice);
-    for (char &c : out) {
-        if (c == '\r' || c == '\n') c = ' ';
-    }
-    if (truncated) out += "...";
-    return out;
-}
-
-std::optional<int> safe_http_code(const Json *value) {
-    if (!value || !value->is_number()) return std::nullopt;
-    const double number = value->get_number();
-    if (!std::isfinite(number) || std::trunc(number) != number) return std::nullopt;
-    if (number < 100.0 || number > 999.0) return std::nullopt;
-    return static_cast<int>(number);
-}
-
-u64 safe_usage_count(const Json *value) {
-    if (!value || !value->is_number()) return 0;
-    const double number = value->get_number();
-    if (!std::isfinite(number) || number < 0.0 || number > k_max_safe_json_int) return 0;
-    return static_cast<u64>(number);
-}
-
-void classify_content_blocked(Error &error) {
-    if (error.code != ErrorCode::NONE || error.kind != ErrorKind::HTTP_STATUS || error.status != 400) return;
-    const auto lower_type = to_lower_ascii(error.api_type);
-    if (lower_type == "prohibited_content") {
-        error.code = ErrorCode::CONTENT_BLOCKED;
-        return;
-    }
-    const auto lower_detail = to_lower_ascii(error.detail);
-    if (lower_detail.contains("prohibited_content") || lower_detail.contains("input blocked") || lower_detail.contains("violates google")) {
-        error.code = ErrorCode::CONTENT_BLOCKED;
-    }
-}
-
-const Json *field(const Json &value, std::string_view key) {
-    if (!value.is_object()) return nullptr;
-    const auto &object = value.get_object();
-    const auto it = object.find(key);
-    return it == object.end() ? nullptr : &it->second;
-}
-
-std::string text(const Json &value, std::string_view key) {
-    const auto *item = field(value, key);
-    return item && item->is_string() ? item->get_string() : std::string();
-}
 
 Result<Json> parse(std::string_view body) {
     Json value;
@@ -118,8 +43,7 @@ bool valid_probability(const Json *value, double &out) {
 namespace protocol {
 
 std::string request_url(const ClientOptions &options) {
-    std::string root = options.base_url;
-    while (root.ends_with('/')) root.pop_back();
+    std::string root(strip_trailing_slash(options.base_url));
     if (options.provider == "opencode") {
         if (root.ends_with("/systemone")) return root;
         if (root.ends_with("/systemone/v1") || root.ends_with("/v1")) return root + "/systemone";
@@ -209,20 +133,24 @@ Error decode_status_error(int status, std::string_view body, std::string request
     auto value = parse(body);
     const Json *error_object = value ? field(*value, "error") : nullptr;
     if (error_object) {
-        type = text(*error_object, "status");
-        if (type.empty()) type = text(*error_object, "type");
-        if (type.empty()) type = text(*error_object, "code");
-        if (auto message = text(*error_object, "message"); !message.empty()) detail = std::move(message);
+        type = string_field(*error_object, "status");
+        if (type.empty()) type = string_field(*error_object, "type");
+        if (type.empty()) type = string_field(*error_object, "code");
+        if (auto message = string_field(*error_object, "message"); !message.empty()) detail = std::move(message);
         if (status == 0) {
-            if (const auto parsed_code = safe_http_code(field(*error_object, "code"))) status = *parsed_code;
+            if (const auto parsed_code = provider::detail::safe_http_code(field(*error_object, "code"))) status = *parsed_code;
         }
-    } else if (auto snippet = body_snippet(body); !snippet.empty()) {
+    } else if (auto snippet = provider::detail::error_body_snippet(body); !snippet.empty()) {
         detail = std::move(snippet);
     }
     auto error = Error::http_status(status, std::move(type), std::move(detail), std::move(request_id), retry_after);
+    if (status == 0 && (error.api_type == "UNAVAILABLE" || error.api_type == "RESOURCE_EXHAUSTED" || error.api_type == "INTERNAL")) {
+        error.transient = true;
+    }
+    provider::detail::classify_google_context_exhausted(error);
     if (error_object) provider::detail::apply_google_error_details(*error_object, error);
     provider::detail::classify_quota_error(error);
-    classify_content_blocked(error);
+    provider::detail::classify_content_blocked(error);
     return error;
 }
 
@@ -232,9 +160,9 @@ Result<provider::DecisionResult> decode_response(std::string_view body, const pr
     if (field(*value, "error")) return lighter::outcome_error(decode_status_error(0, body));
 
     provider::DecisionResult out{.model = std::string(model)};
-    if (auto returned_model = text(*value, "model"); !returned_model.empty()) out.model = std::move(returned_model);
+    if (auto returned_model = string_field(*value, "model"); !returned_model.empty()) out.model = std::move(returned_model);
     if (const auto *usage = field(*value, "usage")) {
-        const auto count = [&](std::string_view key) -> u64 { return safe_usage_count(field(*usage, key)); };
+        const auto count = [&](std::string_view key) -> u64 { return provider::detail::safe_usage_count(field(*usage, key)); };
         out.usage.input_tokens = count("total_input_tokens");
         if (out.usage.input_tokens == 0) out.usage.input_tokens = count("input_tokens");
         out.usage.output_tokens = count("total_output_tokens");
@@ -255,7 +183,7 @@ Result<provider::DecisionResult> decode_response(std::string_view body, const pr
         const auto *raw = field(*answers, id);
         if (!raw || !raw->is_object())
             return lighter::outcome_error(Error::protocol("Gemini Decisions response missing answer for question: " + id));
-        const auto kind_text = text(*raw, "type");
+        const auto kind_text = string_view_field(*raw, "type");
         provider::DecisionAnswer parsed{.kind = spec.kind};
         if (spec.kind == provider::DecisionQuestionKind::NOUL) {
             if (!kind_text.empty() && kind_text != "noul")
@@ -267,7 +195,7 @@ Result<provider::DecisionResult> decode_response(std::string_view body, const pr
         } else {
             if (!kind_text.empty() && kind_text != "choice")
                 return lighter::outcome_error(Error::protocol("unexpected answer type for choice question: " + id));
-            parsed.choice = text(*raw, "choice");
+            parsed.choice = string_field(*raw, "choice");
             if (parsed.choice.empty()) return lighter::outcome_error(Error::protocol("missing choice value for question: " + id));
             if (!spec.criteria.contains(parsed.choice)) {
                 return lighter::outcome_error(Error::protocol("unknown choice value for question " + id + ": " + parsed.choice));
@@ -310,32 +238,29 @@ lighter::Task<provider::DecisionResult, Error> Client::decide(const provider::De
             const auto &token = !auth.bearer_token.empty() ? auth.bearer_token : auth.api_key;
             if (!token.empty()) http.bearer_auth(token);
             http.header("x-opencode-session", "lilia-decision");
-            http.header("user-agent", options.user_agent.empty() ? "lilia/" + std::string(xmake::version::version) : options.user_agent);
+            http.user_agent("lilia/" + std::string(xmake::version::version));
         } else {
             if (!auth.api_key.empty()) http.header("x-goog-api-key", auth.api_key);
             if (!auth.bearer_token.empty()) http.bearer_auth(auth.bearer_token);
-            if (!options.user_agent.empty()) http.header("user-agent", options.user_agent);
         }
         auto response = co_await std::move(http).send();
         Error error;
         if (!response) {
             error = Error::http(std::move(response).error());
-        } else if (!response->ok()) {
-            std::optional<std::chrono::milliseconds> retry_after;
-            if (const auto header = response->header_value("retry-after")) {
-                u32 seconds = 0;
-                const auto parsed = std::from_chars(header->data(), header->data() + header->size(), seconds);
-                if (parsed.ec == std::errc{} && parsed.ptr == header->data() + header->size()) retry_after = std::chrono::seconds(seconds);
-            }
-            error = protocol::decode_status_error(response->status, response->text(),
-                                                  std::string(response->header_value("x-request-id").value_or("")), retry_after);
         } else {
-            auto decoded = protocol::decode_response(response->text(), request, options.model);
-            if (decoded.has_value()) {
-                decoded->request_id = std::string(response->header_value("x-request-id").value_or(""));
-                co_return *std::move(decoded);
+            const auto request_id = std::string(response->header_value("x-request-id").value_or(""));
+            if (!response->ok()) {
+                error = protocol::decode_status_error(response->status, response->text(), request_id,
+                                                      provider::detail::parse_retry_after(response->header_value("retry-after")));
+            } else {
+                auto decoded = protocol::decode_response(response->text(), request, options.model);
+                if (decoded.has_value()) {
+                    decoded->request_id = request_id;
+                    co_return *std::move(decoded);
+                }
+                error = std::move(decoded).error();
+                if (error.request_id.empty()) error.request_id = request_id;
             }
-            error = std::move(decoded).error();
         }
         if (attempt >= options.max_retries || !error.retryable() || error.retry_after > k_longest_retry_wait)
             co_await lighter::fail(std::move(error));

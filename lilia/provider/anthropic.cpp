@@ -1,7 +1,6 @@
 #include "anthropic.h"
 
 #include <algorithm>
-#include <cstdlib>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -18,6 +17,7 @@
 #include <lilia/provider/detail/anthropic_protocol.h>
 #include <lilia/provider/detail/completion_retry.h>
 #include <lilia/provider/detail/error_classify.h>
+#include <lilia/text.h>
 
 // Anthropic Messages API wire types. Internal: the public surface speaks the
 // neutral transcript (provider/history.h); everything here is serialization
@@ -575,7 +575,12 @@ void StreamAccumulator::apply_usage(const WireUsage &usage) {
     }
 }
 
+constexpr usize k_max_stream_blocks = 1024;
+
 Result<void> StreamAccumulator::on_block_start(const ContentBlockStartEvent &event, const provider::StreamCallbacks &callbacks) {
+    if (event.index >= k_max_stream_blocks) {
+        return outcome_error(Error::protocol("content_block_start index exceeds limit"));
+    }
     auto index = static_cast<usize>(event.index);
     if (pending.size() <= index) {
         pending.resize(index + 1);
@@ -850,20 +855,6 @@ Task<std::string> read_bounded_body(http::StreamingResponse &response, usize lim
     co_return body;
 }
 
-std::optional<std::chrono::milliseconds> parse_retry_after(const http::StreamingResponse &response) {
-    auto value = response.header_value("retry-after");
-    if (!value) {
-        return std::nullopt;
-    }
-    char *end = nullptr;
-    std::string text(*value);
-    auto seconds = std::strtol(text.c_str(), &end, 10);
-    if (end == text.c_str() || seconds < 0) {
-        return std::nullopt;
-    }
-    return std::chrono::seconds(seconds);
-}
-
 Task<provider::ProviderCallCompletion, Error> attempt_stream(http::Client &http_client, const ClientOptions &options,
                                                              const provider::CallContext &context, const std::string &body,
                                                              const provider::StreamCallbacks &callbacks, bool &output_emitted) {
@@ -891,7 +882,8 @@ Task<provider::ProviderCallCompletion, Error> attempt_stream(http::Client &http_
 
     if (!response.ok()) {
         auto error_body = co_await read_bounded_body(response, 64 * 1024);
-        co_await fail(protocol::decode_status_error(response.status, error_body, std::move(request_id), parse_retry_after(response)));
+        co_await fail(protocol::decode_status_error(response.status, error_body, std::move(request_id),
+                                                    provider::detail::parse_retry_after(response.header_value("retry-after"))));
     }
 
     auto content_type = response.header_value("content-type").value_or("");
@@ -961,14 +953,18 @@ Result<std::string> encode_complete_request(const provider::History &history, co
         encoded_tools.reserve(tools.size());
         for (const auto &tool : tools) {
             switch (tool.kind) {
-                case provider::ToolKind::FUNCTION:
+                case provider::ToolKind::FUNCTION: {
+                    auto encoded_schema = tool.raw_schema ? glz::write_json(*tool.raw_schema) : glz::write_json(tool.input_schema);
+                    if (!encoded_schema) {
+                        return outcome_error(Error::protocol("cannot encode Anthropic tool schema", ErrorCode::INVALID_REQUEST));
+                    }
                     encoded_tools.push_back({
                         .name = tool.name,
                         .description = tool.description,
-                        .input_schema = glz::raw_json{tool.raw_schema ? glz::write_json(*tool.raw_schema).value() :
-                                                                        glz::write_json(tool.input_schema).value()},
+                        .input_schema = glz::raw_json{*std::move(encoded_schema)},
                     });
                     break;
+                }
                 case provider::ToolKind::WEB_SEARCH: encoded_tools.push_back({.type = "web_search_20250305", .name = "web_search"}); break;
                 case provider::ToolKind::WEB_FETCH: encoded_tools.push_back({.type = "web_fetch_20250910", .name = "web_fetch"}); break;
             }
@@ -1004,9 +1000,7 @@ Result<std::string> encode_complete_request(const provider::History &history, co
 } // namespace protocol
 
 Client::Client(ClientOptions options) : options(std::move(options)) {
-    while (!this->options.base_url.empty() && this->options.base_url.back() == '/') {
-        this->options.base_url.pop_back();
-    }
+    this->options.base_url = std::string(strip_trailing_slash(this->options.base_url));
 }
 
 Task<provider::ProviderCallCompletion, Error> Client::complete(const provider::History &history,

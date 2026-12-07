@@ -34,7 +34,7 @@ struct Chain {
     std::chrono::seconds link_timeout{0};
 };
 
-/// The chain of `links`, or its only provider.
+/// Wraps `links` in a `Chain` with cooldowns and timeouts (including 1-link chains).
 Provider make_chain(std::vector<Link> links, std::chrono::seconds link_timeout = {}, FallbackBreaker::Clock clock = {},
                     std::shared_ptr<FallbackBreaker::State> shared_state = nullptr);
 
