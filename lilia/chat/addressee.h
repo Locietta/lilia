@@ -34,7 +34,7 @@ struct LineEdges {
 /// The edges of a stored line, from its segments: `lookup` finds a quoted
 /// message by id, `name_of` names an @-ed person whose segment has no name.
 LineEdges line_edges(const store::StoredMessage &line, i64 self_id, std::string_view self_name, const std::vector<std::string> &aliases,
-                     const std::function<std::optional<store::StoredMessage>(i64)> &lookup, const std::function<std::string(i64)> &name_of);
+                     std::function_ref<std::optional<store::StoredMessage>(i64)> lookup, std::function_ref<std::string(i64)> name_of);
 
 /// "→你", "→小明、阿紫", "→全体" or empty: how a line shows its addressee.
 std::string edge_label(const LineEdges &edges);

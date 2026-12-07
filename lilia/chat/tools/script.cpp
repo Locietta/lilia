@@ -1,6 +1,5 @@
 #include "script.h"
 
-#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include <format>
@@ -8,18 +7,19 @@
 #include <mutex>
 #include <set>
 
-#include <uv.h>
 #ifdef __linux__
 #include <unistd.h>
 #endif
 
+#include <uv.h>
+
 #include <lighter/async/io/process.h>
 #include <lighter/async/runtime/when.h>
-#include <lighter/async/runtime/timeout.h>
 
-#include <lilia/text.h>
+#include <lilia/async.h>
 #include <lilia/json.h>
 #include <lilia/net/codec.h>
+#include <lilia/text.h>
 
 namespace lilia::chat {
 using namespace lighter::types;
@@ -96,7 +96,7 @@ for path in root.rglob('*'):
         continue
     data = path.read_bytes()
     total += len(data)
-    if total > 25165824 or len(files) >= 256:
+    if total > 25165824 or len(files) + 1 > 256:
         raise RuntimeError('workspace quota exceeded')
     files.append({'path': str(path.relative_to(root)), 'data': base64.b64encode(data).decode('ascii')})
 for chunk in json.JSONEncoder(ensure_ascii=True).iterencode({'status': status, 'out': streams[0].decode('utf-8', 'replace'), 'err': streams[1].decode('utf-8', 'replace'), 'truncated': any(truncated), 'files': files}):
@@ -136,6 +136,7 @@ bool script_available(const std::filesystem::path &sandbox) {
 #ifdef __linux__
     return getuid() != 0 && geteuid() != 0 && std::filesystem::exists(sandbox) && std::filesystem::exists("/usr/bin/prlimit");
 #else
+    (void) sandbox;
     return false;
 #endif
 }
@@ -156,10 +157,16 @@ lighter::Task<std::string> run_script(std::filesystem::path workspace, std::stri
     }
     RunSlot slot{workspace};
     usize bytes = 0, entries = 0;
-    for (const auto &entry : std::filesystem::recursive_directory_iterator(workspace)) {
-        if (++entries > 256 || entry.is_symlink() || (!entry.is_directory() && !entry.is_regular_file()))
+    auto iter = std::filesystem::recursive_directory_iterator(workspace, error);
+    if (error) co_return "无法读取脚本工作目录。";
+    for (const auto &entry : iter) {
+        if (++entries > 256 || entry.is_symlink(error) || error || (!entry.is_directory(error) && !entry.is_regular_file(error)) || error)
             co_return "脚本工作目录含不支持的文件或超过配额。";
-        if (entry.is_regular_file()) bytes += entry.file_size();
+        if (entry.is_regular_file(error) && !error) {
+            const auto sz = entry.file_size(error);
+            if (error) co_return "无法读取脚本工作目录文件大小。";
+            bytes += static_cast<usize>(sz);
+        }
         if (bytes > k_workspace_bytes) co_return "脚本工作目录超过 24 MiB 配额。";
     }
 
@@ -217,7 +224,7 @@ lighter::Task<std::string> run_script(std::filesystem::path workspace, std::stri
     std::string out, err;
     bool truncated = false;
     lighter::Process::ExitStatus status{-1, 0};
-    auto completed = co_await lighter::with_timeout(collect(*child, out, err, truncated, status), std::chrono::seconds(12));
+    const bool completed = co_await with_timeout(collect(*child, out, err, truncated, status), std::chrono::seconds(12));
     if (!completed) std::ignore = child->proc.kill_tree(SIGKILL);
     if (completed && status.status == 0 && !truncated) {
         auto result = glz::read_json<glz::generic>(out);
@@ -265,9 +272,9 @@ lighter::Task<std::string> run_script(std::filesystem::path workspace, std::stri
             co_return "脚本快照保存失败。";
         }
         SnapshotCleanup backup_cleanup{backup};
-        const auto code = static_cast<int>(exit->get_number());
-        co_return std::format("exit={} signal={} timeout=false truncated={}\nstdout:\n{}\nstderr:\n{}", code < 0 ? -1 : code,
-                              code < 0 ? -code : 0, bool_field(*result, "truncated"),
+        const auto exit_code = static_cast<i32>(exit->get_number());
+        co_return std::format("exit={} signal={} timeout=false truncated={}\nstdout:\n{}\nstderr:\n{}", exit_code < 0 ? -1 : exit_code,
+                              exit_code < 0 ? -exit_code : 0, bool_field(*result, "truncated"),
                               bounded_utf8(string_field(*result, "out"), k_output_bytes),
                               bounded_utf8(string_field(*result, "err"), k_output_bytes));
     }

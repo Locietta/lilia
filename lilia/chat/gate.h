@@ -28,9 +28,7 @@ enum struct GateAction {
 
 struct GateVerdict {
     GateAction action = GateAction::PASS;
-    double should_engage = 1.0;
     double to_lilia = 0.0;
-    double mid_burst = 0.0;
     std::string addressee;
     std::string reason;
     std::string react_emoji;
@@ -60,11 +58,10 @@ struct TailGateVerdict {
 
 struct GateImageSlot {
     i64 row_id = 0;
-    usize part_index = 0;
     std::string sha1;
     std::string question_id;
     std::string skip_question_id;
-    /// Additional skip-eligible rows in the same batch sharing this deduplicated image.
+    /// Skip-eligible rows in the same batch sharing this deduplicated image.
     std::vector<i64> skip_row_ids;
 };
 

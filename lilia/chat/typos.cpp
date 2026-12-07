@@ -11,6 +11,7 @@
 #include <xmake/bin2obj/pinyin_words_txt.hpp>
 
 #include <lilia/learn/segment.h>
+#include <lilia/text.h>
 
 namespace lilia::chat {
 
@@ -19,29 +20,6 @@ namespace {
 constexpr double k_max_freq_diff = 200; ///< MaiBot's max_freq_diff
 constexpr usize k_candidates = 5;
 
-std::string_view as_text(std::span<const std::byte> data) { return {reinterpret_cast<const char *>(data.data()), data.size()}; }
-
-/// _is_chinese_char
-bool is_han(char32_t c) { return c >= 0x4E00 && c <= 0x9FFF; }
-
-void append_utf8(std::string &out, char32_t c) {
-    if (c < 0x80) {
-        out += static_cast<char>(c);
-    } else if (c < 0x800) {
-        out += static_cast<char>(0xC0 | (c >> 6));
-        out += static_cast<char>(0x80 | (c & 0x3F));
-    } else if (c < 0x10000) {
-        out += static_cast<char>(0xE0 | (c >> 12));
-        out += static_cast<char>(0x80 | ((c >> 6) & 0x3F));
-        out += static_cast<char>(0x80 | (c & 0x3F));
-    } else {
-        out += static_cast<char>(0xF0 | (c >> 18));
-        out += static_cast<char>(0x80 | ((c >> 12) & 0x3F));
-        out += static_cast<char>(0x80 | ((c >> 6) & 0x3F));
-        out += static_cast<char>(0x80 | (c & 0x3F));
-    }
-}
-
 std::string utf8_of(char32_t c) {
     std::string out;
     append_utf8(out, c);
@@ -49,7 +27,7 @@ std::string utf8_of(char32_t c) {
 }
 
 /// Calls `visit(fields)` for every line of `data`, split at spaces.
-void for_each_line(std::string_view data, const std::function<void(const std::vector<std::string_view> &)> &visit) {
+void for_each_line(std::string_view data, std::function_ref<void(const std::vector<std::string_view> &)> visit) {
     std::vector<std::string_view> fields;
     for (usize start = 0; start < data.size();) {
         auto end = data.find('\n', start);
@@ -75,13 +53,13 @@ struct Pinyin {
 const Pinyin &pinyin() {
     static const Pinyin table = [] {
         Pinyin p;
-        for_each_line(as_text(xmake::pinyin_chars_txt), [&p](const std::vector<std::string_view> &fields) {
+        for_each_line(embedded_text(xmake::pinyin_chars_txt), [&p](const std::vector<std::string_view> &fields) {
             const auto chars = learn::utf8_chars(fields[0]);
             if (chars.size() != 1) return;
             p.first.emplace(chars[0].cp, fields[1]);
             p.chars[std::string(fields[1])].push_back(chars[0].cp);
         });
-        for_each_line(as_text(xmake::pinyin_words_txt), [&p](const std::vector<std::string_view> &fields) {
+        for_each_line(embedded_text(xmake::pinyin_words_txt), [&p](const std::vector<std::string_view> &fields) {
             p.words.emplace(fields[0], std::vector<std::string>(fields.begin() + 1, fields.end()));
         });
         return p;
@@ -121,13 +99,25 @@ std::string other_tone(std::string_view reading, std::mt19937 &rng) {
     if (reading.empty()) return std::string(reading);
     if (reading.back() < '0' || reading.back() > '9') return std::string(reading) + "1";
     const auto base = std::string(reading.substr(0, reading.size() - 1));
-    const int tone = reading.back() - '0';
-    if (tone < 1 || tone > 4) return base + std::to_string(std::uniform_int_distribution<int>(1, 4)(rng));
-    std::vector<int> tones;
-    for (int t = 1; t <= 4; ++t) {
+    const i32 tone = reading.back() - '0';
+    if (tone < 1 || tone > 4) return base + std::to_string(std::uniform_int_distribution<i32>(1, 4)(rng));
+    std::vector<i32> tones;
+    for (i32 t = 1; t <= 4; ++t) {
         if (t != tone) tones.push_back(t);
     }
     return base + std::to_string(tones[std::uniform_int_distribution<usize>(0, tones.size() - 1)(rng)]);
+}
+
+std::vector<bool> mark_protected_bytes(std::string_view text, const std::vector<std::string> &names) {
+    std::vector<bool> protected_bytes(text.size());
+    for (const auto &name : names) {
+        if (name.empty()) continue;
+        for (usize at = text.find(name); at != std::string_view::npos; at = text.find(name, at + 1)) {
+            std::fill(protected_bytes.begin() + static_cast<isize>(at), protected_bytes.begin() + static_cast<isize>(at + name.size()),
+                      true);
+        }
+    }
+    return protected_bytes;
 }
 
 template <typename T>
@@ -195,7 +185,7 @@ std::vector<std::string> word_homophones(std::string_view word, double min_freq)
     std::vector<std::pair<std::string, double>> found;
     std::vector<char32_t> picked;
     std::string current;
-    const std::function<void(usize, u32)> walk = [&](usize depth, u32 node) {
+    const auto walk = [&](this const auto &self, usize depth, u32 node) -> void {
         for (const auto c : *options[depth]) {
             const auto child = learn::dictionary_child(node, c);
             if (child == 0) continue;
@@ -203,7 +193,7 @@ std::vector<std::string> word_homophones(std::string_view word, double min_freq)
             append_utf8(current, c);
             picked.push_back(c);
             if (depth + 1 < options.size()) {
-                walk(depth + 1, child);
+                self(depth + 1, child);
             } else if (current != word) {
                 const auto freq = static_cast<double>(learn::dictionary_node_frequency(child));
                 if (freq > 0 && freq >= least) {
@@ -227,8 +217,8 @@ std::vector<std::string> word_homophones(std::string_view word, double min_freq)
 Typoed make_typos(std::string_view sentence, const TypoConfig &config, std::mt19937 &rng, const std::vector<std::string> &names) {
     std::uniform_real_distribution<double> chance(0.0, 1.0);
     std::string result;
-    std::vector<std::pair<std::string, std::string>> word_typos; ///< (typo, right)
-    std::vector<std::pair<char32_t, char32_t>> char_typos;
+    std::vector<std::string> word_typos;
+    std::vector<char32_t> char_typos;
     // One character of a word: maybe a homophone in its place.
     const auto try_char = [&](char32_t c, std::string_view reading, double rate) -> std::optional<char32_t> {
         if (chance(rng) >= rate) return std::nullopt;
@@ -239,17 +229,13 @@ Typoed make_typos(std::string_view sentence, const TypoConfig &config, std::mt19
         if (chance(rng) >= replacement_probability(char_frequency(c), char_frequency(typo))) return std::nullopt;
         return typo;
     };
-    std::vector<bool> protected_bytes(sentence.size());
-    for (const auto &name : names) {
-        if (name.empty()) continue;
-        for (usize at = sentence.find(name); at != std::string_view::npos; at = sentence.find(name, at + 1))
-            std::fill(protected_bytes.begin() + at, protected_bytes.begin() + at + name.size(), true);
-    }
+    const auto protected_bytes = mark_protected_bytes(sentence, names);
     usize offset = 0;
     for (const auto word : learn::cut(sentence)) {
         const usize start = offset;
         offset += word.size();
-        if (std::any_of(protected_bytes.begin() + start, protected_bytes.begin() + offset, [](bool b) { return b; })) {
+        if (std::any_of(protected_bytes.begin() + static_cast<isize>(start), protected_bytes.begin() + static_cast<isize>(offset),
+                        [](bool b) { return b; })) {
             result += word;
             continue;
         }
@@ -263,7 +249,7 @@ Typoed make_typos(std::string_view sentence, const TypoConfig &config, std::mt19
             if (const auto homophones = word_homophones(word, config.min_freq); !homophones.empty()) {
                 const auto &typo = pick(homophones, rng);
                 result += typo;
-                word_typos.emplace_back(typo, std::string(word));
+                word_typos.emplace_back(word);
                 continue;
             }
         }
@@ -272,7 +258,7 @@ Typoed make_typos(std::string_view sentence, const TypoConfig &config, std::mt19
             const auto reading = i < readings.size() ? readings[i] : reading_of(chars[i].cp);
             if (const auto typo = try_char(chars[i].cp, reading, rate)) {
                 append_utf8(result, *typo);
-                char_typos.emplace_back(*typo, chars[i].cp);
+                char_typos.push_back(chars[i].cp);
             } else {
                 result += word.substr(chars[i].begin, chars[i].end - chars[i].begin);
             }
@@ -281,9 +267,9 @@ Typoed make_typos(std::string_view sentence, const TypoConfig &config, std::mt19
     std::string correction;
     if (chance(rng) < 0.5) {
         if (!word_typos.empty()) {
-            correction = pick(word_typos, rng).second;
+            correction = pick(word_typos, rng);
         } else if (!char_typos.empty()) {
-            correction = utf8_of(pick(char_typos, rng).second);
+            correction = utf8_of(pick(char_typos, rng));
         }
     }
     return {.text = std::move(result), .correction = std::move(correction)};
@@ -297,13 +283,8 @@ std::vector<Segment> add_typos(std::vector<Segment> segments, const TypoConfig &
     std::vector<Segment> out;
     // Reassemble boundaries so even the rare single-character split protects names.
     std::string joined;
-    for (const auto &segment : segments) joined += segment.text + segment.separator;
-    std::vector<bool> protected_bytes(joined.size());
-    for (const auto &name : names) {
-        if (name.empty()) continue;
-        for (usize at = joined.find(name); at != std::string::npos; at = joined.find(name, at + 1))
-            std::fill(protected_bytes.begin() + at, protected_bytes.begin() + at + name.size(), true);
-    }
+    for (const auto &segment : segments) joined += segment.text;
+    const auto protected_bytes = mark_protected_bytes(joined, names);
     usize offset = 0;
     for (auto &segment : segments) {
         std::vector<std::string> protected_parts = names;
@@ -316,12 +297,12 @@ std::vector<Segment> add_typos(std::vector<Segment> segments, const TypoConfig &
             while (i < segment.text.size() && protected_bytes[offset + i]) ++i;
             protected_parts.push_back(segment.text.substr(start, i - start));
         }
-        offset += segment.text.size() + segment.separator.size();
+        offset += segment.text.size();
         auto typoed = make_typos(segment.text, config, rng, protected_parts);
         if (typoed.correction.empty()) {
-            out.push_back({.text = std::move(typoed.text), .separator = std::move(segment.separator), .clean_text = segment.clean_text});
+            out.push_back({.text = std::move(typoed.text), .clean_text = segment.clean_text});
         } else if (chance(rng) < 0.5) {
-            out.push_back({.text = std::move(typoed.text), .separator = std::move(segment.separator), .clean_text = segment.clean_text});
+            out.push_back({.text = std::move(typoed.text), .clean_text = segment.clean_text});
             out.push_back({.text = std::move(typoed.correction), .quote_previous = config.correction_quote});
         } else {
             out.push_back(std::move(segment));

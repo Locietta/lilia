@@ -1,13 +1,10 @@
 #include "session.h"
 
 #include <algorithm>
-#include <charconv>
 #include <format>
-#include <optional>
 #include <set>
 #include <variant>
 
-#include <lilia/json.h>
 #include <lilia/log.h>
 #include <lilia/text.h>
 

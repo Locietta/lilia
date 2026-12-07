@@ -8,7 +8,6 @@
 #include <iterator>
 #include <map>
 #include <memory>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -23,7 +22,6 @@
 #include <lilia/learn/learner.h>
 #include <lilia/log.h>
 #include <lilia/memory/memory.h>
-#include <lilia/retrieval/retriever.h>
 #include <lilia/onebot/message.h>
 #include <lilia/onebot/session.h>
 #include <lilia/provider/anthropic.h>
@@ -31,6 +29,8 @@
 #include <lilia/provider/google.h>
 #include <lilia/provider/google_decision.h>
 #include <lilia/provider/opencode.h>
+#include <lilia/retrieval/retriever.h>
+#include <lilia/sticker/sticker.h>
 #include <lilia/store/store.h>
 
 namespace lilia {
@@ -54,7 +54,7 @@ struct ReplayExpect {
 
 struct ReplayLine {
     i64 t = 0;
-    std::optional<i64> time; ///< when it was said (unix seconds), from export-group-chats.py
+    std::optional<i64> time; ///< when it was said (unix seconds), for recorded chat exports
     i64 uid = 0;
     std::string name;
     std::string text;
@@ -64,10 +64,9 @@ struct ReplayLine {
     bool self = false;           ///< her own earlier line, stored as hers
     std::string scenario;        ///< probes see only their scenario's lines
     std::optional<ReplayExpect> expect;
-    /// From export-group-chats.py: the message as QQ sent it (anonymised), so
-    /// lilia renders it herself as live. Quotes name a line `id`; an @ of
-    /// "self" is of her; pictures have a path under /replay-media, the img/
-    /// directory beside the log. `text` is then only shown, not ingested.
+    /// Recorded OneBot segments (anonymised), so lilia renders the line herself as live.
+    /// Quotes name a line `id`; an @ of "self" is of her; pictures have a path under
+    /// /replay-media, the img/ directory beside the log. `text` is then only shown, not ingested.
     std::optional<onebot::Message> segments;
 };
 
@@ -114,20 +113,7 @@ onebot::Message line_segments(const ReplayLine &line, const std::vector<std::str
     return message;
 }
 
-std::string_view style_name(chat::ReplyStyle style) {
-    switch (style) {
-        case chat::ReplyStyle::SHORT: return "short";
-        case chat::ReplyStyle::NORMAL: return "normal";
-        case chat::ReplyStyle::LONG: return "long";
-    }
-    return "?";
-}
-
 std::string clock(i64 t) { return std::format("{:02}:{:02}", t / 60, t % 60); }
-
-} // namespace
-
-namespace {
 
 /// The client for what an endpoint serves (ModelConfig::provider).
 provider::Provider make_provider(const std::string &kind, anthropic::ClientOptions options) {
@@ -400,6 +386,15 @@ provider::Provider make_searcher(const Config &config) {
                                .vision = hosted.vision});
 }
 
+void wire_learner(learn::Learner &learner, const Config &config, std::shared_ptr<provider::FallbackBreaker::State> shared_breaker,
+                  retrieval::Retriever *retriever) {
+    learner.decision = make_decision(config, std::move(shared_breaker));
+    learner.decision_config = config.decision;
+    learner.frequency_chats = config.chat.groups;
+    learner.active_chats = config.chat.groups;
+    if (config.memory.enabled && retriever) learner.retriever = retriever;
+}
+
 namespace {
 
 std::optional<std::vector<ReplayLine>> read_log(const std::filesystem::path &log) {
@@ -413,7 +408,7 @@ std::optional<std::vector<ReplayLine>> read_log(const std::filesystem::path &log
     for (usize number = 1; std::getline(input, raw); ++number) {
         if (raw.find_first_not_of(" \t\r") == std::string::npos) continue;
         ReplayLine line;
-        if (auto ec = glz::read<glz::opts{.null_terminated = false, .error_on_unknown_keys = false}>(line, raw)) {
+        if (auto ec = glz::read<glz::opts{.null_terminated = false}>(line, raw)) {
             std::fprintf(stderr, "%s:%zu: %s\n", log.string().c_str(), number, glz::format_error(ec, raw).c_str());
             return std::nullopt;
         }
@@ -551,8 +546,7 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
         for (auto sticker : *pool) {
             sticker.path = (stickers->parent_path() / sticker.path).string(); // absolute: read from the live data dir
             std::ignore = store->add_sticker(sticker);
-            hashes.push_back(retrieval::text_hash(sticker::embedding_text(sticker)));
-            if (!sticker.usage.empty()) hashes.push_back(retrieval::text_hash(sticker::usage_text(sticker)));
+            for (const auto &text : sticker::embedding_inputs(sticker)) hashes.push_back(retrieval::text_hash(text));
         }
         // Their vectors too, so a replay does not embed the pool again.
         const auto profile = retrieval::profile_of(config.memory);
@@ -586,11 +580,11 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
         responder.memory = &memory;
     }
     i64 next_id = 1'000'000;
-    responder.outbox = [&next_id, &sim](const store::ChatKey &, onebot::Message message) -> Task<std::optional<i64>> {
+    responder.outbox = [&next_id, &sim, &config](const store::ChatKey &, onebot::Message message) -> Task<std::optional<i64>> {
         std::string quote;
         if (onebot::reply_target(message)) quote = "↩ ";
         const bool sticker = std::ranges::any_of(message, [](const onebot::Segment &segment) { return segment.type == "image"; });
-        print(std::format("[{}]   {}: {}{}", clock(sim), "莉莉娅", quote,
+        print(std::format("[{}]   {}: {}{}", clock(sim), config.chat.name, quote,
                           sticker ? std::string("[发了一张表情包]") : onebot::render_plain(message)));
         co_return ++next_id;
     };
@@ -604,12 +598,14 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
             print(std::format("        · 表情包 {}", plan.sticker));
         } else if (plan.poke) {
             print("        · 戳一戳");
+        } else if (!plan.emoji.empty()) {
+            print(std::format("        · 贴表情 {}", plan.emoji));
         } else if (!plan.reply) {
             print(std::format("        · {}：{}", plan.follow_up ? "到此为止" : "不说话", plan.reason));
         } else {
             // Notices (a poke, a reminder) have negative ids.
             print(std::format("        · 回复 {}（{}{}）：{}", plan.target < 0 ? std::string("通知") : std::to_string(plan.target),
-                              style_name(plan.style), plan.quote ? "，引用" : "", glz::write_json(plan.messages).value_or("[]")));
+                              chat::to_string(plan.style), plan.quote ? "，引用" : "", glz::write_json(plan.messages).value_or("[]")));
         }
     };
 
@@ -703,9 +699,13 @@ Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std
         };
         responder.observer = [&outcome](const store::ChatKey &, const chat::Plan &plan, const std::vector<std::string> &) {
             outcome.decisions.push_back(
-                plan.wait > 0 ? std::format("wait {}: {}", plan.wait, plan.reason) :
-                plan.reply    ? std::format("reply {}: {}", plan.target, glz::write_json(plan.messages).value_or("[]")) :
-                                std::format("end: {}", plan.reason));
+                plan.wait > 0         ? std::format("wait {}: {}", plan.wait, plan.reason) :
+                plan.repeat           ? std::format("repeat {}", plan.target) :
+                !plan.sticker.empty() ? std::format("sticker {}", plan.sticker) :
+                plan.poke             ? std::format("poke {}", plan.target) :
+                !plan.emoji.empty()   ? std::format("react {} {}", plan.target, plan.emoji) :
+                plan.reply            ? std::format("reply {}: {}", plan.target, glz::write_json(plan.messages).value_or("[]")) :
+                                        std::format("end: {}", plan.reason));
         };
         responder.pause = [&sim](const store::ChatKey &, i64 seconds) -> Task<> {
             sim += seconds;
@@ -787,10 +787,6 @@ Task<int> run_probes(Config config, std::filesystem::path log, std::optional<std
     config.chat.groups = {k_replay_group};
     config.chat.private_users.clear();
     config.chat.admins.clear();
-    // Logged pictures come from the files beside the log, through the archiver as live.
-    config.archive.enabled = true;
-    config.archive.container_qq_dir = "/replay-media";
-    config.archive.host_qq_dir = (log.parent_path() / "img").string();
     std::vector<std::string> names = config.chat.aliases;
     names.push_back(config.chat.name);
     std::map<std::string, i64> uids;
@@ -1167,8 +1163,8 @@ Task<int> run_learn(Config config, std::filesystem::path log) {
             lines.push_back({.sender = line.uid, .text = text});
     }
     for (usize start = 0; start < lines.size(); start += batch) {
-        std::vector<learn::Line> chunk(lines.begin() + static_cast<std::ptrdiff_t>(start),
-                                       lines.begin() + static_cast<std::ptrdiff_t>(std::min(lines.size(), start + batch)));
+        std::vector<learn::Line> chunk(lines.begin() + static_cast<isize>(start),
+                                       lines.begin() + static_cast<isize>(std::min(lines.size(), start + batch)));
         print(std::format("== 第 {}-{} 行", start + 1, start + chunk.size()));
         // A co_await inside the range-for header crashes GCC 16.2.
         const auto learned = co_await learner.learn(1, std::move(chunk));
@@ -1220,11 +1216,8 @@ Task<int> learn_history(Config config, std::vector<i64> groups, usize count, std
     lighter::TaskGroup tasks(lighter::EventLoop::current());
     learn::Learner learner(config.learning, config.chat.name, config.chat.aliases, *store, make_learner(config.model),
                            [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
-    learner.decision = make_decision(config);
-    learner.decision_config = config.decision;
-    learner.frequency_chats = config.chat.groups;
     retrieval::Retriever retriever(config.memory, *store);
-    if (config.memory.enabled) learner.retriever = &retriever;
+    wire_learner(learner, config, nullptr, &retriever);
     const usize batch = std::max<usize>(config.learning.batch_messages, 2);
     const i32 offset = config.chat.utc_offset_minutes;
 
@@ -1266,8 +1259,7 @@ Task<int> learn_history(Config config, std::vector<i64> groups, usize count, std
                     }
                 }
             }
-            std::vector<learn::Line> chunk(lines.begin() + static_cast<std::ptrdiff_t>(start),
-                                           lines.begin() + static_cast<std::ptrdiff_t>(end));
+            std::vector<learn::Line> chunk(lines.begin() + static_cast<isize>(start), lines.begin() + static_cast<isize>(end));
             start = end;
             if (std::ranges::count_if(chunk, [](const learn::Line &line) { return !line.self; }) < 2) continue;
             // A co_await inside the range-for header crashes GCC 16.2.
@@ -1398,8 +1390,7 @@ Task<int> classify_jargon_scope(Config config, usize limit) {
         };
         for (usize offset = 0; offset < terms->size(); offset += k_review_batch) {
             const usize end = std::min(terms->size(), offset + k_review_batch);
-            std::vector<store::Jargon> batch(terms->begin() + static_cast<std::ptrdiff_t>(offset),
-                                             terms->begin() + static_cast<std::ptrdiff_t>(end));
+            std::vector<store::Jargon> batch(terms->begin() + static_cast<isize>(offset), terms->begin() + static_cast<isize>(end));
             const auto request = learn::build_jargon_scope_decision(batch);
             store::LlmCall call{
                 .time = now(), .chat = {.type = "learn", .id = 0}, .model = config.decision.model, .purpose = "decision:jargon_scope"};

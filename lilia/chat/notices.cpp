@@ -106,7 +106,7 @@ std::vector<store::ChatKey> Responder::fire_reminders() {
         return woken;
     }
     const auto offset = config.chat.utc_offset_minutes;
-    const auto clock = [&](i64 time) { return format_local_time(time, offset).substr(11); };
+    const auto clock = [&](i64 time) { return format_local_clock(time, offset); };
     for (const auto &reminder : *due) {
         if (auto ended = store.end_reminder(reminder.chat, reminder.id, "fired"); !ended.has_value() || !*ended) continue;
         const auto &chat = reminder.chat;

@@ -246,6 +246,9 @@ Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vecto
     if (plan.style == ReplyStyle::SHORT && plan.messages.size() > 1) {
         log::warn("{} short reply has {} bubbles; keeping at most 1", describe(chat), plan.messages.size());
     }
+    if (plan.style == ReplyStyle::LONG && plan.messages.size() > 1) {
+        log::warn("{} long reply has {} bubbles; keeping at most 1", describe(chat), plan.messages.size());
+    }
     for (usize i = 0; i < std::min<usize>(3, plan.messages.size()); ++i) {
         if (segments.size() >= max_messages || remaining == 0 || remaining_bytes == 0) break;
         auto bubble_limits = limits;
@@ -254,7 +257,6 @@ Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vecto
         auto repaired = repair_reply(plan.messages[i], log_lines, info, settings.aliases, bubble_limits);
         log_repairs(repaired, "model", r->config.model.model);
         auto clean = first_lines(repaired.text, std::numeric_limits<usize>::max());
-        clean = bounded_utf8(clean, remaining_bytes);
         if (plan.style != ReplyStyle::LONG) {
             clean = tighten_spacing(clean);
             auto fitted = fit_budget(clean, remaining);
@@ -289,13 +291,6 @@ Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vecto
             }
         }
         segments = add_typos(std::move(segments), settings.typos, r->rng, names);
-    }
-    std::vector<std::string> bubbles;
-    for (const auto &segment : segments)
-        if (!segment.clean_text.empty()) bubbles.push_back(segment.clean_text);
-    if (bubbles.empty()) {
-        log::warn("model returned an empty reply for {}", describe(chat));
-        co_return Delivered{};
     }
 
     std::optional<i64> sent_id;
@@ -366,17 +361,14 @@ Task<Delivered> deliver(Responder *r, store::ChatKey chat, Plan plan, std::vecto
     }
     if (sent == 0) co_return Delivered{};
 
-    bubbles.clear();
+    std::vector<std::string> bubbles;
     for (usize i = 0; i < sent; ++i)
         if (!segments[i].clean_text.empty()) bubbles.push_back(segments[i].clean_text);
     if (r->observer) r->observer(chat, plan, bubbles);
 
-    std::string said;
-    for (usize i = 0; i < sent; ++i)
-        if (!segments[i].clean_text.empty()) said += (said.empty() ? "" : " ") + segments[i].clean_text;
     std::vector<i64> ids;
     for (const auto &message : own) ids.push_back(message.message_id);
-    co_return Delivered{.sent = true, .said = std::move(said), .message_ids = std::move(ids)};
+    co_return Delivered{.sent = true, .message_ids = std::move(ids)};
 }
 
 } // namespace detail

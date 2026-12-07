@@ -16,6 +16,7 @@
 #include <lilia/provider/common.h>
 #include <lilia/provider/history.h>
 #include <lilia/store/store.h>
+#include <lilia/text.h>
 
 // What the parts of the responder share: responder.cpp (connections,
 // ingest, the turn worker), turn.cpp (the model loop), reply.cpp (the
@@ -25,9 +26,10 @@
 namespace lilia::chat::detail {
 
 /// A prompt compiled into the binary.
-inline std::string_view embedded(std::span<const std::byte> content) {
-    return {reinterpret_cast<const char *>(content.data()), content.size()};
-}
+inline std::string_view embedded(std::span<const std::byte> content) noexcept { return embedded_text(content); }
+
+/// Waits up to `duration` seconds in a group chat, waking early when addressed.
+lighter::Task<> wait_until_addressed(Responder::ChatState &state, std::chrono::seconds duration);
 
 /// "group:123" for logs.
 std::string describe(const store::ChatKey &chat);
@@ -100,7 +102,6 @@ lighter::Task<bool> send_sticker(Responder *r, store::ChatKey chat, store::Stick
 /// What one reply came to.
 struct Delivered {
     bool sent = false;
-    std::string said;             ///< her messages, joined
     std::vector<i64> message_ids; ///< of her messages, in order
     /// Why nothing was attempted (the target was recalled, or is hers), for
     /// the model.

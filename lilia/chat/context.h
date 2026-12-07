@@ -24,6 +24,15 @@ enum struct ReplyStyle {
     LONG,
 };
 
+inline std::string_view to_string(ReplyStyle style) noexcept {
+    switch (style) {
+        case ReplyStyle::SHORT: return "short";
+        case ReplyStyle::NORMAL: return "normal";
+        case ReplyStyle::LONG: return "long";
+    }
+    return "short";
+}
+
 /// The model's decision for one turn.
 struct Plan {
     bool reply = false;
@@ -66,15 +75,14 @@ std::string chat_place(const ChatInfo &info);
 /// "现在是 2026-10-03 21:05（UTC+8）。": changes every call, so it goes last.
 std::string clock_line(i64 now, i32 utc_offset_minutes);
 
-/// The model.md rules about search_history and look_up_person; empty when
-/// both are off.
+/// The chat.md rules about search_history, look_up_person, remember, update_fact and forget_fact; empty when both are off.
 std::string memory_rule(bool history, bool people);
 
-/// The model.md rule about web_search; empty when it is off.
+/// The chat.md rule about search_web; empty when it is off.
 std::string_view search_rule(bool enabled);
 
-/// The model.md rule about stickers; empty when she has none to send.
-std::string_view sticker_rule(bool enabled);
+/// The chat.md rule about stickers (and group-only react when `allow_react`); empty when disabled.
+std::string_view sticker_rule(bool enabled, bool allow_react = true);
 
 /// search_web when no engine found anything: one call with only the
 /// provider-hosted web_search tool, asked to summarise what it finds about
@@ -114,14 +122,21 @@ std::string_view without_quote(std::string_view text);
 /// "YYYY-MM-DD HH:MM" in the given offset.
 std::string format_local_time(i64 unix_seconds, i32 utc_offset_minutes);
 
+/// "HH:MM" in the given offset.
+std::string format_local_clock(i64 unix_seconds, i32 utc_offset_minutes);
+
 /// Unix seconds of the most recent local midnight.
 i64 local_day_start(i64 unix_seconds, i32 utc_offset_minutes);
 
 /// Replaces every "{key}" with its value.
 std::string fill_template(std::string_view text, const std::vector<std::pair<std::string_view, std::string_view>> &values);
 
-/// Escapes structural and control characters for untrusted style examples.
+/// Escapes structural and control characters for untrusted single-line text.
 std::string sanitize_untrusted_text(std::string_view input, usize max_bytes = 300);
+
+/// Escapes structural (`<`, `>`) and control/bidi characters while preserving `\n`
+/// for untrusted multi-line logs/snippets wrapped in `<untrusted_...>` tags.
+std::string sanitize_untrusted_multiline(std::string_view input, usize max_bytes = 64 * 1024);
 
 /// Up to four concise learned references (empty when none), at most 1600 bytes.
 std::string expression_reference(const std::vector<std::string> &expressions);

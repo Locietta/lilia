@@ -11,11 +11,11 @@
 #include <glaze/json.hpp>
 
 #include <lighter/async/io/watcher.h>
-#include <lighter/async/runtime/timeout.h>
 
 #include <xmake/bin2obj/persona_md.hpp>
 #include <xmake/version/lilia.hpp>
 
+#include <lilia/async.h>
 #include <lilia/chat/detail/responder.h>
 #include <lilia/chat/gate.h>
 #include <lilia/chat/trigger.h>
@@ -51,16 +51,13 @@ store::StoredMessage to_stored(const onebot::MessageEvent &event) {
     };
 }
 
-/// "21:05" in the chat's local time.
-std::string clock_of(i64 unix_seconds, i32 utc_offset_minutes) { return format_local_time(unix_seconds, utc_offset_minutes).substr(11); }
-
 Task<> debounce(Responder *r, const store::ChatKey &chat) {
     auto arrival = r->chats[chat].arrival;
     for (;;) {
         arrival->reset();
         const auto wait = debounce_wait(r->chats[chat].flow, r->config.chat, r->now());
         if (wait == 0) co_return;
-        std::ignore = co_await lighter::with_timeout(arrival->wait(), std::chrono::seconds(wait));
+        std::ignore = co_await with_timeout(arrival->wait(), std::chrono::seconds(wait));
     }
 }
 
@@ -189,7 +186,7 @@ Task<> catch_up(Responder *r, i64 group, i64 since) {
     log::info("{}: caught up on {} message(s) from while she was away", describe(chat), added);
     auto &state = r->chats[chat];
     state.presence_note = std::format("你刚上线：{} 以后有些消息是你不在线时发的，已经过去的事不用回；有人叫过你的话现在回，可以说刚看到。",
-                                      clock_of(first, r->config.chat.utc_offset_minutes));
+                                      format_local_clock(first, r->config.chat.utc_offset_minutes));
     if (!state.flow.unseen.empty() && !state.busy) {
         state.busy = true;
         r->spawn(turn_worker(r, chat));
@@ -326,7 +323,7 @@ std::vector<store::StoredMessage> newest_window_rows(Responder *r, const store::
         if (kept > 0 && bytes + row_size(*it) > max_bytes) break;
         bytes += row_size(*it);
     }
-    recent->erase(recent->begin(), recent->end() - static_cast<std::ptrdiff_t>(kept));
+    recent->erase(recent->begin(), recent->end() - static_cast<isize>(kept));
     return *std::move(recent);
 }
 
@@ -472,11 +469,22 @@ bool sync_window_images(Responder *r, const store::ChatKey &chat, std::vector<st
         }
     } else {
         apply_move_anchor(state, settings, next_anchor, 0);
-        if (r->memory) r->spawn(r->memory->summarize_window(chat, *state.log_anchor, 2 * settings.context_messages));
         rows = kept;
         return true;
     }
     return false;
+}
+
+Task<> wait_until_addressed(Responder::ChatState &state, std::chrono::seconds duration) {
+    const auto deadline = std::chrono::steady_clock::now() + duration;
+    auto arrival = state.arrival;
+    while (!state.flow.addressed) {
+        arrival->reset();
+        if (state.flow.addressed) break;
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+        if (remaining <= std::chrono::milliseconds::zero()) break;
+        if (!(co_await with_timeout(arrival->wait(), remaining))) break;
+    }
 }
 
 void force_trim_context(Responder *r, const store::ChatKey &chat, u64 cycle, std::vector<store::StoredMessage> &rows) {
@@ -609,6 +617,7 @@ std::vector<store::StoredMessage> Responder::log_window(const store::ChatKey &ch
                     shown.has_value() && !shown->empty()) {
                     return *std::move(shown);
                 }
+                return {};
             }
         }
     }
@@ -675,7 +684,7 @@ Result<void> Responder::reload_persona() {
     buffer << file.rdbuf();
     auto text = buffer.str();
     std::erase(text, '\r'); // edited on Windows: keep prompt line endings uniform
-    if (text.find_first_not_of(" \t\r\n") == std::string::npos) {
+    if (trim(text).empty()) {
         return lighter::outcome_error(Error::config(persona_path.string() + " is empty"));
     }
     persona = std::move(text);
