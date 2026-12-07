@@ -5,7 +5,6 @@
 #include <cmath>
 #include <format>
 
-#include <lilia/chat/delivery.h>
 #include <lilia/log.h>
 
 namespace lilia::memory {

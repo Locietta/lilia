@@ -87,9 +87,6 @@ struct Store {
     /// Returns its id.
     Result<i64> learn_expression(const ChatKey &chat, std::string_view situation, std::string_view style, i64 now);
 
-    /// Marks patterns as selected now.
-    Result<void> touch_expressions(const std::vector<i64> &ids, i64 now);
-
     /// A person approves (or withdraws approval of) a pattern.
     Result<void> set_expression_checked(i64 id, bool checked);
 
@@ -129,16 +126,10 @@ struct Store {
     /// Chats (ids) a term has been seen in.
     Result<std::vector<i64>> jargon_chats(i64 jargon_id);
 
-    /// Chats (type and id) a term has been seen in.
-    Result<std::vector<ChatKey>> jargon_chat_keys(i64 jargon_id);
-
     /// Records an inference: meaning, verdict, scope and the count it was made
     /// at. Ordinary words (`is_jargon == 0`) purge their stored evidence.
     Result<void> set_jargon_inference(i64 id, std::string_view meaning, i64 is_jargon, i64 at_count, bool complete,
                                       std::string_view scope = "");
-
-    /// Updates `scope` ("global" or "group") for an AI-managed term.
-    Result<void> set_jargon_scope(i64 id, std::string_view scope);
 
     /// Updates `scope` ("global" or "group") for an AI-managed term only while
     /// `scope` is still unset (`''`). Returns true if updated, false if already
@@ -164,9 +155,6 @@ struct Store {
 
     /// Patterns, most counted first; `limit` 0 returns all of them.
     Result<std::vector<Expression>> expressions(usize limit);
-
-    /// The style text of every learned expression (no vectors), in no order.
-    Result<std::vector<std::string>> expression_styles();
 
     /// Messages of `chat` stored after row `after_row`, oldest first (with
     /// row_id set), at most `limit`.
@@ -273,6 +261,7 @@ struct Store {
     Database database;
     u64 expression_version = 1;
     u64 jargon_version = 1;
+    u64 jargon_contents_version = 1;
     u64 sticker_version = 1;
 };
 

@@ -8,11 +8,8 @@
 #include <utility>
 #include <vector>
 
-#include <sqlite3.h>
-
-#include <lighter/types.hpp>
-
 #include <lilia/error.h>
+#include <lilia/store/detail.h>
 #include <lilia/text.h>
 
 namespace lilia::store {
@@ -129,7 +126,7 @@ Result<i64> Store::add_sticker(const Sticker &sticker) {
     statement->bind(13, sticker.modified_by);
     if (auto ran = statement->run(); ran.has_error()) return lighter::outcome_error(std::move(ran).error());
     if (sticker.status == "registered") ++sticker_version;
-    return sqlite3_last_insert_rowid(database.value);
+    return database.last_insert_rowid();
 }
 
 Result<Sticker> Store::sticker_seen(i64 id, i64 time) {
@@ -145,6 +142,8 @@ Result<Sticker> Store::sticker_seen(i64 id, i64 time) {
 }
 
 Result<void> Store::describe_sticker(i64 id, std::string_view description, std::string_view tags, std::string_view status) {
+    auto tx = Transaction::begin(database);
+    if (tx.has_error()) return lighter::outcome_error(std::move(tx).error());
     // A person's or the chat model's edit outlasts machine tagging; the status
     // still moves.
     auto statement = database.prepare("UPDATE stickers SET description = iif(modified_by IN ('USER', 'MODEL'), description, ?2), "
@@ -155,34 +154,25 @@ Result<void> Store::describe_sticker(i64 id, std::string_view description, std::
     statement->bind(3, tags);
     statement->bind(4, status);
     if (auto ran = statement->run(); ran.has_error()) return ran;
-    ++sticker_version;
     // A rejected sticker is never sent: its usage snippets go too.
-    if (status != "rejected") return {};
-    if (auto begun = database.execute("BEGIN"); begun.has_error()) return begun;
-    auto evidence = database.prepare("DELETE FROM sticker_evidence WHERE sticker_id = ?1");
-    if (evidence.has_error()) {
-        (void) database.execute("ROLLBACK");
-        return lighter::outcome_error(std::move(evidence).error());
+    if (status == "rejected") {
+        auto evidence = database.prepare("DELETE FROM sticker_evidence WHERE sticker_id = ?1");
+        if (evidence.has_error()) return lighter::outcome_error(std::move(evidence).error());
+        evidence->bind(1, id);
+        if (auto ran = evidence->run(); ran.has_error()) return ran;
+        auto bound = database.prepare("DELETE FROM sticker_evidence_boundaries WHERE sticker_id = ?1");
+        if (bound.has_error()) return lighter::outcome_error(std::move(bound).error());
+        bound->bind(1, id);
+        if (auto ran = bound->run(); ran.has_error()) return ran;
     }
-    evidence->bind(1, id);
-    if (auto ran = evidence->run(); ran.has_error()) {
-        (void) database.execute("ROLLBACK");
-        return ran;
-    }
-    auto bound = database.prepare("DELETE FROM sticker_evidence_boundaries WHERE sticker_id = ?1");
-    if (bound.has_error()) {
-        (void) database.execute("ROLLBACK");
-        return lighter::outcome_error(std::move(bound).error());
-    }
-    bound->bind(1, id);
-    if (auto ran = bound->run(); ran.has_error()) {
-        (void) database.execute("ROLLBACK");
-        return ran;
-    }
-    return database.execute("COMMIT");
+    if (auto committed = tx->commit(); committed.has_error()) return committed;
+    ++sticker_version;
+    return {};
 }
 
 Result<Sticker> Store::add_sticker_evidence(i64 id, const ChatKey &chat, std::string_view snippet, bool own, i64 time, usize keep) {
+    auto tx = Transaction::begin(database);
+    if (tx.has_error()) return lighter::outcome_error(std::move(tx).error());
     auto statement = database.prepare("INSERT INTO sticker_evidence (sticker_id, chat_type, chat_id, snippet, own, time) "
                                       "VALUES (?1, ?2, ?3, ?4, ?5, ?6)");
     if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
@@ -206,6 +196,7 @@ Result<Sticker> Store::add_sticker_evidence(i64 id, const ChatKey &chat, std::st
     auto sticker = sticker_by_id(id);
     if (sticker.has_error()) return lighter::outcome_error(std::move(sticker).error());
     if (!*sticker) return lighter::outcome_error(Error::storage("no sticker " + std::to_string(id)));
+    if (auto committed = tx->commit(); committed.has_error()) return lighter::outcome_error(std::move(committed).error());
     return **sticker;
 }
 
@@ -214,7 +205,7 @@ Result<std::vector<StickerEvidence>> Store::sticker_evidence(i64 id, usize limit
                                       "WHERE sticker_id = ?1 AND id > ?3 ORDER BY time DESC, id DESC LIMIT ?2) ORDER BY time, id");
     if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
     statement->bind(1, id);
-    statement->bind(2, static_cast<i64>(limit));
+    statement->bind(2, detail::sql_limit(limit));
     statement->bind(3, after_id);
     std::vector<StickerEvidence> out;
     for (;;) {
@@ -251,11 +242,10 @@ Result<i64> Store::sticker_evidence_boundary(i64 id) {
         if (fallback_row.has_error()) return lighter::outcome_error(std::move(fallback_row).error());
         const i64 fallback_boundary = *fallback_row ? fallback_stmt->column_int(0) : 0;
         auto persist = database.prepare("INSERT OR REPLACE INTO sticker_evidence_boundaries (sticker_id, evidence_id) VALUES (?1, ?2)");
-        if (persist.has_value()) {
-            persist->bind(1, id);
-            persist->bind(2, fallback_boundary);
-            std::ignore = persist->run();
-        }
+        if (persist.has_error()) return lighter::outcome_error(std::move(persist).error());
+        persist->bind(1, id);
+        persist->bind(2, fallback_boundary);
+        if (auto ran = persist->run(); ran.has_error()) return lighter::outcome_error(std::move(ran).error());
         return fallback_boundary;
     }
     return i64{0};
@@ -309,7 +299,7 @@ Result<i64> Store::delete_sticker_evidence_of_group(i64 chat_id) {
     if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
     statement->bind(1, chat_id);
     if (auto ran = statement->run(); ran.has_error()) return lighter::outcome_error(std::move(ran).error());
-    return static_cast<i64>(sqlite3_changes(database.value));
+    return database.changes();
 }
 
 Result<void> Store::sticker_used(i64 id, i64 time) {

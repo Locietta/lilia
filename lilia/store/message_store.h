@@ -36,7 +36,7 @@ struct MediaRecord {
     std::string source; ///< url or OneBot container path the bytes came from
     std::string error;
     i64 time = 0;
-    /// What a vision model saw in an image or sticker; empty otherwise.
+    /// Learned sticker description copied into media records; empty for ordinary images.
     std::string description;
 };
 

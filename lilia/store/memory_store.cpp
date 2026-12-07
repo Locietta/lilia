@@ -1,6 +1,5 @@
 #include "store.h"
 
-#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -9,6 +8,7 @@
 #include <lighter/types.hpp>
 
 #include <lilia/error.h>
+#include <lilia/store/detail.h>
 
 namespace lilia::store {
 
@@ -110,8 +110,8 @@ Result<std::vector<ChatSummary>> Store::summaries(const ChatKey &chat, usize lim
     if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
     statement->bind(1, chat.type);
     statement->bind(2, chat.id);
-    statement->bind(3, limit == 0 ? i64{-1} : static_cast<i64>(limit));
-    statement->bind(4, std::string(kind));
+    statement->bind(3, detail::sql_limit(limit));
+    statement->bind(4, kind);
     std::vector<ChatSummary> summaries;
     for (;;) {
         auto row = statement->step();
@@ -244,7 +244,7 @@ Result<std::vector<PersonFact>> Store::facts(i64 person_id, usize limit) {
                                       "WHERE person_id = ?1 ORDER BY time DESC, id DESC LIMIT ?2");
     if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
     statement->bind(1, person_id);
-    statement->bind(2, limit == 0 ? i64{-1} : static_cast<i64>(limit));
+    statement->bind(2, detail::sql_limit(limit));
     return read_facts(*statement);
 }
 
@@ -272,23 +272,18 @@ Result<std::vector<std::pair<std::string, std::string>>> Store::embeddings(std::
 }
 
 Result<void> Store::add_embeddings(std::string_view profile, const std::vector<std::pair<std::string, std::string>> &rows) {
-    if (auto begun = database.execute("BEGIN"); begun.has_error()) return begun;
+    auto tx = Transaction::begin(database);
+    if (tx.has_error()) return lighter::outcome_error(std::move(tx).error());
     auto statement = database.prepare("INSERT OR REPLACE INTO embeddings (profile, hash, vector) VALUES (?1, ?2, ?3)");
-    if (statement.has_error()) {
-        (void) database.execute("ROLLBACK");
-        return lighter::outcome_error(std::move(statement).error());
-    }
+    if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
     for (const auto &[hash, vector] : rows) {
         statement->reset();
         statement->bind(1, profile);
         statement->bind(2, hash);
         statement->bind_blob(3, vector);
-        if (auto ran = statement->run(); ran.has_error()) {
-            (void) database.execute("ROLLBACK");
-            return ran;
-        }
+        if (auto ran = statement->run(); ran.has_error()) return ran;
     }
-    return database.execute("COMMIT");
+    return tx->commit();
 }
 
 Result<i64> Store::delete_embeddings_except(std::string_view profile) {

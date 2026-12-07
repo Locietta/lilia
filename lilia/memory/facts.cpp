@@ -35,6 +35,8 @@ std::string render_facts(const std::vector<store::PersonFact> &facts, bool with_
     for (const auto &fact : facts) {
         std::string_view text = fact.fact;
         if (text.starts_with("TA")) text.remove_prefix(2);
+        const auto clean = std::string(trim(lilia::chat::sanitize_untrusted_text(text, 512)));
+        if (clean.empty()) continue;
         if (!out.empty()) out += "；";
         if (with_ids && fact.id > 0) {
             out += std::format("[f{}] ", fact.id);
@@ -42,7 +44,7 @@ std::string render_facts(const std::vector<store::PersonFact> &facts, bool with_
         if (utc_offset_minutes && fact.time > 0) {
             out += std::format("[{}] ", short_date(fact.time, *utc_offset_minutes));
         }
-        out += text;
+        out += clean;
     }
     return out;
 }
@@ -186,11 +188,13 @@ Task<std::string> Memory::self_notes(i64 self_id, store::ChatKey chat, std::stri
     std::string notes;
     for (const auto i : picked) {
         const auto &fact = (*facts)[i];
-        if (fact.id > 0) {
-            notes += std::format("- [f{}] [{}] {}\n", fact.id, short_date(fact.time, utc_offset_minutes), fact.fact);
-        } else {
-            notes += std::format("- [{}] {}\n", short_date(fact.time, utc_offset_minutes), fact.fact);
-        }
+        const auto clean = std::string(trim(lilia::chat::sanitize_untrusted_text(fact.fact, 512)));
+        if (clean.empty()) continue;
+        notes += "- ";
+        if (fact.id > 0) notes += std::format("[f{}] ", fact.id);
+        if (fact.time > 0) notes += std::format("[{}] ", short_date(fact.time, utc_offset_minutes));
+        notes += clean;
+        notes += '\n';
     }
     co_return notes;
 }

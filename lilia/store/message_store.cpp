@@ -7,8 +7,6 @@
 #include <utility>
 #include <vector>
 
-#include <sqlite3.h>
-
 #include <lighter/types.hpp>
 
 #include <lilia/error.h>
@@ -33,6 +31,7 @@ Result<void> Store::add_message(const StoredMessage &message) {
 }
 
 Result<std::vector<StoredMessage>> Store::recent_messages(const ChatKey &chat, usize limit, bool count_others) {
+    if (limit == 0) return std::vector<StoredMessage>{};
     auto statement =
         database.prepare(count_others ? "SELECT message_id, sender_id, sender_name, time, segments, text, from_self, id FROM messages "
                                         "WHERE chat_type = ?1 AND chat_id = ?2 AND id >= COALESCE("
@@ -76,6 +75,7 @@ Result<std::vector<StoredMessage>> Store::messages_after(const ChatKey &chat, i6
 }
 
 Result<std::vector<StoredMessage>> Store::messages_before(const ChatKey &chat, i64 before_row, usize limit, bool count_others) {
+    if (limit == 0) return std::vector<StoredMessage>{};
     auto statement = database.prepare(
         count_others ? "SELECT message_id, sender_id, sender_name, time, segments, text, from_self, id FROM messages "
                        "WHERE chat_type = ?1 AND chat_id = ?2 AND id < ?3 AND id >= COALESCE("
@@ -283,7 +283,7 @@ Result<i64> Store::add_reminder(const Reminder &reminder) {
     statement->bind(4, reminder.due);
     statement->bind(5, reminder.note);
     if (auto ran = statement->run(); ran.has_error()) return lighter::outcome_error(std::move(ran).error());
-    return sqlite3_last_insert_rowid(database.value);
+    return database.last_insert_rowid();
 }
 
 namespace {
@@ -331,7 +331,7 @@ Result<bool> Store::end_reminder(const ChatKey &chat, i64 id, std::string_view s
     statement->bind(3, id);
     statement->bind(4, state);
     if (auto ran = statement->run(); ran.has_error()) return lighter::outcome_error(std::move(ran).error());
-    return sqlite3_changes(database.value) > 0;
+    return database.changes() > 0;
 }
 
 } // namespace lilia::store

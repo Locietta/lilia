@@ -1,7 +1,7 @@
 #pragma once
 
-#include <map>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -11,9 +11,9 @@
 
 #include <lilia/chat/pictures.h>
 #include <lilia/config.h>
+#include <lilia/error.h>
 #include <lilia/provider/history.h>
 #include <lilia/provider/provider.h>
-#include <lilia/error.h>
 #include <lilia/retrieval/retriever.h>
 #include <lilia/store/store.h>
 
@@ -139,7 +139,8 @@ struct Memory {
     /// What she has said about herself (facts stored under `self_id`) that can
     /// be shown in `chat` (private-chat facts stay in their own private chat) and
     /// bear on `context`: the `limit` closest plus the newest few, oldest
-    /// first, each "- [MM-DD] 她……"; empty when there is none.
+    /// first, each "- [f<id>] [MM-DD] …" (omitting `[MM-DD]` when undated);
+    /// empty when there is none.
     lighter::Task<std::string> self_notes(i64 self_id, store::ChatKey chat, std::string context, usize limit);
 
     /// Facts about `person_id` that can be shown in `chat` (private-chat facts stay

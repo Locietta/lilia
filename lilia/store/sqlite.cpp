@@ -28,7 +28,8 @@ void Statement::bind(int index, std::string_view text) {
 }
 
 void Statement::bind_blob(int index, std::string_view bytes) {
-    sqlite3_bind_blob(value, index, bytes.data(), static_cast<int>(bytes.size()), SQLITE_TRANSIENT);
+    // A null data pointer would bind NULL, not an empty BLOB.
+    sqlite3_bind_blob(value, index, bytes.data() ? bytes.data() : "", static_cast<int>(bytes.size()), SQLITE_TRANSIENT);
 }
 
 Result<bool> Statement::step() {
@@ -121,6 +122,39 @@ Result<Statement> Database::prepare(std::string_view sql) {
 }
 
 i64 Database::changes() const { return sqlite3_changes64(value); }
+
+i64 Database::last_insert_rowid() const { return sqlite3_last_insert_rowid(value); }
+
+Transaction::Transaction(Transaction &&other) noexcept
+    : database(std::exchange(other.database, nullptr)), active(std::exchange(other.active, false)) {}
+
+Transaction &Transaction::operator=(Transaction &&other) noexcept {
+    if (this == &other) return *this;
+    if (active && database) std::ignore = database->execute("ROLLBACK");
+    database = std::exchange(other.database, nullptr);
+    active = std::exchange(other.active, false);
+    return *this;
+}
+
+Transaction::~Transaction() {
+    if (active && database) std::ignore = database->execute("ROLLBACK");
+}
+
+Result<Transaction> Transaction::begin(Database &database) {
+    if (auto begun = database.execute("BEGIN"); begun.has_error()) return lighter::outcome_error(std::move(begun).error());
+    Transaction tx;
+    tx.database = &database;
+    tx.active = true;
+    return tx;
+}
+
+Result<void> Transaction::commit() {
+    if (!active) return {};
+    active = false;
+    auto result = database->execute("COMMIT");
+    if (result.has_error()) std::ignore = database->execute("ROLLBACK");
+    return result;
+}
 
 Result<void> Database::execute(std::string_view sql) {
     const std::string owned(sql);
