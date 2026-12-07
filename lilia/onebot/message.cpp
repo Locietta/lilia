@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include <lilia/json.h>
 #include <lilia/net/codec.h>
 #include <lilia/text.h>
 
@@ -69,14 +70,11 @@ std::string string_of(const glz::generic_i64 *value) {
 /// A field of a parsed card, as text; base64 is undone when the card says so
 /// (group announcements set "encode": 1).
 std::string card_text(const glz::generic &object, std::string_view key, bool encoded) {
-    if (!object.is_object()) return {};
-    const auto &map = object.get_object();
-    const auto it = map.find(key);
-    if (it == map.end() || !it->second.is_string()) return {};
-    const auto &text = it->second.get_string();
-    if (!encoded) return text;
+    const auto text = string_view_field(object, key);
+    if (text.empty()) return {};
+    if (!encoded) return std::string(text);
     auto decoded = net::base64_decode(text);
-    return decoded ? *std::move(decoded) : text;
+    return decoded ? *std::move(decoded) : std::string(text);
 }
 
 std::string bracketed(std::string_view label, std::optional<std::string> summary) {

@@ -53,7 +53,7 @@ struct DecisionRequest {
     std::chrono::milliseconds total_budget{0};
     /// Optional observer invoked by DecisionChain whenever a link attempt fails
     /// before failover or final failure. Ignored by JSON encoders.
-    std::function<void(std::string_view link_label, const Error &error)> on_link_failure{};
+    std::copyable_function<void(std::string_view link_label, const Error &error) const> on_link_failure{};
 };
 
 struct DecisionAnswer {
@@ -64,13 +64,13 @@ struct DecisionAnswer {
     /// Winning option key when kind == CHOICE.
     std::string choice;
     /// Full option probability distribution when kind == CHOICE.
-    std::map<std::string, double> probabilities;
+    std::map<std::string, double, std::less<>> probabilities;
 
     bool has_probabilities() const noexcept { return !probabilities.empty(); }
 
     double option_probability(std::string_view option) const {
         if (probabilities.empty()) return choice == option ? confidence : 0.0;
-        const auto it = probabilities.find(std::string(option));
+        const auto it = probabilities.find(option);
         return it == probabilities.end() ? 0.0 : it->second;
     }
 };

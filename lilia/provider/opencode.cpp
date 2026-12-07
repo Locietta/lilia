@@ -5,11 +5,12 @@
 
 #include <xmake/version/lilia.hpp>
 
+#include <lilia/text.h>
+
 namespace lilia::opencode {
 
 anthropic::ClientOptions client_options(anthropic::ClientOptions options) {
-    while (!options.base_url.empty() && options.base_url.back() == '/') options.base_url.pop_back();
-    options.base_url += "/anthropic";
+    options.base_url = std::string(strip_trailing_slash(options.base_url)) + "/anthropic";
     options.session_header = "x-opencode-session";
     options.user_agent = "lilia/" + std::string(xmake::version::version);
     return options;

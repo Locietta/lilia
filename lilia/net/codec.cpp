@@ -47,11 +47,19 @@ std::optional<std::string> base64_decode(std::string_view text) {
     out.reserve(text.size() / 4 * 3);
     u32 group = 0;
     usize bits = 0;
+    usize data_chars = 0;
+    usize pad_chars = 0;
     for (const char c : text) {
         if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
-        if (c == '=') break;
+        if (c == '=') {
+            ++pad_chars;
+            if (pad_chars > 2) return std::nullopt;
+            continue;
+        }
+        if (pad_chars > 0) return std::nullopt;
         const auto v = value(c);
         if (v < 0) return std::nullopt;
+        ++data_chars;
         group = group << 6 | static_cast<u32>(v);
         bits += 6;
         if (bits >= 8) {
@@ -59,6 +67,8 @@ std::optional<std::string> base64_decode(std::string_view text) {
             out.push_back(static_cast<char>(group >> bits & 0xff));
         }
     }
+    if (data_chars % 4 == 1) return std::nullopt;
+    if (pad_chars > 0 && (data_chars + pad_chars) % 4 != 0) return std::nullopt;
     return out;
 }
 

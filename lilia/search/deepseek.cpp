@@ -40,10 +40,11 @@ Result<std::vector<Hit>> decode_hits(std::string_view body) {
     for (auto &item : response.results) {
         auto text = item.summary.value_or("");
         if (text.empty()) text = item.snippet.value_or("");
+        const std::string site = (item.site_name && !item.site_name->empty()) ? *item.site_name : detail::host_of(item.url);
         hits.push_back({
             .title = item.title.value_or(""),
             .url = item.url,
-            .site = item.site_name.value_or(detail::host_of(item.url)),
+            .site = site,
             .date = item.date.value_or("").substr(0, 10),
             .text = std::move(text),
         });

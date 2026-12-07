@@ -8,8 +8,8 @@
 #include <utility>
 
 #include <lighter/async/runtime/sync.h>
-#include <lighter/async/runtime/timeout.h>
 
+#include <lilia/async.h>
 #include <lilia/log.h>
 
 namespace lilia::onebot {
@@ -160,22 +160,23 @@ void fail_all_pending(Session::State &state, std::string_view reason) {
     }
 }
 
-/// with_timeout() needs an Error-compatible error channel, so the websocket
-/// outcome travels in the value instead.
-Task<lighter::Outcome<net::WsMessage, net::WsError>> receive_outcome(net::WebSocket &socket) { co_return co_await socket.receive(); }
-
 Task<void, OneBotError> run_impl(std::shared_ptr<Session> self, EventHandler on_event) {
     auto &state = *self->state;
-    OneBotError ended;
-    for (;;) {
-        auto received = co_await lighter::with_timeout(receive_outcome(state.socket), state.options.idle_timeout);
-        if (received.is_cancelled()) {
+    struct CloseGuard {
+        Session::State &state;
+        bool armed = true;
+        ~CloseGuard() {
+            if (!armed) return;
             state.open = false;
             state.socket.abort();
             fail_all_pending(state, "session cancelled");
-            co_await lighter::cancel();
         }
-        if (received.has_error()) {
+    } close_guard{state};
+
+    OneBotError ended;
+    for (;;) {
+        auto received = co_await with_timeout(state.socket.receive(), state.options.idle_timeout);
+        if (!received) {
             ended = {.kind = OneBotErrorKind::TIMEOUT,
                      .detail = "no frames for " + std::to_string(state.options.idle_timeout.count()) + "ms"};
             break;
@@ -192,6 +193,7 @@ Task<void, OneBotError> run_impl(std::shared_ptr<Session> self, EventHandler on_
         dispatch(state, message->data, on_event);
     }
 
+    close_guard.armed = false;
     state.open = false;
     state.socket.abort();
     fail_all_pending(state, ended.message());
@@ -205,22 +207,21 @@ Task<std::string, OneBotError> call_impl(std::shared_ptr<Session> self, std::str
     std::string echo = "lilia-" + std::to_string(++state.next_echo);
     auto pending = std::make_shared<Pending>();
     state.pending.emplace(echo, pending);
+    struct PendingGuard {
+        Session::State &state;
+        const std::string &echo;
+        ~PendingGuard() { state.pending.erase(echo); }
+    } pending_guard{state, echo};
 
     std::string request = R"({"action":)" + json_string(action) + R"(,"params":)" + (params_json.empty() ? "{}" : params_json) +
                           R"(,"echo":)" + json_string(echo) + "}";
     auto sent = co_await state.socket.send_text(std::move(request));
     if (sent.has_error()) {
-        state.pending.erase(echo);
         co_return outcome_error(transport(std::move(sent).error()));
     }
 
-    auto waited = co_await lighter::with_timeout(pending->done.wait(), state.options.action_timeout);
-    if (waited.is_cancelled()) {
-        state.pending.erase(echo);
-        co_await lighter::cancel();
-    }
-    if (waited.has_error() || !pending->result) {
-        state.pending.erase(echo);
+    const bool responded = co_await with_timeout(pending->done.wait(), state.options.action_timeout);
+    if (!responded || !pending->result) {
         co_return outcome_error(OneBotError{.kind = OneBotErrorKind::TIMEOUT, .detail = action + " got no response"});
     }
     co_return std::move(*pending->result);
@@ -310,7 +311,7 @@ Task<std::vector<MessageEvent>> group_history(std::shared_ptr<Session> session, 
         collected.insert(collected.begin(), std::make_move_iterator(older.begin()), std::make_move_iterator(older.end()));
     }
     std::ranges::stable_sort(collected, {}, &MessageEvent::time);
-    if (collected.size() > count) collected.erase(collected.begin(), collected.end() - static_cast<std::ptrdiff_t>(count));
+    if (collected.size() > count) collected.erase(collected.begin(), collected.end() - static_cast<isize>(count));
     co_return collected;
 }
 

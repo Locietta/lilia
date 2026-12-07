@@ -4,9 +4,13 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <optional>
 #include <string>
 #include <string_view>
+
+#include <lilia/json.h>
+#include <lilia/text.h>
 
 namespace lilia::provider::detail {
 namespace {
@@ -14,14 +18,8 @@ namespace {
 using Json = glz::generic;
 
 constexpr i64 k_max_retry_delay_seconds = 30 * 86'400;
-
-std::string to_lower_ascii(std::string_view input) {
-    std::string out(input);
-    for (auto &c : out) {
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    }
-    return out;
-}
+constexpr usize k_max_error_snippet_bytes = 240;
+constexpr double k_max_safe_json_int = 9'007'199'254'740'992.0; // 2^53
 
 bool is_ascii_word_char(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
 
@@ -34,18 +32,6 @@ bool contains_word(std::string_view haystack, std::string_view word) {
         pos += word.size();
     }
     return false;
-}
-
-const Json *field(const Json &value, std::string_view key) {
-    if (!value.is_object()) return nullptr;
-    const auto &object = value.get_object();
-    const auto it = object.find(key);
-    return it == object.end() ? nullptr : &it->second;
-}
-
-std::string text(const Json &value, std::string_view key) {
-    const auto *item = field(value, key);
-    return item && item->is_string() ? item->get_string() : std::string();
 }
 
 /// Parses protobuf JSON Duration strings such as "3600s" or "12.5s".
@@ -100,21 +86,79 @@ bool is_zero_quota_value(const Json *value) {
 
 } // namespace
 
+std::optional<std::chrono::milliseconds> parse_retry_after(std::optional<std::string_view> header) {
+    if (!header) return std::nullopt;
+    const auto cleaned = trim(*header);
+    if (cleaned.empty()) return std::nullopt;
+    u32 seconds = 0;
+    const auto parsed = std::from_chars(cleaned.data(), cleaned.data() + cleaned.size(), seconds);
+    if (parsed.ec != std::errc{} || parsed.ptr != cleaned.data() + cleaned.size()) return std::nullopt;
+    return std::chrono::seconds(seconds);
+}
+
+std::string error_body_snippet(std::string_view raw) {
+    const auto cleaned = trim(raw);
+    if (cleaned.empty()) return {};
+    const bool truncated = cleaned.size() > k_max_error_snippet_bytes;
+    std::string out = bounded_utf8(cleaned, k_max_error_snippet_bytes);
+    for (char &ch : out) {
+        if (ch == '\r' || ch == '\n') ch = ' ';
+    }
+    if (truncated) out += "...";
+    return out;
+}
+
+std::optional<int> safe_http_code(const glz::generic *value) {
+    if (!value || !value->is_number()) return std::nullopt;
+    const double number = value->get_number();
+    if (!std::isfinite(number) || std::trunc(number) != number) return std::nullopt;
+    if (number < 100.0 || number > 999.0) return std::nullopt;
+    return static_cast<int>(number);
+}
+
+u64 safe_usage_count(const glz::generic *value) {
+    if (!value || !value->is_number()) return 0;
+    const double number = value->get_number();
+    if (!std::isfinite(number) || number < 0.0 || number > k_max_safe_json_int) return 0;
+    return static_cast<u64>(number);
+}
+
+void classify_content_blocked(Error &error) {
+    if (error.code != ErrorCode::NONE || error.kind != ErrorKind::HTTP_STATUS || error.status != 400) return;
+    const auto lower_type = to_lower_ascii(error.api_type);
+    if (lower_type == "prohibited_content") {
+        error.code = ErrorCode::CONTENT_BLOCKED;
+        return;
+    }
+    const auto lower_detail = to_lower_ascii(error.detail);
+    if (lower_detail.contains("prohibited_content") || lower_detail.contains("input blocked") || lower_detail.contains("violates google")) {
+        error.code = ErrorCode::CONTENT_BLOCKED;
+    }
+}
+
+void classify_google_context_exhausted(Error &error) {
+    if (error.code != ErrorCode::NONE) return;
+    if (error.status == 400 && error.api_type == "INVALID_ARGUMENT" && error.detail.contains("The input token count") &&
+        error.detail.contains("exceeds")) {
+        error.code = ErrorCode::CONTEXT_EXHAUSTED;
+    }
+}
+
 void apply_google_error_details(const glz::generic &error_object, Error &error) {
     const auto *details = field(error_object, "details");
     if (!details || !details->is_array()) return;
 
     for (const auto &entry : details->get_array()) {
         if (!entry.is_object()) continue;
-        const auto type = text(entry, "@type");
+        const auto type = string_field(entry, "@type");
         if (type.ends_with("google.rpc.RetryInfo") || type.ends_with("/RetryInfo")) {
             if (!error.retry_after.has_value()) {
-                if (const auto delay = parse_google_duration(text(entry, "retryDelay"))) {
+                if (const auto delay = parse_google_duration(string_field(entry, "retryDelay"))) {
                     error.retry_after = *delay;
                 }
             }
         } else if (type.ends_with("google.rpc.ErrorInfo") || type.ends_with("/ErrorInfo")) {
-            const auto reason = to_lower_ascii(text(entry, "reason"));
+            const auto reason = to_lower_ascii(string_field(entry, "reason"));
             if (reason.contains("spending_cap") || reason.contains("billing_disabled") || reason == "insufficient_quota" ||
                 reason == "quota_exceeded_daily" || reason == "quota_exceeded_monthly") {
                 if (error.code == ErrorCode::NONE) error.code = ErrorCode::QUOTA_EXHAUSTED;
@@ -129,8 +173,8 @@ void apply_google_error_details(const glz::generic &error_object, Error &error) 
             for (const auto &violation : violations->get_array()) {
                 if (!violation.is_object()) continue;
                 saw_violation = true;
-                const auto quota_id = to_lower_ascii(text(violation, "quotaId"));
-                const auto quota_metric = to_lower_ascii(text(violation, "quotaMetric"));
+                const auto quota_id = to_lower_ascii(string_field(violation, "quotaId"));
+                const auto quota_metric = to_lower_ascii(string_field(violation, "quotaMetric"));
                 const auto combined = quota_id + " " + quota_metric;
                 if (mentions_short_window(combined)) {
                     any_short_window = true;

@@ -34,4 +34,7 @@ lighter::Task<Result<provider::DecisionResult>> decide_recorded(provider::Decisi
 /// The text of the assistant messages among `items`, joined.
 std::string answer_text(const std::vector<provider::OutputItem> &items);
 
+/// Input JSON object of the first tool call named `name` among `items`, or null.
+const glz::generic *tool_input(const std::vector<provider::OutputItem> &items, std::string_view name);
+
 } // namespace lilia

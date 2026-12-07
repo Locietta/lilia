@@ -10,6 +10,8 @@
 #include <lighter/async/runtime/when.h>
 #include <lighter/http/bound_client.h>
 
+#include <lilia/text.h>
+
 namespace lilia::search {
 
 using lighter::Task;
@@ -25,7 +27,7 @@ Task<Result<std::string>> post_json(lighter::http::Client &http, std::string url
     auto response = co_await std::move(request).send();
     if (response.has_error()) co_return lighter::outcome_error(Error::http(std::move(response).error()));
     if (!response->ok()) {
-        co_return lighter::outcome_error(Error::http_status(response->status, "", std::string(response->text().substr(0, 300)), ""));
+        co_return lighter::outcome_error(Error::http_status(response->status, "", bounded_utf8(response->text(), 300), ""));
     }
     co_return std::string(response->text());
 }
@@ -56,9 +58,7 @@ std::string page_key(std::string_view url) {
 Engine make_engine(const SearchEngineConfig &config) {
     detail::JsonEngine engine;
     const auto root = [&](std::string_view own) {
-        std::string url = config.url.empty() ? std::string(own) : config.url;
-        while (url.ends_with('/')) url.pop_back();
-        return url;
+        return std::string(strip_trailing_slash(config.url.empty() ? own : std::string_view(config.url)));
     };
     if (config.kind == "tavily") {
         engine.url = root(tavily::k_url) + "/search";

@@ -1,7 +1,6 @@
 #include "websocket.h"
 
 #include <algorithm>
-#include <cctype>
 #include <random>
 #include <span>
 #include <tuple>
@@ -35,11 +34,6 @@ bool known_opcode(u8 value) {
         case 0xA: return true;
         default: return false;
     }
-}
-
-bool equals_ignore_case(std::string_view a, std::string_view b) {
-    return std::ranges::equal(
-        a, b, [](char x, char y) { return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y)); });
 }
 
 /// True when the comma-separated header value lists `token` (case-insensitive).
@@ -245,6 +239,7 @@ Task<void, WsError> write_frame(WebSocket::State *state, ws::Opcode opcode, std:
     if (!state->open) co_await lighter::fail(WsError::closed(1006, "connection is not open"));
     co_await state->write_lock.lock();
     WriteLockGuard guard(state->write_lock);
+    if (!state->open) co_await lighter::fail(WsError::closed(1006, "connection is not open"));
     const auto frame = ws::encode_client_frame(opcode, payload, state->next_mask());
     auto written = co_await state->tcp.write(std::span<const char>(frame.data(), frame.size()));
     if (written.has_error()) {

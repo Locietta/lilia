@@ -5,14 +5,16 @@
 #include <csignal>
 #include <map>
 #include <set>
-#include <stdexcept>
+
 #include <uv.h>
 
 #include <lighter/async/io/process.h>
 #include <lighter/async/io/watcher.h>
 #include <lighter/async/runtime/sync.h>
 #include <lighter/async/runtime/task_group.h>
-#include <lighter/async/runtime/timeout.h>
+
+#include <lilia/async.h>
+#include <lilia/json.h>
 #include <lilia/log.h>
 #include <lilia/text.h>
 
@@ -25,17 +27,8 @@ struct OnExit {
     ~OnExit() { run(); }
 };
 Json object() { return Json::object_t{}; }
-const Json *field(const Json &j, std::string_view key) {
-    if (!j.is_object()) return nullptr;
-    auto it = j.get_object().find(std::string(key));
-    return it == j.get_object().end() ? nullptr : &it->second;
-}
-std::string string(const Json &j, std::string_view key) {
-    auto *v = field(j, key);
-    return v && v->is_string() ? v->get_string() : std::string();
-}
 bool supported(std::string_view version) { return version == "2025-11-25" || version == "2025-06-18" || version == "2025-03-26"; }
-std::string encode(const Json &j) { return glz::write_json(j).value(); }
+std::string encode(const Json &j) { return glz::write_json(j).value_or("{}"); }
 bool contains(const std::vector<std::string> &names, const std::string &name) { return std::ranges::find(names, name) != names.end(); }
 } // namespace
 
@@ -158,7 +151,7 @@ struct Server {
             glz::read_json<Json>(R"({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"lilia","version":"1"}})")
                 .value();
         auto hello = co_await request("initialize", std::move(params));
-        if (!hello || !supported(string(*hello, "protocolVersion"))) {
+        if (!hello || !supported(string_view_field(*hello, "protocolVersion"))) {
             log::warn("MCP {}: unsupported or missing protocol version", config.name);
             co_return false;
         }
@@ -181,7 +174,7 @@ struct Server {
             const auto *items = field(*result, "tools");
             if (!items || !items->is_array()) co_return false;
             for (const auto &item : items->get_array()) {
-                const auto name = string(item, "name");
+                const auto name = string_field(item, "name");
                 const auto *schema = field(item, "inputSchema");
                 if (name.empty() || !schema || !schema->is_object()) continue;
                 if (contains(config.deny, name) || (!config.allow.empty() && !contains(config.allow, name))) continue;
@@ -203,10 +196,10 @@ struct Server {
                     exposed = exposed.substr(0, 47) + std::format("_{:016x}", hash);
                 }
                 listed.push_back(
-                    {.definition = {.name = std::move(exposed), .description = string(item, "description"), .raw_schema = *schema},
+                    {.definition = {.name = std::move(exposed), .description = string_field(item, "description"), .raw_schema = *schema},
                      .original = name});
             }
-            cursor = string(*result, "nextCursor");
+            cursor = string_field(*result, "nextCursor");
             if (cursor.empty()) break;
             if (page == 7) log::warn("MCP {}: tools/list page cap reached", config.name);
         }
@@ -214,7 +207,7 @@ struct Server {
         co_return true;
     }
     Task<> lifecycle(lighter::TaskGroup<> &tasks, u32 seconds) {
-        auto ready = co_await lighter::with_timeout(initialize(), std::chrono::seconds(seconds));
+        auto ready = co_await with_timeout(initialize(), std::chrono::seconds(seconds));
         discovered.set();
         if (ready && *ready) {
             failures = 0;
@@ -240,6 +233,7 @@ Task<> supervise(std::shared_ptr<Server> server, u32 timeout) {
             uv_env_item_t *items = nullptr;
             int count = 0;
             if (uv_os_environ(&items, &count) != 0) {
+                server->discovered.set();
                 log::warn("MCP {}: cannot read environment", server->config.name);
                 co_return;
             }
@@ -329,7 +323,7 @@ Task<ToolOutcome> Manager::call(const Tool &tool, const provider::ToolCall &call
     params["name"] = tool.original;
     params["arguments"] = call.input;
     auto response =
-        co_await lighter::with_timeout(tool.server->request("tools/call", std::move(params)), std::chrono::seconds(config.timeout_seconds));
+        co_await with_timeout(tool.server->request("tools/call", std::move(params)), std::chrono::seconds(config.timeout_seconds));
     if (!response || !*response) {
         outcome.kind = ToolOutcomeKind::FAILED;
         text = "MCP server unavailable or call timed out";
@@ -338,20 +332,19 @@ Task<ToolOutcome> Manager::call(const Tool &tool, const provider::ToolCall &call
         const auto &result = **response;
         const auto *error = field(result, "isError");
         if (error && error->is_boolean() && error->get_boolean()) outcome.kind = ToolOutcomeKind::FAILED;
-        if (const auto *content = field(result, "content"); !content || !content->is_array()) {
-            outcome.kind = ToolOutcomeKind::FAILED;
-            text = "Invalid MCP tool result";
-        }
         bool has_text = false;
         auto append = [&](std::string part) {
             if (!text.empty()) text += '\n';
             text += part;
         };
-        if (const auto *content = field(result, "content"); content && content->is_array()) {
+        if (const auto *content = field(result, "content"); !content || !content->is_array()) {
+            outcome.kind = ToolOutcomeKind::FAILED;
+            text = "Invalid MCP tool result";
+        } else {
             for (const auto &item : content->get_array()) {
-                const auto type = string(item, "type");
+                const auto type = string_view_field(item, "type");
                 if (type == "text") {
-                    auto part = string(item, "text");
+                    auto part = string_field(item, "text");
                     has_text |= !part.empty();
                     append(std::move(part));
                 } else if (type == "image")
@@ -359,9 +352,9 @@ Task<ToolOutcome> Manager::call(const Tool &tool, const provider::ToolCall &call
                 else if (type == "audio")
                     append("[音频]");
                 else if (type == "resource_link")
-                    append(string(item, "name") + " " + string(item, "uri"));
+                    append(string_field(item, "name") + " " + string_field(item, "uri"));
                 else if (type == "resource") {
-                    if (auto *resource = field(item, "resource")) append(string(*resource, "text"));
+                    if (auto *resource = field(item, "resource")) append(string_field(*resource, "text"));
                 }
             }
         }

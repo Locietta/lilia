@@ -19,11 +19,6 @@ namespace lilia::onebot {
 
 namespace {
 
-bool equals_ignore_case(std::string_view a, std::string_view b) noexcept {
-    return std::ranges::equal(
-        a, b, [](char x, char y) { return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y)); });
-}
-
 bool normalized_name_equals(std::string_view a, std::string_view b) noexcept {
     auto it_a = a.begin();
     auto it_b = b.begin();
@@ -217,11 +212,11 @@ constexpr auto k_readonly_actions = std::to_array<ActionEntry>({
 });
 
 constexpr std::pair<std::string_view, std::string_view> k_emoji_aliases[] = {
-    {"狗头", "179"}, {"doge", "179"}, {"强", "76"},    {"大拇指", "76"}, {"加油", "30"}, {"奋斗", "30"}, {"汗", "27"},    {"红心", "66"},
-    {"心", "66"},    {"爱心", "66"},  {"握手", "78"},  {"抱拳", "118"},  {"问号", "32"}, {"疑问", "32"}, {"笑哭", "182"}, {"捂脸", "264"},
-    {"微笑", "14"},  {"呲牙", "13"},  {"偷笑", "20"},  {"难过", "15"},   {"惊讶", "0"},  {"酷", "16"},   {"擦汗", "97"},  {"流泪", "5"},
-    {"大哭", "9"},   {"鼓掌", "99"},  {"OK", "124"},   {"ok", "124"},    {"NO", "123"},  {"no", "123"},  {"牛", "299"},   {"牛啊", "299"},
-    {"666", "356"},  {"裂开", "357"}, {"庆祝", "320"}, {"喝彩", "144"},
+    {"狗头", "179"}, {"doge", "179"}, {"强", "76"},   {"大拇指", "76"}, {"加油", "30"},  {"奋斗", "30"},  {"汗", "27"},
+    {"红心", "66"},  {"心", "66"},    {"爱心", "66"}, {"握手", "78"},   {"抱拳", "118"}, {"问号", "32"},  {"疑问", "32"},
+    {"笑哭", "182"}, {"捂脸", "264"}, {"微笑", "14"}, {"呲牙", "13"},   {"偷笑", "20"},  {"难过", "15"},  {"惊讶", "0"},
+    {"酷", "16"},    {"擦汗", "97"},  {"流泪", "5"},  {"大哭", "9"},    {"鼓掌", "99"},  {"OK", "124"},   {"NO", "123"},
+    {"牛", "299"},   {"牛啊", "299"}, {"666", "356"}, {"裂开", "357"},  {"庆祝", "320"}, {"喝彩", "144"},
 };
 
 constexpr std::pair<std::string_view, std::string_view> k_unicode_emojis[] = {
@@ -248,15 +243,14 @@ const ActionEntry *find_readonly_action(std::string_view name) noexcept {
 }
 
 std::vector<const ActionEntry *> search_readonly_actions(std::string_view query) {
-    const auto trimmed = trim(query);
-    if (trimmed.empty()) {
+    const auto all_actions = [] {
         std::vector<const ActionEntry *> result;
         result.reserve(k_readonly_actions.size());
-        for (const auto &action : k_readonly_actions) {
-            result.push_back(&action);
-        }
+        for (const auto &action : k_readonly_actions) result.push_back(&action);
         return result;
-    }
+    };
+    const auto trimmed = trim(query);
+    if (trimmed.empty()) return all_actions();
 
     std::vector<std::string> keywords;
     usize start = 0;
@@ -269,22 +263,11 @@ std::vector<const ActionEntry *> search_readonly_actions(std::string_view query)
         while (end < trimmed.size() && !std::isspace(static_cast<unsigned char>(trimmed[end]))) {
             ++end;
         }
-        auto token = std::string(trimmed.substr(start, end - start));
-        for (char &c : token) {
-            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        }
-        keywords.push_back(std::move(token));
+        keywords.push_back(to_lower_ascii(trimmed.substr(start, end - start)));
         start = end;
     }
 
-    if (keywords.empty()) {
-        std::vector<const ActionEntry *> result;
-        result.reserve(k_readonly_actions.size());
-        for (const auto &action : k_readonly_actions) {
-            result.push_back(&action);
-        }
-        return result;
-    }
+    if (keywords.empty()) return all_actions();
 
     const auto strip_underscores = [](std::string_view str) {
         std::string stripped;

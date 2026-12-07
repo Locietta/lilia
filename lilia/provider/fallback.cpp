@@ -5,18 +5,11 @@
 #include <format>
 #include <utility>
 
-#include <lighter/async/runtime/timeout.h>
-
+#include <lilia/async.h>
 #include <lilia/log.h>
 
 namespace lilia::provider {
 namespace {
-
-template <typename T>
-lighter::Task<Result<T>> settle(lighter::Task<T, Error> call) {
-    auto outcome = co_await std::move(call);
-    co_return outcome;
-}
 
 std::string cooldown_detail(std::string_view kind, const FallbackBreaker::Plan &plan) {
     const i64 retry_in = std::max<i64>(1, plan.retry_in_seconds);
@@ -32,9 +25,8 @@ lighter::Task<Result<ProviderCallCompletion>> call_link(Provider &provider, cons
     if (link_timeout.count() <= 0) {
         co_return co_await provider->complete(history, tools, callbacks, context);
     }
-    auto settled = co_await lighter::with_timeout(settle(provider->complete(history, tools, callbacks, context)), link_timeout);
-    if (settled.is_cancelled()) co_await lighter::cancel();
-    if (settled.has_error()) {
+    auto settled = co_await with_timeout(provider->complete(history, tools, callbacks, context), link_timeout);
+    if (!settled) {
         co_return lighter::outcome_error(
             Error::api("timeout", std::format("the call exceeded its {}s deadline", link_timeout.count()), "", true));
     }
@@ -46,9 +38,8 @@ lighter::Task<Result<DecisionResult>> decide_link(DecisionClient &client, const 
     if (link_timeout.count() <= 0) {
         co_return co_await client->decide(request);
     }
-    auto settled = co_await lighter::with_timeout(settle(client->decide(request)), link_timeout);
-    if (settled.is_cancelled()) co_await lighter::cancel();
-    if (settled.has_error()) {
+    auto settled = co_await with_timeout(client->decide(request), link_timeout);
+    if (!settled) {
         const auto detail = link_timeout.count() % 1000 == 0 ?
                                 std::format("the decision call exceeded its {}s deadline", link_timeout.count() / 1000) :
                                 std::format("the decision call exceeded its {}ms deadline", link_timeout.count());
@@ -122,7 +113,6 @@ lighter::Task<ProviderCallCompletion, Error> Chain::complete(const History &hist
 
 Provider make_chain(std::vector<Link> links, std::chrono::seconds link_timeout, FallbackBreaker::Clock clock,
                     std::shared_ptr<FallbackBreaker::State> shared_state) {
-    if (links.size() == 1) return std::move(links.front().provider);
     const usize count = links.size();
     return pro::make_proxy<ProviderFacade, Chain>(Chain{
         .links = std::move(links),
