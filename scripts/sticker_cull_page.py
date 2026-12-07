@@ -10,9 +10,11 @@ out of the tree (ops/ is ignored).
 """
 
 import argparse
+import contextlib
 import json
 import os
 import sqlite3
+from pathlib import Path
 
 from PIL import Image, ImageSequence
 
@@ -72,8 +74,6 @@ body { font-family: system-ui, sans-serif; margin: 0; }
 .s.del img { opacity: .35; }
 .s .why { display: none; position: absolute; top: 40px; left: 0; right: 0; color: #c33; font-weight: bold; font-size: 13px; }
 .s.del .why { display: block; }
-.s.cursor { outline: 2px dashed #36c; }
-#more { margin: 12px; }
 </style></head><body>
 <div id="bar">
   <span>删除理由（数字键切换）：<span id="reasons"></span></span>
@@ -85,7 +85,6 @@ body { font-family: system-ui, sans-serif; margin: 0; }
   <label>导入 <input type="file" id="import" accept=".json"></label>
 </div>
 <div id="grid"></div>
-<div id="more"></div>
 <script>
 const STICKERS = __STICKERS__;
 const REASONS = __REASONS__;
@@ -128,7 +127,10 @@ function render() {
   shown.forEach((s, index) => {
     const d = document.createElement("div"); d.className = "s";
     d.title = `s${s.id}  出现 ${s.seen} 次，她用过 ${s.used} 次\\n[${s.tags}]\\n${s.description}`;
-    d.innerHTML = `<img loading="lazy" src="img/${s.id}.webp"><div class="t">s${s.id} ${s.tags}</div><div class="why"></div>`;
+    const img = document.createElement("img"); img.loading = "lazy"; img.src = `img/${s.id}.webp`;
+    const label = document.createElement("div"); label.className = "t"; label.textContent = `s${s.id} ${s.tags}`;
+    const why = document.createElement("div"); why.className = "why";
+    d.append(img, label, why);
     paint(d, s);
     d.onclick = e => {
       // Shift-click marks (or clears) everything from the last click to here.
@@ -171,35 +173,48 @@ def main():
     args = parser.parse_args()
     data = os.path.expanduser(args.data_dir)
     images = os.path.join(args.out, "img")
-    os.makedirs(images, exist_ok=True)
-    os.chmod(args.out, 0o700)
-    db = sqlite3.connect(f"file:{os.path.join(data, 'lilia.db')}?mode=ro", uri=True)
+    os.makedirs(images, mode=0o700, exist_ok=True)
+    if os.name == "posix":
+        os.chmod(args.out, 0o700)
+    db_path = Path(data, "lilia.db").resolve()
     stickers, failed = [], 0
-    for sticker_id, path, media_type, tags, description, seen, used in db.execute(
-        "SELECT id, path, media_type, tags, description, seen, used FROM stickers WHERE status = 'registered' ORDER BY id"
-    ):
-        target = os.path.join(images, f"{sticker_id}.webp")
-        try:
-            if not os.path.exists(target):
-                thumbnail(os.path.join(data, path), target)
-        except (OSError, ValueError):
-            failed += 1
-            continue
-        stickers.append(
-            {
-                "id": sticker_id,
-                "tags": tags,
-                "description": description,
-                "seen": seen,
-                "used": used,
-                "gif": media_type == "image/gif",
-            }
-        )
+    with contextlib.closing(
+        sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+    ) as db:
+        for sticker_id, path, media_type, tags, description, seen, used in db.execute(
+            "SELECT id, path, media_type, tags, description, seen, used FROM stickers WHERE status = 'registered' ORDER BY id"
+        ):
+            target = os.path.join(images, f"{sticker_id}.webp")
+            try:
+                if not os.path.exists(target):
+                    thumbnail(os.path.join(data, path), target)
+            except (OSError, ValueError):
+                failed += 1
+                continue
+            stickers.append(
+                {
+                    "id": sticker_id,
+                    "tags": tags,
+                    "description": description,
+                    "seen": seen,
+                    "used": used,
+                    "gif": media_type == "image/gif",
+                }
+            )
     page = PAGE.replace(
-        "__STICKERS__", json.dumps(stickers, ensure_ascii=False)
-    ).replace("__REASONS__", json.dumps(REASONS, ensure_ascii=False))
-    with open(os.path.join(args.out, "index.html"), "w", encoding="utf-8") as out:
-        out.write(page)
+        "__STICKERS__", json.dumps(stickers, ensure_ascii=False).replace("</", "<\\/")
+    ).replace(
+        "__REASONS__", json.dumps(REASONS, ensure_ascii=False).replace("</", "<\\/")
+    )
+    index_path = os.path.join(args.out, "index.html")
+    if os.name == "posix":
+        fd = os.open(index_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(page)
+        os.chmod(index_path, 0o600)
+    else:
+        with open(index_path, "w", encoding="utf-8") as out:
+            out.write(page)
     print(f"{len(stickers)} stickers ({failed} unreadable) -> {args.out}")
 
 

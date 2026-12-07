@@ -13,10 +13,12 @@ ignored).
 
 import argparse
 import base64
+import contextlib
 import io
 import json
 import os
 import sqlite3
+from pathlib import Path
 
 from PIL import Image, ImageSequence
 
@@ -175,7 +177,8 @@ function renderQueries() {
   const box = document.getElementById("queries"); box.innerHTML = "";
   state.queries.forEach((q, i) => {
     const b = document.createElement("button"); b.className = "q" + (i === current ? " active" : "");
-    b.innerHTML = `${q.query}<span class="n">${q.good.length}/${q.ok.length}</span>`;
+    const countSpan = document.createElement("span"); countSpan.className = "n"; countSpan.textContent = `${q.good.length}/${q.ok.length}`;
+    b.append(document.createTextNode(q.query), countSpan);
     b.onclick = () => { current = i; render(); }; box.appendChild(b);
   });
 }
@@ -191,8 +194,11 @@ function renderGrid() {
     if (filter && !(v.tags + v.description).includes(filter)) continue;
     if (markedOnly && !mark) continue;
     const d = document.createElement("div"); d.className = "s " + mark + (state.edits[s.id] ? " edited" : ""); d.title = `s${s.id} [${v.tags}] ${v.description}`;
-    d.innerHTML = `<img loading="lazy" src="${s.src}"><div class="t">s${s.id} ${v.tags}</div><span class="e" title="编辑标签和描述">✎</span>`;
-    d.querySelector(".e").onclick = e => { e.stopPropagation(); edit(s); };
+    const img = document.createElement("img"); img.loading = "lazy"; img.src = s.src;
+    const label = document.createElement("div"); label.className = "t"; label.textContent = `s${s.id} ${v.tags}`;
+    const editBtn = document.createElement("span"); editBtn.className = "e"; editBtn.title = "编辑标签和描述"; editBtn.textContent = "✎";
+    editBtn.onclick = e => { e.stopPropagation(); edit(s); };
+    d.append(img, label, editBtn);
     d.onclick = () => {
       if (mark === "") q.good.push(s.id);
       else if (mark === "good") { q.good = q.good.filter(x => x !== s.id); q.ok.push(s.id); }
@@ -233,29 +239,39 @@ def main():
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     data = os.path.expanduser(args.data_dir)
-    db = sqlite3.connect(f"file:{os.path.join(data, 'lilia.db')}?mode=ro", uri=True)
+    db_path = Path(data, "lilia.db").resolve()
     stickers = []
-    for sticker_id, path, tags, description in db.execute(
-        "SELECT id, path, tags, description FROM stickers WHERE status = 'registered' ORDER BY id"
-    ):
-        try:
-            mime, blob = thumbnail(os.path.join(data, path))
-        except OSError:
-            continue
-        stickers.append(
-            {
-                "id": sticker_id,
-                "tags": tags,
-                "description": description,
-                "src": f"data:{mime};base64,{base64.b64encode(blob).decode()}",
-            }
-        )
+    with contextlib.closing(
+        sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+    ) as db:
+        for sticker_id, path, tags, description in db.execute(
+            "SELECT id, path, tags, description FROM stickers WHERE status = 'registered' ORDER BY id"
+        ):
+            try:
+                mime, blob = thumbnail(os.path.join(data, path))
+            except OSError:
+                continue
+            stickers.append(
+                {
+                    "id": sticker_id,
+                    "tags": tags,
+                    "description": description,
+                    "src": f"data:{mime};base64,{base64.b64encode(blob).decode()}",
+                }
+            )
     page = PAGE.replace(
-        "__STICKERS__", json.dumps(stickers, ensure_ascii=False)
-    ).replace("__FEELINGS__", json.dumps(FEELINGS, ensure_ascii=False))
-    with open(args.out, "w", encoding="utf-8") as out:
-        out.write(page)
-    os.chmod(args.out, 0o600)
+        "__STICKERS__", json.dumps(stickers, ensure_ascii=False).replace("</", "<\\/")
+    ).replace(
+        "__FEELINGS__", json.dumps(FEELINGS, ensure_ascii=False).replace("</", "<\\/")
+    )
+    if os.name == "posix":
+        fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(page)
+        os.chmod(args.out, 0o600)
+    else:
+        with open(args.out, "w", encoding="utf-8") as out:
+            out.write(page)
     print(
         f"{len(stickers)} stickers, {len(FEELINGS)} feelings -> {args.out} ({len(page) / 1e6:.1f} MB)"
     )

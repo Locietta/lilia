@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, sys.argv[1])
-from pypinyin import Style, pinyin  # noqa: E402
+from pypinyin import Style, pinyin
 
 
 def is_han(char: str) -> bool:

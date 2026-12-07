@@ -1,4 +1,4 @@
-This is a concise code style guide for the Liminal project. Contributors or agents should follow these guidelines unless there is a compelling reason to deviate.
+This is a concise code style guide for the lilia project (shared with liminal). Contributors or agents should follow these guidelines unless there is a compelling reason to deviate.
 
 If not specified here, just follow the code style of the existing code around the code you are writing.
 
@@ -8,7 +8,7 @@ Run `pixi run format <paths...>` to format specific files or directories. Pass `
 
 ## Identifier Naming
 
-See [.clang-tidy](../.clang-tidy).
+See [.clang-tidy](../../.clang-tidy).
 
 ## Header Inclusion
 
@@ -23,11 +23,13 @@ The headers should be grouped with the following order:
 #include <vector>
 
 // other 3rd party headers
-#include <fmt/format.h>
+#include <glaze/json.hpp>
 
-// other headers from the Liminal project
-#include <lighter/http/client.h>
+// other headers from lighter and lilia
 #include <lighter/async/async.h>
+#include <lighter/http/client.h>
+
+#include <lilia/text.h>
 ```
 
 ## Structs, Custom Types

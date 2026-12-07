@@ -32,7 +32,7 @@
     "model": "deepseek-flash",
     "api_key": "$DEEPSEEK_API_KEY",
     "max_tokens": 4096,
-    // Optional backup chat endpoints use the same ModelFallback entries.
+    // Optional backup chat endpoints ("fallbacks": [...]).
     // Thinking makes replies slower; off sends thinking: {"type": "disabled"}.
     "thinking": false,
     // Describes images and stickers of allowed chats ("" turns it off).
@@ -80,7 +80,7 @@
     "debounce_max_seconds": 15,
     "called_quiet_seconds": 3,
     "called_max_seconds": 10,
-    "active_window_seconds": 180,
+    "active_window_seconds": 300,
     "active_quiet_seconds": 4,
     "active_max_seconds": 12,
     // When nobody @s, quotes or names her, a group reply the model marks
@@ -100,9 +100,32 @@
     // Media of allowed chats is copied into <data_dir>/media and kept forever.
     "enabled": true,
     "max_file_bytes": 52428800,
-    // The OneBot server's QQ data dir inside its container, and its host bind mount.
+    // The OneBot server's QQ data directory inside its container, and its host bind mount.
     "container_qq_dir": "/app/.config/QQ",
     "host_qq_dir": "~/services/snowluma/qq-config/QQ"
+  },
+  "learning": {
+    // Learn group expression patterns and slang in the background.
+    "enabled": true,
+    "jargon": true,
+    "batch_messages": 30,
+    "min_interval_seconds": 30,
+    "daily_token_budget": 1000000
+  },
+  "memory": {
+    // Searchable chat history and per-person facts (needs an embedding service).
+    "enabled": false,
+    "embedding_url": "http://127.0.0.1:8090",
+    "embedding_path": "/v1/embeddings",
+    "embedding_model": "Qwen3-Embedding-0.6B",
+    "facts": true
+  },
+  "stickers": {
+    // Collect and tag group stickers (needs model.vision_model).
+    "enabled": false,
+    "descriptions_per_hour": 10,
+    "downloads_per_hour": 200,
+    "usage": true
   },
   "log_level": "info"
 }

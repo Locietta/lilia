@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -87,11 +88,20 @@ def main() -> int:
         flush=True,
     )
     manifest_path: Path | None = None
+    remote_created = False
+    handed_off = False
     try:
         subprocess.run(
-            [ssh_bin, "-o", "BatchMode=yes", args.host, f"mkdir -p -- {incoming}"],
+            [
+                ssh_bin,
+                "-o",
+                "BatchMode=yes",
+                args.host,
+                f"mkdir -p -- {shlex.quote(incoming)}",
+            ],
             check=True,
         )
+        remote_created = True
         with tempfile.NamedTemporaryFile(
             prefix="lilia-deploy-", suffix=".files", delete=False
         ) as manifest:
@@ -105,30 +115,54 @@ def main() -> int:
             stdout=subprocess.PIPE,
         )
         ssh_proc = subprocess.Popen(
-            [ssh_bin, "-o", "BatchMode=yes", args.host, f"tar -xzf - -C {incoming}"],
+            [
+                ssh_bin,
+                "-o",
+                "BatchMode=yes",
+                args.host,
+                f"tar -xzf - -C {shlex.quote(incoming)}",
+            ],
             stdin=tar_proc.stdout,
         )
         if tar_proc.stdout:
             tar_proc.stdout.close()
         ssh_proc.communicate()
+        tar_rc = tar_proc.wait()
+        if tar_rc != 0:
+            raise RuntimeError(f"local tar archive failed with exit code {tar_rc}")
         if ssh_proc.returncode != 0:
             raise RuntimeError(
                 f"tar upload failed with exit code {ssh_proc.returncode}"
             )
 
         remote_cmd = (
-            f"bash {incoming}/scripts/deploy-remote.sh "
-            f"{incoming} {commit} {'1' if dirty else '0'} {'1' if args.restart else '0'}"
+            f"bash {shlex.quote(incoming + '/scripts/deploy-remote.sh')} "
+            f"{shlex.quote(incoming)} {shlex.quote(commit)} "
+            f"{'1' if dirty else '0'} {'1' if args.restart else '0'}"
         )
-        return subprocess.run([ssh_bin, args.host, remote_cmd], check=False).returncode
+        handed_off = True
+        return subprocess.run(
+            [ssh_bin, "-o", "BatchMode=yes", args.host, remote_cmd], check=False
+        ).returncode
     finally:
         if manifest_path is not None:
             manifest_path.unlink(missing_ok=True)
+        if remote_created and not handed_off:
+            subprocess.run(
+                [
+                    ssh_bin,
+                    "-o",
+                    "BatchMode=yes",
+                    args.host,
+                    f"rm -rf -- {shlex.quote(incoming)}",
+                ],
+                check=False,
+            )
 
 
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (OSError, subprocess.CalledProcessError, ValueError) as error:
+    except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError) as error:
         print(f"deploy: {error}", file=sys.stderr)
         sys.exit(1)

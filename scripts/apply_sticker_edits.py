@@ -11,6 +11,7 @@ Prints counts only.
 """
 
 import argparse
+import contextlib
 import json
 import os
 import sqlite3
@@ -30,53 +31,58 @@ def main():
         print("no edits")
         return
 
-    db = sqlite3.connect(os.path.join(os.path.expanduser(args.data_dir), "lilia.db"))
-    db.execute("PRAGMA busy_timeout = 5000")
-    columns = {row[1] for row in db.execute("PRAGMA table_info(stickers)")}
-    if "modified_by" not in columns:
-        raise SystemExit(
-            "stickers.modified_by is missing: open the database with lilia (schema 13+) first"
+    with contextlib.closing(
+        sqlite3.connect(os.path.join(os.path.expanduser(args.data_dir), "lilia.db"))
+    ) as db:
+        db.execute("PRAGMA busy_timeout = 5000")
+        columns = {row[1] for row in db.execute("PRAGMA table_info(stickers)")}
+        if "modified_by" not in columns:
+            raise SystemExit(
+                "stickers.modified_by is missing: open the database with lilia (schema 13+) first"
+            )
+        current = {
+            sticker_id: (tags, description, modified_by)
+            for sticker_id, tags, description, modified_by in db.execute(
+                "SELECT id, tags, description, modified_by FROM stickers WHERE status IN ('registered', 'spare')"
+            )
+        }
+        changes, unchanged, missing, invalid = [], 0, 0, 0
+        for key, edit in edits.items():
+            sticker_id = int(key)
+            tags = str(edit.get("tags", "")).strip()
+            description = str(edit.get("description", "")).strip()
+            if not description:
+                invalid += 1
+            elif sticker_id not in current:
+                missing += 1
+            elif current[sticker_id] == (tags, description, "USER"):
+                unchanged += 1
+            else:
+                changes.append((sticker_id, tags, description))
+        print(
+            f"{len(changes)} to update, {unchanged} unchanged, {missing} not in the pool, {invalid} without a description"
         )
-    current = {
-        sticker_id: (tags, description, modified_by)
-        for sticker_id, tags, description, modified_by in db.execute(
-            "SELECT id, tags, description, modified_by FROM stickers WHERE status IN ('registered', 'spare')"
-        )
-    }
-    changes, unchanged, missing, invalid = [], 0, 0, 0
-    for key, edit in edits.items():
-        sticker_id = int(key)
-        tags = str(edit.get("tags", "")).strip()
-        description = str(edit.get("description", "")).strip()
-        if not description:
-            invalid += 1
-        elif sticker_id not in current:
-            missing += 1
-        elif current[sticker_id] == (tags, description, "USER"):
-            unchanged += 1
-        else:
-            changes.append((sticker_id, tags, description))
-    print(
-        f"{len(changes)} to update, {unchanged} unchanged, {missing} not in the pool, {invalid} without a description"
-    )
-    if not changes or args.dry_run:
-        return
+        if not changes or args.dry_run:
+            return
 
-    backups = os.path.expanduser(args.backup_dir)
-    os.makedirs(backups, exist_ok=True)
-    backup = os.path.join(backups, f"lilia.db-{time.strftime('%Y%m%d-%H%M%S')}")
-    with sqlite3.connect(backup) as copy:
-        db.backup(copy)
-    os.chmod(backup, 0o600)
-    print(f"backup: {backup}")
+        backups = os.path.expanduser(args.backup_dir)
+        os.makedirs(backups, mode=0o700, exist_ok=True)
+        backup = os.path.join(backups, f"lilia.db-{time.strftime('%Y%m%d-%H%M%S')}")
+        if os.name == "posix":
+            os.close(os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))
+        with contextlib.closing(sqlite3.connect(backup)) as copy:
+            db.backup(copy)
+        if os.name == "posix":
+            os.chmod(backup, 0o600)
+        print(f"backup: {backup}")
 
-    with db:
-        db.executemany(
-            "UPDATE stickers SET tags = ?2, description = ?3, modified_by = 'USER' "
-            "WHERE id = ?1 AND status IN ('registered', 'spare')",
-            changes,
-        )
-    print(f"updated {len(changes)} stickers")
+        with db:
+            db.executemany(
+                "UPDATE stickers SET tags = ?2, description = ?3, modified_by = 'USER' "
+                "WHERE id = ?1 AND status IN ('registered', 'spare')",
+                changes,
+            )
+        print(f"updated {len(changes)} stickers")
 
 
 if __name__ == "__main__":

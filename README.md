@@ -1,10 +1,10 @@
 # lilia
 
-A QQ group chat companion for a small group of friends. lilia talks to a OneBot 11
+A QQ chat companion for a small group of friends. lilia talks to a OneBot 11
 server (deployed with SnowLuma) over a loopback websocket, keeps a local SQLite log of the
-chats it is allowed in, and answers through an Anthropic-compatible model
-endpoint (DeepSeek by default) when someone @-mentions it, replies to it or
-calls it by name.
+chats it is allowed in, and answers through Anthropic-compatible or Google Gemini /
+Vertex AI model endpoints (DeepSeek by default), with optional Gemini Decisions
+pre-gating, background expression/slang learning, memory retrieval, and stickers.
 
 Built with C++26 on the same toolchain as [liminal](https://github.com/Locietta/liminal):
 GCC 16.2 from Pixi, xmake, and the [lighter](https://github.com/Locietta/lighter)
@@ -16,7 +16,8 @@ Set `LIGHTER_SOURCE_DIR` to build against a local lighter checkout.
 ```powershell
 pixi run configure     # releasedbg
 pixi run build
-pixi run test-all      # unit tests + end-to-end test (fake OneBot server + fake model)
+pixi run lint          # ruff + repo static checks
+pixi run test-all      # lint + unit tests + end-to-end tests
 pixi run test-remote-linux --host cachy            # same on Linux
 pixi run test-remote-linux-sanitize --host cachy   # ASan/UBSan
 ```
@@ -25,6 +26,13 @@ pixi run test-remote-linux-sanitize --host cachy   # ASan/UBSan
 
 ```text
 lilia [--config <path>] [--check-config] | --version | --help
+lilia replay <log.jsonl> [--probe | --continue-at <n> [--free] | --learn-history] [--config <path>]
+lilia replay --probe-db <db> [--limit <n>] [--labels <path>] [--config <path>]
+lilia expressions [--check | --review | --drop <id>] [--config <path>]
+lilia jargon [--set <term> <meaning> | --drop <term> | --classify-scope] [--config <path>]
+lilia stickers [--retag [--gifs] [--max-pixels <n>] | --learn-usage] [--config <path>]
+lilia retrieval [--labels <path>] [--config <path>]
+lilia web-search <query> [--config <path>]
 ```
 
 The default config path is `~/.config/lilia/config.json` (`%APPDATA%\lilia\config.json`

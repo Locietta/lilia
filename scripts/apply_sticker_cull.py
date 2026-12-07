@@ -13,6 +13,7 @@ counts only.
 
 import argparse
 import collections
+import contextlib
 import json
 import os
 import shutil
@@ -30,43 +31,48 @@ def main():
     with open(args.cull, encoding="utf-8") as file:
         marked = json.load(file).get("delete") or {}
     data = os.path.expanduser(args.data_dir)
-    db = sqlite3.connect(os.path.join(data, "lilia.db"))
-    db.execute("PRAGMA busy_timeout = 5000")
-    registered = dict(
-        db.execute("SELECT id, path FROM stickers WHERE status = 'registered'")
-    )
-    todo = [
-        (int(key), reason) for key, reason in marked.items() if int(key) in registered
-    ]
-    reasons = collections.Counter(reason for _, reason in todo)
-    print(
-        f"{len(todo)} to remove ({dict(reasons)}), {len(marked) - len(todo)} no longer registered"
-    )
-    if not todo or args.dry_run:
-        return
+    with contextlib.closing(sqlite3.connect(os.path.join(data, "lilia.db"))) as db:
+        db.execute("PRAGMA busy_timeout = 5000")
+        registered = dict(
+            db.execute("SELECT id, path FROM stickers WHERE status = 'registered'")
+        )
+        todo = [
+            (int(key), reason)
+            for key, reason in marked.items()
+            if int(key) in registered
+        ]
+        reasons = collections.Counter(reason for _, reason in todo)
+        print(
+            f"{len(todo)} to remove ({dict(reasons)}), {len(marked) - len(todo)} no longer registered"
+        )
+        if not todo or args.dry_run:
+            return
 
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    backups = os.path.expanduser(args.backup_dir)
-    os.makedirs(backups, exist_ok=True)
-    backup = os.path.join(backups, f"lilia.db-{stamp}-before-cull")
-    with sqlite3.connect(backup) as copy:
-        db.backup(copy)
-    os.chmod(backup, 0o600)
-    print(f"backup: {backup}")
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        backups = os.path.expanduser(args.backup_dir)
+        os.makedirs(backups, mode=0o700, exist_ok=True)
+        backup = os.path.join(backups, f"lilia.db-{stamp}-before-cull")
+        if os.name == "posix":
+            os.close(os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))
+        with contextlib.closing(sqlite3.connect(backup)) as copy:
+            db.backup(copy)
+        if os.name == "posix":
+            os.chmod(backup, 0o600)
+        print(f"backup: {backup}")
 
-    with db:
-        for sticker_id, _ in todo:
-            db.execute(
-                "UPDATE stickers SET status = 'rejected', modified_by = 'USER' WHERE id = ?",
-                (sticker_id,),
-            )
-            db.execute(
-                "DELETE FROM sticker_evidence WHERE sticker_id = ?", (sticker_id,)
-            )
-            db.execute(
-                "DELETE FROM sticker_evidence_boundaries WHERE sticker_id = ?",
-                (sticker_id,),
-            )
+        with db:
+            for sticker_id, _ in todo:
+                db.execute(
+                    "UPDATE stickers SET status = 'rejected', modified_by = 'USER' WHERE id = ?",
+                    (sticker_id,),
+                )
+                db.execute(
+                    "DELETE FROM sticker_evidence WHERE sticker_id = ?", (sticker_id,)
+                )
+                db.execute(
+                    "DELETE FROM sticker_evidence_boundaries WHERE sticker_id = ?",
+                    (sticker_id,),
+                )
     files = os.path.join(backups, f"stickers-culled-{stamp}")
     os.makedirs(files, mode=0o700, exist_ok=True)
     moved = 0
