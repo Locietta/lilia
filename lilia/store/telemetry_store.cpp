@@ -1,13 +1,10 @@
 #include "store.h"
 
 #include <format>
-#include <map>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
-
-#include <sqlite3.h>
 
 #include <lighter/types.hpp>
 
@@ -35,7 +32,7 @@ Result<i64> Store::add_planner_turn(const PlannerTurn &turn) {
     statement->bind(13, turn.analysis);
     statement->bind(14, turn.reason);
     if (auto ran = statement->run(); ran.has_error()) return lighter::outcome_error(std::move(ran).error());
-    return sqlite3_last_insert_rowid(database.value);
+    return database.last_insert_rowid();
 }
 
 Result<void> Store::set_planner_turn_sent(i64 id, std::string_view message_ids) {
@@ -82,7 +79,7 @@ Result<i64> Store::prune_planner_turns(i64 before) {
     if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
     statement->bind(1, before);
     if (auto ran = statement->run(); ran.has_error()) return lighter::outcome_error(std::move(ran).error());
-    return static_cast<i64>(sqlite3_changes(database.value));
+    return database.changes();
 }
 
 Result<void> Store::add_llm_call(const LlmCall &call) {

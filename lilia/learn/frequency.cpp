@@ -2,11 +2,12 @@
 
 #include <algorithm>
 #include <ranges>
-#include <set>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 
 #include <lilia/learn/segment.h>
+#include <lilia/text.h>
 
 namespace lilia::learn {
 
@@ -16,22 +17,25 @@ namespace {
 // follow them closely enough for chat text (letters, digits, Han, kana,
 // Hangul, full-width forms).
 
-const std::unordered_set<std::string_view> k_stop_words{
-    // _CN_STOP_WORDS
-    "一些", "一样", "一定", "一直", "一条", "一种", "一起", "一下", "一个", "一会", "一是", "不是", "不过", "不如", "不能", "不要", "不用",
-    "不会", "但原", "为了", "为什么", "也是", "也许", "于是", "什么", "他们", "以后", "以前", "以及", "按照", "但是", "你们", "你的",
-    "其实", "其它", "其他", "只是", "只要", "可以", "可是", "没有", "各位", "回复", "因为", "因此", "如果", "它们", "对于", "对方", "就是",
-    "已经", "并且", "怎么", "怎样", "总之", "我们", "我的", "所以", "所有", "是否", "是不是", "未知", "未知用户", "有人", "有点", "有没有",
-    "无法访问", "然后", "现在", "关于", "根据", "由于", "的话", "直接", "真的", "真是", "自己", "虽然", "这是", "通过", "这个", "这些",
-    "这么", "这里", "这样", "那个", "那些", "那么", "那里", "那样", "还是", "还有", "或者", "而且", "来说", "知道", "一下子", "一大",
-    "不了", "之前", "出来", "只能", "多少", "今天", "图片", "喜欢", "好像", "好看", "哈哈", "哈哈哈", "开始", "小时", "分钟", "应该",
-    "我要", "时候", "时间", "消息", "确实", "聊天", "表情", "觉得", "需要", "感觉", "看看", "看到", "群友", "使用", "可能", "问题", "这种",
-    "里面", "内容", "用户", "啊啊啊", "东西",
-    // _EN_STOP_WORDS
-    "a", "about", "after", "all", "also", "an", "and", "any", "are", "as", "at", "be", "because", "but", "by", "can", "could", "for",
-    "from", "had", "has", "have", "how", "if", "in", "into", "is", "it", "its", "just", "may", "more", "not", "of", "on", "or", "our", "so",
-    "that", "the", "their", "then", "there", "this", "to", "was", "we", "were", "what", "when", "where", "which", "who", "why", "will",
-    "with", "would", "you", "your"};
+const std::unordered_set<std::string_view> &stop_words() {
+    static const std::unordered_set<std::string_view> k_words{
+        // _CN_STOP_WORDS
+        "一些", "一样", "一定", "一直", "一条", "一种", "一起", "一下", "一个", "一会", "一是", "不是", "不过", "不如", "不能", "不要",
+        "不用", "不会", "但原", "为了", "为什么", "也是", "也许", "于是", "什么", "他们", "以后", "以前", "以及", "按照", "但是", "你们",
+        "你的", "其实", "其它", "其他", "只是", "只要", "可以", "可是", "没有", "各位", "回复", "因为", "因此", "如果", "它们", "对于",
+        "对方", "就是", "已经", "并且", "怎么", "怎样", "总之", "我们", "我的", "所以", "所有", "是否", "是不是", "未知", "未知用户",
+        "有人", "有点", "有没有", "无法访问", "然后", "现在", "关于", "根据", "由于", "的话", "直接", "真的", "真是", "自己", "虽然",
+        "这是", "通过", "这个", "这些", "这么", "这里", "这样", "那个", "那些", "那么", "那里", "那样", "还是", "还有", "或者", "而且",
+        "来说", "知道", "一下子", "一大", "不了", "之前", "出来", "只能", "多少", "今天", "图片", "喜欢", "好像", "好看", "哈哈", "哈哈哈",
+        "开始", "小时", "分钟", "应该", "我要", "时候", "时间", "消息", "确实", "聊天", "表情", "觉得", "需要", "感觉", "看看", "看到",
+        "群友", "使用", "可能", "问题", "这种", "里面", "内容", "用户", "啊啊啊", "东西",
+        // _EN_STOP_WORDS
+        "a", "about", "after", "all", "also", "an", "and", "any", "are", "as", "at", "be", "because", "but", "by", "can", "could", "for",
+        "from", "had", "has", "have", "how", "if", "in", "into", "is", "it", "its", "just", "may", "more", "not", "of", "on", "or", "our",
+        "so", "that", "the", "their", "then", "there", "this", "to", "was", "we", "were", "what", "when", "where", "which", "who", "why",
+        "will", "with", "would", "you", "your"};
+    return k_words;
+}
 
 /// _TOKEN_TRIM_CHARS
 constexpr std::u32string_view k_trim_chars = U" \t\r\n.,;:!?()[]{}<>\"'`~@#$%^&*=|\\/，。！？；：、（）【】《》“”‘’…";
@@ -65,24 +69,6 @@ char32_t lower(char32_t c) {
         return c + 0x20;
     if (c >= 0x400 && c <= 0x40F) return c + 0x50;
     return c;
-}
-
-void append_utf8(std::string &out, char32_t c) {
-    if (c < 0x80) {
-        out += static_cast<char>(c);
-    } else if (c < 0x800) {
-        out += static_cast<char>(0xC0 | (c >> 6));
-        out += static_cast<char>(0x80 | (c & 0x3F));
-    } else if (c < 0x10000) {
-        out += static_cast<char>(0xE0 | (c >> 12));
-        out += static_cast<char>(0x80 | ((c >> 6) & 0x3F));
-        out += static_cast<char>(0x80 | (c & 0x3F));
-    } else {
-        out += static_cast<char>(0xF0 | (c >> 18));
-        out += static_cast<char>(0x80 | ((c >> 12) & 0x3F));
-        out += static_cast<char>(0x80 | ((c >> 6) & 0x3F));
-        out += static_cast<char>(0x80 | (c & 0x3F));
-    }
 }
 
 std::u32string code_points(std::string_view text) {
@@ -253,7 +239,7 @@ std::string normalize(std::string_view token) {
 }
 
 bool meaningful(std::string_view token) {
-    if (token.empty() || k_stop_words.contains(token)) return false;
+    if (token.empty() || stop_words().contains(token)) return false;
     const auto shape = shape_of(token);
     if (shape.numeric || shape.punctuation) return false;
     if (shape.cjk > 0) return shape.cjk >= 2;
@@ -311,7 +297,7 @@ std::vector<std::string> term_phrases(const std::vector<std::string> &tokens) {
                 if (!all_han && !phrase.empty()) phrase += ' ';
                 phrase += token;
             }
-            if (k_stop_words.contains(phrase)) continue;
+            if (stop_words().contains(phrase)) continue;
             usize cjk = 0;
             for (const auto &s : window_shapes) cjk += s.cjk;
             if (cjk > 0 ? cjk >= 4 : std::ranges::any_of(window_shapes, &Shape::latin)) phrases.push_back(std::move(phrase));

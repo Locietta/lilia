@@ -5,17 +5,16 @@
 #include <bit>
 #include <charconv>
 #include <cmath>
-#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
 
-#include <lilia/error.h>
-
 #include <xmake/bin2obj/jieba_dict_txt.hpp>
 #include <xmake/bin2obj/jieba_hmm_txt.hpp>
+
+#include <lilia/text.h>
 
 namespace lilia::learn {
 
@@ -59,22 +58,36 @@ namespace {
 
 constexpr double k_min_float = -3.14e100; // finalseg.MIN_FLOAT
 
-std::string_view as_text(std::span<const std::byte> data) { return {reinterpret_cast<const char *>(data.data()), data.size()}; }
-
 bool is_ascii_alnum(char32_t c) { return (c >= U'a' && c <= U'z') || (c >= U'A' && c <= U'Z') || (c >= U'0' && c <= U'9'); }
-bool is_han(char32_t c) { return c >= 0x4E00 && c <= 0x9FD5; }
+bool is_jieba_han(char32_t c) { return c >= 0x4E00 && c <= 0x9FD5; }
 
 /// re_han_default: [一-鿕a-zA-Z0-9+#&\._%\-]
 bool is_han_default(char32_t c) {
-    return is_han(c) || is_ascii_alnum(c) || c == U'+' || c == U'#' || c == U'&' || c == U'.' || c == U'_' || c == U'%' || c == U'-';
+    return is_jieba_han(c) || is_ascii_alnum(c) || c == U'+' || c == U'#' || c == U'&' || c == U'.' || c == U'_' || c == U'%' || c == U'-';
+}
+
+void parse_dictionary_lines(std::string_view data, std::function_ref<void(std::string_view, i64)> visit) {
+    for (usize start = 0; start < data.size();) {
+        auto end = data.find('\n', start);
+        if (end == std::string_view::npos) end = data.size();
+        auto line = data.substr(start, end - start);
+        start = end + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.remove_suffix(1);
+        const auto space = line.find(' ');
+        if (line.empty() || space == std::string_view::npos) continue;
+        auto rest = line.substr(space + 1);
+        rest = rest.substr(0, rest.find(' '));
+        i64 freq = 0;
+        std::from_chars(rest.data(), rest.data() + rest.size(), freq);
+        visit(line.substr(0, space), freq);
+    }
 }
 
 /// The prefix dictionary (Tokenizer.gen_pfdict) as a trie over code points:
 /// a fragment is "in FREQ" when a path spells it. Each edge is one 64-bit
 /// slot of an open-addressing table, (parent, character) above the child.
 /// Word nodes carry log(freq) - log(total), the term the route adds to.
-class Dictionary {
-public:
+struct Dictionary {
     static constexpr u32 k_root = 0;
     static constexpr u32 k_none = 0; ///< the root is never a child
 
@@ -101,21 +114,10 @@ public:
         std::vector<Entry> entries;
         entries.reserve(350'000);
         i64 total = 0;
-        for (usize start = 0; start < data.size();) {
-            auto end = data.find('\n', start);
-            if (end == std::string_view::npos) end = data.size();
-            auto line = data.substr(start, end - start);
-            start = end + 1;
-            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.remove_suffix(1);
-            const auto space = line.find(' ');
-            if (line.empty() || space == std::string_view::npos) continue;
-            auto rest = line.substr(space + 1);
-            rest = rest.substr(0, rest.find(' '));
-            i64 freq = 0;
-            std::from_chars(rest.data(), rest.data() + rest.size(), freq);
-            entries.push_back({.word = line.substr(0, space), .freq = freq});
+        parse_dictionary_lines(data, [&](std::string_view word, i64 freq) {
+            entries.push_back({.word = word, .freq = freq});
             total += freq;
-        }
+        });
         Dictionary d;
         d.log_total_ = std::log(static_cast<double>(total));
         // Size the table for at most one node per character (load factor < 0.5).
@@ -172,7 +174,7 @@ private:
 };
 
 const Dictionary &dictionary() {
-    static const Dictionary dict = Dictionary::load(as_text(xmake::jieba_dict_txt));
+    static const Dictionary dict = Dictionary::load(embedded_text(xmake::jieba_dict_txt));
     return dict;
 }
 
@@ -208,7 +210,7 @@ const Hmm &hmm() {
     static const Hmm model = [] {
         Hmm h;
         for (auto &row : h.trans) row.fill(k_min_float);
-        const auto data = as_text(xmake::jieba_hmm_txt);
+        const auto data = embedded_text(xmake::jieba_hmm_txt);
         for (usize start = 0; start < data.size();) {
             auto end = data.find('\n', start);
             if (end == std::string_view::npos) end = data.size();
@@ -340,13 +342,13 @@ usize skip_match(std::span<const Utf8Char> chars, usize from) {
 void hmm_cut(std::string_view text, std::span<const Utf8Char> chars, Tokens &out) {
     for (usize i = 0; i < chars.size();) {
         auto j = i;
-        if (is_han(chars[i].cp)) {
-            while (j < chars.size() && is_han(chars[j].cp)) ++j;
+        if (is_jieba_han(chars[i].cp)) {
+            while (j < chars.size() && is_jieba_han(chars[j].cp)) ++j;
             hmm_cut_han(text, chars.subspan(i, j - i), out);
             i = j;
             continue;
         }
-        while (j < chars.size() && !is_han(chars[j].cp)) ++j;
+        while (j < chars.size() && !is_jieba_han(chars[j].cp)) ++j;
         const auto block = chars.subspan(i, j - i);
         usize gap = 0;
         for (usize k = 0; k < block.size();) {
@@ -482,22 +484,8 @@ i64 dictionary_frequency(std::string_view word) {
     return node == Dictionary::k_root ? 0 : dict.freq(node);
 }
 
-void for_each_dictionary_entry(const std::function<void(std::string_view, i64)> &visit) {
-    const auto data = as_text(xmake::jieba_dict_txt);
-    for (usize start = 0; start < data.size();) {
-        auto end = data.find('\n', start);
-        if (end == std::string_view::npos) end = data.size();
-        auto line = data.substr(start, end - start);
-        start = end + 1;
-        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.remove_suffix(1);
-        const auto space = line.find(' ');
-        if (line.empty() || space == std::string_view::npos) continue;
-        auto rest = line.substr(space + 1);
-        rest = rest.substr(0, rest.find(' '));
-        i64 freq = 0;
-        std::from_chars(rest.data(), rest.data() + rest.size(), freq);
-        visit(line.substr(0, space), freq);
-    }
+void for_each_dictionary_entry(std::function_ref<void(std::string_view, i64)> visit) {
+    parse_dictionary_lines(embedded_text(xmake::jieba_dict_txt), visit);
 }
 
 u32 dictionary_child(u32 node, char32_t c) { return dictionary().child(node, c); }

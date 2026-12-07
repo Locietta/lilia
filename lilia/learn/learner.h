@@ -9,6 +9,7 @@
 
 #include <lighter/async/runtime/task.h>
 
+#include <lilia/calls.h>
 #include <lilia/config.h>
 #include <lilia/onebot/types.h>
 #include <lilia/provider/decision.h>
@@ -69,7 +70,7 @@ struct LearnerRequest {
 
 /// The input of the first call of `tool` among the answer's items; its
 /// fields are read with lilia/json.h.
-const glz::generic *tool_input(const std::vector<provider::OutputItem> &items, std::string_view tool);
+using lilia::tool_input;
 
 /// Speakers become 群友1, 群友2 ... in order of appearance, lilia's lines
 /// "[SELF] 名字"; lines are numbered from 1.

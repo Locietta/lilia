@@ -190,6 +190,31 @@ std::vector<Match> fuse(const std::vector<std::optional<double>> &dense, const s
     return picked;
 }
 
+namespace {
+
+Task<Result<std::string>> post_embedding(lighter::http::Client &http, const MemoryConfig &config, std::string body) {
+    auto request = http.on().post(config.embedding_url + config.embedding_path);
+    request.json_text(std::move(body));
+    if (!config.api_key.empty()) request.header("Authorization", "Bearer " + config.api_key);
+    request.timeout(std::chrono::seconds(60));
+    auto response = co_await std::move(request).send();
+    if (response.has_error()) co_return lighter::outcome_error(Error::protocol("embedding request failed: " + response.error().message()));
+    if (!response->ok())
+        co_return lighter::outcome_error(Error::protocol("embedding service returned HTTP " + std::to_string(response->status)));
+    co_return std::string(response->text());
+}
+
+Task<> run_background_backfill(Retriever *self, std::vector<std::string> batch) {
+    struct Reset {
+        bool &flag;
+        ~Reset() { flag = false; }
+    } reset{self->backfilling};
+    for (const auto &text : batch) self->pending_backfill.erase(text_hash(text));
+    std::ignore = co_await self->backfill(std::move(batch));
+}
+
+} // namespace
+
 Retriever::Retriever(const MemoryConfig &config, store::Store &store) : config(config), store(store), profile(profile_of(config)) {
     backend = [this](std::vector<std::string> inputs, std::string instruction) -> Task<Result<std::vector<Vector>>> {
         if (this->config.embedding_path.ends_with("/embeddings/multimodal") || this->config.embedding_path.ends_with("/multimodal")) {
@@ -198,18 +223,10 @@ Retriever::Retriever(const MemoryConfig &config, store::Store &store) : config(c
                 if (!instruction.empty() && this->config.instruction_mode == "field") payload.instructions = instruction;
                 auto body = glz::write_json(payload);
                 if (!body) co_return lighter::outcome_error(Error::protocol("cannot encode the embedding request"));
-                auto request = http.on().post(this->config.embedding_url + this->config.embedding_path);
-                request.json_text(*std::move(body));
-                if (!this->config.api_key.empty()) request.header("Authorization", "Bearer " + this->config.api_key);
-                request.timeout(std::chrono::seconds(60));
-                auto response = co_await std::move(request).send();
-                if (response.has_error())
-                    co_return lighter::outcome_error(Error::protocol("embedding request failed: " + response.error().message()));
-                if (!response->ok())
-                    co_return lighter::outcome_error(
-                        Error::protocol("embedding service returned HTTP " + std::to_string(response->status)));
+                auto response = co_await post_embedding(http, this->config, *std::move(body));
+                if (response.has_error()) co_return lighter::outcome_error(std::move(response).error());
                 MultimodalResponse parsed;
-                if (glz::read<glz::opts{.null_terminated = false, .error_on_unknown_keys = false}>(parsed, response->text()) ||
+                if (glz::read<glz::opts{.null_terminated = false, .error_on_unknown_keys = false}>(parsed, *response) ||
                     !parsed.data.embedding || parsed.data.embedding->empty()) {
                     co_return lighter::outcome_error(Error::protocol("cannot read the embedding response"));
                 }
@@ -246,17 +263,10 @@ Retriever::Retriever(const MemoryConfig &config, store::Store &store) : config(c
         if (!instruction.empty()) payload.instruction = std::move(instruction);
         auto body = glz::write_json(payload);
         if (!body) co_return lighter::outcome_error(Error::protocol("cannot encode the embedding request"));
-        auto request = http.on().post(this->config.embedding_url + this->config.embedding_path);
-        request.json_text(*std::move(body));
-        if (!this->config.api_key.empty()) request.header("Authorization", "Bearer " + this->config.api_key);
-        request.timeout(std::chrono::seconds(60));
-        auto response = co_await std::move(request).send();
-        if (response.has_error())
-            co_return lighter::outcome_error(Error::protocol("embedding request failed: " + response.error().message()));
-        if (!response->ok())
-            co_return lighter::outcome_error(Error::protocol("embedding service returned HTTP " + std::to_string(response->status)));
+        auto response = co_await post_embedding(http, this->config, *std::move(body));
+        if (response.has_error()) co_return lighter::outcome_error(std::move(response).error());
         EmbeddingResponse parsed;
-        if (auto ec = glz::read<glz::opts{.null_terminated = false, .error_on_unknown_keys = false}>(parsed, response->text())) {
+        if (auto ec = glz::read<glz::opts{.null_terminated = false, .error_on_unknown_keys = false}>(parsed, *response)) {
             co_return lighter::outcome_error(Error::protocol("cannot read the embedding response"));
         }
         std::ranges::sort(parsed.data, {}, &EmbeddingItem::index);
@@ -338,14 +348,7 @@ Task<std::vector<const Vector *>> Retriever::vectors(std::vector<std::string> te
                 sweep.push_back(text);
                 if (sweep.size() >= k_background_backfill_batch) break;
             }
-            spawn([this](std::vector<std::string> batch) -> Task<> {
-                struct Reset {
-                    bool &flag;
-                    ~Reset() { flag = false; }
-                } reset{backfilling};
-                for (const auto &text : batch) pending_backfill.erase(text_hash(text));
-                std::ignore = co_await backfill(std::move(batch));
-            }(std::move(sweep)));
+            spawn(run_background_backfill(this, std::move(sweep)));
         }
     }
 
@@ -410,8 +413,7 @@ Task<usize> Retriever::backfill(std::vector<std::string> texts) {
     usize missing = 0;
     for (usize start = 0; start < texts.size(); start += k_backfill_step) {
         const usize end = std::min(texts.size(), start + k_backfill_step);
-        const auto found =
-            co_await vectors({texts.begin() + static_cast<std::ptrdiff_t>(start), texts.begin() + static_cast<std::ptrdiff_t>(end)});
+        const auto found = co_await vectors({texts.begin() + static_cast<isize>(start), texts.begin() + static_cast<isize>(end)});
         for (usize i = 0; i < found.size(); ++i) missing += found[i] == nullptr && !texts[start + i].empty();
     }
     co_return missing;

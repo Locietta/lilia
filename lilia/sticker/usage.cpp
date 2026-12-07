@@ -5,9 +5,11 @@
 #include <format>
 #include <unordered_map>
 
+#include <lilia/calls.h>
 #include <lilia/chat/context.h>
 #include <lilia/chat/delivery.h>
 #include <lilia/json.h>
+#include <lilia/text.h>
 
 namespace lilia::sticker {
 
@@ -15,16 +17,6 @@ namespace {
 
 constexpr usize k_max_line_code_points = 80;
 constexpr std::array<i64, 6> k_usage_thresholds{3, 6, 12, 24, 48, 96};
-
-/// The byte length of the first `count` code points of `text`.
-usize prefix_bytes(std::string_view text, usize count) {
-    usize at = 0;
-    for (usize seen = 0; at < text.size() && seen < count; ++seen) {
-        ++at;
-        while (at < text.size() && (static_cast<u8>(text[at]) & 0xc0) == 0x80) ++at;
-    }
-    return at;
-}
 
 bool is_space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
 bool is_digit(char c) { return c >= '0' && c <= '9'; }
@@ -41,7 +33,7 @@ std::string scrub(std::string_view text) {
             // A typed mention: up to the next space, at most 8 code points.
             usize end = i + 1;
             for (usize seen = 0; end < text.size() && !is_space(text[end]) && seen < 8; ++seen) {
-                end += prefix_bytes(text.substr(end), 1);
+                end += utf8_prefix_bytes(text.substr(end), 1);
             }
             out += end > i + 1 ? "@某人" : "@";
             i = end;
@@ -90,7 +82,8 @@ std::string usage_snippet(const std::vector<ContextLine> &lines, usize target, s
         }
         text = scrub(text);
         for (const auto &[name, label] : names) replace_all(text, name, label);
-        if (chat::count_code_points(text) > k_max_line_code_points) text = text.substr(0, prefix_bytes(text, k_max_line_code_points)) + "…";
+        if (chat::count_code_points(text) > k_max_line_code_points)
+            text = text.substr(0, utf8_prefix_bytes(text, k_max_line_code_points)) + "…";
         if (i == target) text = text.empty() ? std::string(k_sticker_marker) : text + " " + std::string(k_sticker_marker);
         if (text.empty()) continue;
         snippet += std::format("{}: {}\n", labels[i], text);
@@ -104,15 +97,21 @@ bool usage_due(i64 count, i64 last) {
 
 learn::LearnerRequest build_usage_request(std::string_view prompt, const store::Sticker &sticker,
                                           const std::vector<store::StickerEvidence> &evidence, usize groups, std::string_view self_name) {
-    std::string contexts;
+    std::string contexts = "<untrusted_sticker_evidence>\n";
     for (usize i = 0; i < evidence.size(); ++i) {
-        contexts += std::format("【片段 {}{}】\n{}\n", i + 1, evidence[i].own ? "（她自己发的）" : "", evidence[i].snippet);
+        contexts += std::format("【片段 {}{}】\n{}\n", i + 1, evidence[i].own ? "（她自己发的）" : "",
+                                chat::sanitize_untrusted_multiline(evidence[i].snippet, 4096));
     }
+    contexts += "</untrusted_sticker_evidence>";
     const bool previous = !sticker.usage.empty();
     const bool corrected = sticker.modified_by == "USER" || sticker.modified_by == "MODEL";
+    const auto safe_desc = chat::sanitize_untrusted_text(sticker.description, 512);
+    const auto safe_tags = chat::sanitize_untrusted_text(sticker.tags, 256);
+    const auto safe_usage = chat::sanitize_untrusted_text(sticker.usage, 512);
+    const auto safe_self = chat::sanitize_untrusted_text(self_name, 64);
     std::string previous_block;
     if (previous) {
-        previous_block = "\n已有用法（高质量先验，保留核心含义）：" + sticker.usage;
+        previous_block = "\n已有用法（高质量先验，保留核心含义）：" + safe_usage;
     }
     std::string previous_instruction;
     if (corrected) {
@@ -123,11 +122,11 @@ learn::LearnerRequest build_usage_request(std::string_view prompt, const store::
                                "总结矛盾时，不要轻易推翻已有结论。无固定用法则 no_info=true。";
     }
     learn::LearnerRequest request;
-    provider::append_user(request.history, chat::fill_template(prompt, {{"description", sticker.description},
-                                                                        {"tags", sticker.tags},
+    provider::append_user(request.history, chat::fill_template(prompt, {{"description", safe_desc},
+                                                                        {"tags", safe_tags},
                                                                         {"previous", previous_block},
                                                                         {"groups", std::to_string(std::max<usize>(groups, 1))},
-                                                                        {"name", self_name},
+                                                                        {"name", safe_self},
                                                                         {"contexts", contexts},
                                                                         {"previous_instruction", previous_instruction}}));
     provider::SchemaProperty no_info{.type = "boolean", .description = "片段太少或者太杂、看不出固定用法时为 true"};
@@ -143,7 +142,7 @@ learn::LearnerRequest build_usage_request(std::string_view prompt, const store::
 }
 
 std::optional<Usage> parse_usage(const std::vector<provider::OutputItem> &items) {
-    const auto *input = learn::tool_input(items, "record_sticker_usage");
+    const auto *input = lilia::tool_input(items, "record_sticker_usage");
     if (!input) return std::nullopt;
     Usage usage{.usage = text_field(*input, "usage"), .tags = text_field(*input, "tags"), .no_info = bool_field(*input, "no_info")};
     if (usage.usage.empty()) usage.no_info = true;

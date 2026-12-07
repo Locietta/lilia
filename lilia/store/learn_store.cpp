@@ -91,17 +91,6 @@ Result<i64> Store::learn_expression(const ChatKey &chat, std::string_view situat
     return id;
 }
 
-Result<void> Store::touch_expressions(const std::vector<i64> &ids, i64 now) {
-    for (const auto id : ids) {
-        auto statement = database.prepare("UPDATE expressions SET last_active = ?2 WHERE id = ?1");
-        if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
-        statement->bind(1, id);
-        statement->bind(2, now);
-        if (auto ran = statement->run(); ran.has_error()) return ran;
-    }
-    return {};
-}
-
 Result<void> Store::set_expression_checked(i64 id, bool checked) {
     auto statement = database.prepare("UPDATE expressions SET checked = ?2, modified_by = 'USER' WHERE id = ?1");
     if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
@@ -110,19 +99,6 @@ Result<void> Store::set_expression_checked(i64 id, bool checked) {
     auto ran = statement->run();
     if (ran.has_value()) ++expression_version;
     return ran;
-}
-
-Result<std::vector<std::string>> Store::expression_styles() {
-    auto statement = database.prepare("SELECT style FROM expressions");
-    if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
-    std::vector<std::string> styles;
-    for (;;) {
-        auto row = statement->step();
-        if (row.has_error()) return lighter::outcome_error(std::move(row).error());
-        if (!*row) break;
-        styles.push_back(statement->column_text(0));
-    }
-    return styles;
 }
 
 Result<std::vector<Expression>> Store::expressions(usize limit) {
@@ -299,6 +275,8 @@ Result<std::optional<Jargon>> Store::jargon_by_content(std::string_view content)
 Result<Jargon> Store::add_jargon_hit(std::string_view content, const ChatKey &chat, std::string_view snippet, i64 now, usize keep_evidence,
                                      bool *cross_group_check) {
     if (cross_group_check) *cross_group_check = false;
+    auto tx = Transaction::begin(database);
+    if (tx.has_error()) return lighter::outcome_error(std::move(tx).error());
     const auto run = [this](std::string_view sql, const auto &bind) -> Result<void> {
         auto statement = database.prepare(sql);
         if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
@@ -365,13 +343,18 @@ Result<Jargon> Store::add_jargon_hit(std::string_view content, const ChatKey &ch
             const i64 multi_hit_groups = groups_stmt->column_int(1);
             const bool promote = ((*term)->scope.empty() && distinct_groups >= 2) || (multi_hit_groups >= 3);
             if (promote) {
-                if (auto promoted = set_jargon_scope(id, "global"); promoted.has_value()) (*term)->scope = "global";
+                auto promoted = run("UPDATE jargon SET scope = 'global' WHERE id = ?1 AND created_by != 'MANUAL'",
+                                    [&](Statement &s) { s.bind(1, id); });
+                if (promoted.has_error()) return lighter::outcome_error(std::move(promoted).error());
+                (*term)->scope = "global";
             } else if (chat_inserted && (*term)->scope == "group" && distinct_groups == 2 && cross_group_check) {
                 *cross_group_check = true;
             }
         }
     }
+    if (auto committed = tx->commit(); committed.has_error()) return lighter::outcome_error(std::move(committed).error());
     if ((*term)->is_jargon == 1) ++jargon_version;
+    if ((*term)->count == 1 && (*term)->is_jargon != 0) ++jargon_contents_version;
     return **term;
 }
 
@@ -410,22 +393,10 @@ Result<std::vector<i64>> Store::jargon_chats(i64 jargon_id) {
     return chats;
 }
 
-Result<std::vector<ChatKey>> Store::jargon_chat_keys(i64 jargon_id) {
-    auto statement = database.prepare("SELECT chat_type, chat_id FROM jargon_chats WHERE jargon_id = ?1");
-    if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
-    statement->bind(1, jargon_id);
-    std::vector<ChatKey> chats;
-    for (;;) {
-        auto row = statement->step();
-        if (row.has_error()) return lighter::outcome_error(std::move(row).error());
-        if (!*row) break;
-        chats.push_back({.type = statement->column_text(0), .id = statement->column_int(1)});
-    }
-    return chats;
-}
-
 Result<void> Store::set_jargon_inference(i64 id, std::string_view meaning, i64 is_jargon, i64 at_count, bool complete,
                                          std::string_view scope) {
+    auto tx = Transaction::begin(database);
+    if (tx.has_error()) return lighter::outcome_error(std::move(tx).error());
     const bool effectively_complete = complete || is_jargon == 0;
     auto statement = database.prepare("UPDATE jargon SET meaning = ?2, is_jargon = ?3, last_inference_count = ?4, complete = ?5, "
                                       "scope = CASE WHEN ?6 != '' THEN ?6 ELSE scope END "
@@ -444,17 +415,9 @@ Result<void> Store::set_jargon_inference(i64 id, std::string_view meaning, i64 i
         purge->bind(1, id);
         if (auto ran = purge->run(); ran.has_error()) return ran;
     }
+    if (auto committed = tx->commit(); committed.has_error()) return committed;
     ++jargon_version;
-    return {};
-}
-
-Result<void> Store::set_jargon_scope(i64 id, std::string_view scope) {
-    auto statement = database.prepare("UPDATE jargon SET scope = ?2 WHERE id = ?1 AND created_by != 'MANUAL'");
-    if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
-    statement->bind(1, id);
-    statement->bind(2, scope);
-    if (auto ran = statement->run(); ran.has_error()) return ran;
-    ++jargon_version;
+    ++jargon_contents_version;
     return {};
 }
 
@@ -480,11 +443,16 @@ Result<void> Store::set_jargon_manual(std::string_view content, std::string_view
     statement->bind(2, meaning);
     statement->bind(3, now);
     auto ran = statement->run();
-    if (ran.has_value()) ++jargon_version;
+    if (ran.has_value()) {
+        ++jargon_version;
+        ++jargon_contents_version;
+    }
     return ran;
 }
 
 Result<void> Store::delete_jargon(std::string_view content) {
+    auto tx = Transaction::begin(database);
+    if (tx.has_error()) return lighter::outcome_error(std::move(tx).error());
     auto term = jargon_by_content(content);
     if (term.has_error()) return lighter::outcome_error(std::move(term).error());
     if (!*term) return {};
@@ -495,33 +463,35 @@ Result<void> Store::delete_jargon(std::string_view content) {
         statement->bind(1, (*term)->id);
         if (auto ran = statement->run(); ran.has_error()) return ran;
     }
+    if (auto committed = tx->commit(); committed.has_error()) return committed;
     ++jargon_version;
+    ++jargon_contents_version;
     return {};
 }
 
 Result<usize> Store::prune_jargon_candidates(i64 older_than) {
-    if (auto begun = database.execute("BEGIN"); begun.has_error()) return lighter::outcome_error(std::move(begun).error());
-    const auto fail = [&](Result<void> err) -> Result<usize> {
-        (void) database.execute("ROLLBACK");
-        return lighter::outcome_error(std::move(err).error());
-    };
+    auto tx = Transaction::begin(database);
+    if (tx.has_error()) return lighter::outcome_error(std::move(tx).error());
     for (const std::string_view sql :
          {"DELETE FROM jargon_evidence WHERE jargon_id IN "
           "(SELECT id FROM jargon WHERE is_jargon = -1 AND count < 4 AND last_seen < ?1 AND created_by = 'AI')",
           "DELETE FROM jargon_chats WHERE jargon_id IN "
           "(SELECT id FROM jargon WHERE is_jargon = -1 AND count < 4 AND last_seen < ?1 AND created_by = 'AI')"}) {
         auto statement = database.prepare(sql);
-        if (statement.has_error()) return fail(lighter::outcome_error(std::move(statement).error()));
+        if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
         statement->bind(1, older_than);
-        if (auto ran = statement->run(); ran.has_error()) return fail(std::move(ran));
+        if (auto ran = statement->run(); ran.has_error()) return lighter::outcome_error(std::move(ran).error());
     }
     auto del = database.prepare("DELETE FROM jargon WHERE is_jargon = -1 AND count < 4 AND last_seen < ?1 AND created_by = 'AI'");
-    if (del.has_error()) return fail(lighter::outcome_error(std::move(del).error()));
+    if (del.has_error()) return lighter::outcome_error(std::move(del).error());
     del->bind(1, older_than);
-    if (auto ran = del->run(); ran.has_error()) return fail(std::move(ran));
+    if (auto ran = del->run(); ran.has_error()) return lighter::outcome_error(std::move(ran).error());
     const i64 removed = database.changes();
-    if (auto committed = database.execute("COMMIT"); committed.has_error()) return lighter::outcome_error(std::move(committed).error());
-    if (removed > 0) ++jargon_version;
+    if (auto committed = tx->commit(); committed.has_error()) return lighter::outcome_error(std::move(committed).error());
+    if (removed > 0) {
+        ++jargon_version;
+        ++jargon_contents_version;
+    }
     return static_cast<usize>(std::max<i64>(removed, 0));
 }
 
@@ -529,53 +499,50 @@ Result<void> Store::merge_frequent_terms(const ChatKey &chat, const std::vector<
     if (tallies.empty()) return {};
     // MaiBot's order, also for which terms survive the cap.
     constexpr std::string_view k_order = "occurrence_count DESC, message_count DESC, length(term) DESC, term";
-    const auto run = [this, &chat](std::string_view sql, const auto &bind) -> Result<void> {
-        auto statement = database.prepare(sql);
-        if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
-        statement->bind(1, chat.type);
-        statement->bind(2, chat.id);
-        bind(*statement);
-        return statement->run();
-    };
-    if (auto begun = database.execute("BEGIN"); begun.has_error()) return begun;
-    const auto merged = [&]() -> Result<void> {
-        for (const auto &tally : tallies) {
-            if (tally.term.empty()) continue;
-            auto added =
-                run("INSERT INTO frequent_terms (chat_type, chat_id, term, occurrence_count, message_count, created_at, updated_at) "
-                    "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) ON CONFLICT (chat_type, chat_id, term) DO UPDATE SET "
-                    "occurrence_count = occurrence_count + excluded.occurrence_count, "
-                    "message_count = message_count + excluded.message_count, updated_at = excluded.updated_at",
-                    [&](Statement &s) {
-                        s.bind(3, tally.term);
-                        s.bind(4, tally.count);
-                        s.bind(5, tally.message_count);
-                        s.bind(6, now);
-                    });
-            if (added.has_error()) return added;
-        }
-        auto capped = run(std::format("DELETE FROM frequent_terms WHERE chat_type = ?1 AND chat_id = ?2 AND id NOT IN "
-                                      "(SELECT id FROM frequent_terms WHERE chat_type = ?1 AND chat_id = ?2 ORDER BY {} LIMIT ?3)",
-                                      k_order),
-                          [&](Statement &s) { s.bind(3, static_cast<i64>(max_terms)); });
-        if (capped.has_error()) return capped;
-        return run(
-            std::format("UPDATE frequent_terms SET rank = ranked.rank, "
-                        "frequency = CASE WHEN ranked.occurrences > 0 THEN CAST(frequent_terms.occurrence_count AS REAL) / "
-                        "ranked.occurrences ELSE 0 END, "
-                        "message_frequency = CASE WHEN ranked.messages > 0 THEN CAST(frequent_terms.message_count AS REAL) / "
-                        "ranked.messages ELSE 0 END "
-                        "FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY {}) AS rank, SUM(occurrence_count) OVER () AS occurrences, "
-                        "SUM(message_count) OVER () AS messages FROM frequent_terms WHERE chat_type = ?1 AND chat_id = ?2) AS ranked "
-                        "WHERE frequent_terms.id = ranked.id",
-                        k_order),
-            [](Statement &) {});
-    }();
-    if (merged.has_error()) {
-        (void) database.execute("ROLLBACK");
-        return merged;
+    auto tx = Transaction::begin(database);
+    if (tx.has_error()) return lighter::outcome_error(std::move(tx).error());
+
+    auto upsert =
+        database.prepare("INSERT INTO frequent_terms (chat_type, chat_id, term, occurrence_count, message_count, created_at, updated_at) "
+                         "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) ON CONFLICT (chat_type, chat_id, term) DO UPDATE SET "
+                         "occurrence_count = occurrence_count + excluded.occurrence_count, "
+                         "message_count = message_count + excluded.message_count, updated_at = excluded.updated_at");
+    if (upsert.has_error()) return lighter::outcome_error(std::move(upsert).error());
+    for (const auto &tally : tallies) {
+        if (tally.term.empty()) continue;
+        upsert->reset();
+        upsert->bind(1, chat.type);
+        upsert->bind(2, chat.id);
+        upsert->bind(3, tally.term);
+        upsert->bind(4, tally.count);
+        upsert->bind(5, tally.message_count);
+        upsert->bind(6, now);
+        if (auto added = upsert->run(); added.has_error()) return added;
     }
-    return database.execute("COMMIT");
+    auto capped = database.prepare(std::format("DELETE FROM frequent_terms WHERE chat_type = ?1 AND chat_id = ?2 AND id NOT IN "
+                                               "(SELECT id FROM frequent_terms WHERE chat_type = ?1 AND chat_id = ?2 ORDER BY {} LIMIT ?3)",
+                                               k_order));
+    if (capped.has_error()) return lighter::outcome_error(std::move(capped).error());
+    capped->bind(1, chat.type);
+    capped->bind(2, chat.id);
+    capped->bind(3, static_cast<i64>(max_terms));
+    if (auto ran = capped->run(); ran.has_error()) return ran;
+
+    auto ranked = database.prepare(
+        std::format("UPDATE frequent_terms SET rank = ranked.rank, "
+                    "frequency = CASE WHEN ranked.occurrences > 0 THEN CAST(frequent_terms.occurrence_count AS REAL) / "
+                    "ranked.occurrences ELSE 0 END, "
+                    "message_frequency = CASE WHEN ranked.messages > 0 THEN CAST(frequent_terms.message_count AS REAL) / "
+                    "ranked.messages ELSE 0 END "
+                    "FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY {}) AS rank, SUM(occurrence_count) OVER () AS occurrences, "
+                    "SUM(message_count) OVER () AS messages FROM frequent_terms WHERE chat_type = ?1 AND chat_id = ?2) AS ranked "
+                    "WHERE frequent_terms.id = ranked.id",
+                    k_order));
+    if (ranked.has_error()) return lighter::outcome_error(std::move(ranked).error());
+    ranked->bind(1, chat.type);
+    ranked->bind(2, chat.id);
+    if (auto ran = ranked->run(); ran.has_error()) return ran;
+    return tx->commit();
 }
 
 Result<std::vector<FrequentTerm>> Store::frequent_terms(const ChatKey &chat) {
@@ -604,13 +571,18 @@ Result<std::vector<FrequentTerm>> Store::frequent_terms(const ChatKey &chat) {
 }
 
 Result<void> Store::delete_expressions(const std::vector<i64> &ids) {
+    if (ids.empty()) return {};
+    auto tx = Transaction::begin(database);
+    if (tx.has_error()) return lighter::outcome_error(std::move(tx).error());
+    auto statement = database.prepare("DELETE FROM expressions WHERE id = ?1");
+    if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
     for (const auto id : ids) {
-        auto statement = database.prepare("DELETE FROM expressions WHERE id = ?1");
-        if (statement.has_error()) return lighter::outcome_error(std::move(statement).error());
+        statement->reset();
         statement->bind(1, id);
         if (auto ran = statement->run(); ran.has_error()) return ran;
     }
-    if (!ids.empty()) ++expression_version;
+    if (auto committed = tx->commit(); committed.has_error()) return committed;
+    ++expression_version;
     return {};
 }
 

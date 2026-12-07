@@ -99,7 +99,6 @@ CREATE TABLE IF NOT EXISTS expressions (
     modified_by TEXT NOT NULL DEFAULT 'AI',
     UNIQUE (chat_type, chat_id, style)
 );
-CREATE INDEX IF NOT EXISTS expressions_by_chat ON expressions (chat_type, chat_id);
 
 CREATE TABLE IF NOT EXISTS expression_reviews (
     id INTEGER PRIMARY KEY,
@@ -134,7 +133,6 @@ CREATE TABLE IF NOT EXISTS jargon_chats (
     count INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (jargon_id, chat_type, chat_id)
 );
-CREATE INDEX IF NOT EXISTS jargon_chats_by_chat ON jargon_chats (chat_type, chat_id, jargon_id);
 
 CREATE TABLE IF NOT EXISTS jargon_evidence (
     id INTEGER PRIMARY KEY,
@@ -202,7 +200,7 @@ CREATE TABLE IF NOT EXISTS chat_summaries (
     end_time INTEGER NOT NULL,
     summary TEXT NOT NULL,
     cues TEXT NOT NULL,
-    kind TEXT NOT NULL DEFAULT 'rolling'
+    kind TEXT NOT NULL DEFAULT 'window'
 );
 CREATE INDEX IF NOT EXISTS chat_summaries_by_chat ON chat_summaries (chat_type, chat_id, last_row);
 
@@ -307,6 +305,8 @@ Result<Store> initialize(Result<Database> opened, bool file_backed) {
                                                      " is too old: this build reads schema 22+ and migrates it to 24"));
     }
 
+    auto tx = Transaction::begin(store.database);
+    if (tx.has_error()) return lighter::outcome_error(std::move(tx).error());
     auto created = store.database.execute(k_schema);
     if (created.has_error()) return lighter::outcome_error(std::move(created).error());
     if (current == 22) {
@@ -335,6 +335,7 @@ Result<Store> initialize(Result<Database> opened, bool file_backed) {
     if (backfill.has_error()) return lighter::outcome_error(std::move(backfill).error());
     auto stamped = store.database.execute("PRAGMA user_version = " + std::to_string(k_schema_version));
     if (stamped.has_error()) return lighter::outcome_error(std::move(stamped).error());
+    if (auto committed = tx->commit(); committed.has_error()) return lighter::outcome_error(std::move(committed).error());
     return store;
 }
 

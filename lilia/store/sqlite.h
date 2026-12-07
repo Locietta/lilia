@@ -1,7 +1,6 @@
 #pragma once
 
 #include <filesystem>
-#include <optional>
 #include <string>
 #include <string_view>
 
@@ -73,9 +72,28 @@ struct Database {
     /// Rows changed by the last INSERT, UPDATE or DELETE.
     i64 changes() const;
 
+    /// Rowid of the last successful INSERT on this connection.
+    i64 last_insert_rowid() const;
+
     Error error(std::string_view action, int code) const;
 
     sqlite3 *value = nullptr;
+};
+
+/// RAII SQLite transaction: rolls back automatically unless commit() succeeds.
+struct Transaction {
+    Transaction() = default;
+    Transaction(Transaction &&other) noexcept;
+    Transaction &operator=(Transaction &&other) noexcept;
+    Transaction(const Transaction &) = delete;
+    Transaction &operator=(const Transaction &) = delete;
+    ~Transaction();
+
+    static Result<Transaction> begin(Database &database);
+    Result<void> commit();
+
+    Database *database = nullptr;
+    bool active = false;
 };
 
 } // namespace lilia::store

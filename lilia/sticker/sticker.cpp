@@ -8,12 +8,10 @@
 #include <fstream>
 #include <sstream>
 
-#include <glaze/json.hpp>
-
-#include <lighter/http/bound_client.h>
-
 #include <xmake/bin2obj/sticker_md.hpp>
 #include <xmake/bin2obj/sticker_usage_md.hpp>
+
+#include <lighter/http/bound_client.h>
 
 #include <lilia/archive/archiver.h>
 #include <lilia/calls.h>
@@ -401,29 +399,26 @@ void Collector::consider_inference(const store::Sticker &sticker) {
 }
 
 Task<> Collector::infer_usage(store::Sticker sticker) {
+    TaggingGuard guard{&inferring, sticker.id};
     const bool edited = sticker.modified_by == "USER" || sticker.modified_by == "MODEL";
     i64 boundary = 0;
     if (edited) {
         auto bound = store.sticker_evidence_boundary(sticker.id);
         if (bound.has_error()) {
             log::error("failed to query sticker evidence boundary for sticker {}: {}", sticker.id, bound.error().message());
-            inferring.erase(sticker.id);
             co_return;
         }
         boundary = *bound;
     }
     auto evidence = store.sticker_evidence(sticker.id, std::max<usize>(config.usage_evidence, 1), boundary);
     if (evidence.has_error() || evidence->empty() || !helper) {
-        inferring.erase(sticker.id);
         co_return;
     }
     std::set<i64> groups;
     for (const auto &snippet : *evidence) groups.insert(snippet.chat.id);
-    const auto request = build_usage_request(
-        prompt_override_or(usage_prompt, {reinterpret_cast<const char *>(xmake::sticker_usage_md.data()), xmake::sticker_usage_md.size()}),
-        sticker, *evidence, groups.size(), self_name);
+    const auto request = build_usage_request(prompt_override_or(usage_prompt, embedded_text(xmake::sticker_usage_md)), sticker, *evidence,
+                                             groups.size(), self_name);
     const auto items = co_await call_model(*this, *helper, helper_model, sticker.id, request.history, request.tools, "sticker_usage");
-    inferring.erase(sticker.id);
     if (!items) co_return;
     const auto usage = parse_usage(*items);
     if (!usage) {
@@ -505,11 +500,7 @@ Task<> Collector::tag(store::Sticker sticker, std::string bytes, std::string con
     const i64 current = now();
     if (const auto it = tag_failures.find(sticker.id); it != tag_failures.end() && current < it->second.retry_after) co_return;
     roll_hour();
-    if (descriptions_this_hour >= config.descriptions_per_hour) co_return; // stays pending; tagged when seen again
-    if (background_budget > 0) {
-        auto used = store.tokens_since(current - 86'400, store::TokenScope::BACKGROUND);
-        if (used.has_value() && *used >= background_budget) co_return; // likewise
-    }
+    if (descriptions_this_hour >= config.descriptions_per_hour || !within_budget()) co_return; // stays pending; tagged when seen again
 
     const bool protected_edit = sticker.modified_by == "USER" || sticker.modified_by == "MODEL";
     const auto picture = image::for_model(bytes, 1024, 400 * 1024, false, image::default_max_pixels);

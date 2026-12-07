@@ -37,7 +37,7 @@ i64 dictionary_frequency(std::string_view word);
 
 /// Calls `visit(word, frequency)` for every line of the jieba dictionary, in
 /// file order (duplicates included).
-void for_each_dictionary_entry(const std::function<void(std::string_view, i64)> &visit);
+void for_each_dictionary_entry(std::function_ref<void(std::string_view, i64)> visit);
 
 /// Walks the dictionary trie: the node reached from `node` by `c`, or 0
 /// (also the root) when no dictionary word continues that way.
