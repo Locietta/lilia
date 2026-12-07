@@ -1,15 +1,44 @@
 """Real replay binary: Vertex 429 falls back to Gemini generateContent."""
 
+import contextlib
 import json
 import os
 import sqlite3
 import subprocess
 import threading
-
-import pytest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import pytest
 from test_lilia import find_binary
+
+
+def _start_server(handler_cls):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread, f"http://127.0.0.1:{server.server_port}"
+
+
+def _silent_gate_payload():
+    return {
+        "model": "gemini-decision-1",
+        "answers": {
+            "should_engage": {"type": "noul", "noul": 0.05, "confidence": 0.95},
+            "addressee": {
+                "type": "choice",
+                "choice": "others",
+                "confidence": 0.96,
+                "probabilities": {
+                    "to_lilia": 0.01,
+                    "group": 0.02,
+                    "others": 0.96,
+                    "closing": 0.01,
+                },
+            },
+            "mid_burst": {"type": "noul", "noul": 0.1, "confidence": 0.9},
+        },
+        "usage": {"input_tokens": 120, "output_tokens": 0},
+    }
 
 
 @pytest.mark.parametrize(
@@ -79,10 +108,7 @@ def test_vertex_fallback_to_google_flex(
             self.end_headers()
             self.wfile.write(data)
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    root = f"http://127.0.0.1:{server.server_port}"
+    server, thread, root = _start_server(Handler)
     config = tmp_path / "config.json"
     config.write_text(
         json.dumps(
@@ -127,7 +153,6 @@ def test_vertex_fallback_to_google_flex(
                 str(find_binary()),
                 "replay",
                 str(log),
-                "--free",
                 "--config",
                 str(config),
             ],
@@ -138,6 +163,7 @@ def test_vertex_fallback_to_google_flex(
             ),
             capture_output=True,
             timeout=60,
+            check=False,
         )
         assert result.returncode == 0, result.stderr.decode(errors="replace")
         assert len(requests) >= 2, result.stdout.decode(errors="replace")
@@ -192,29 +218,7 @@ def test_decision_fallback_to_opencode_systemone(tmp_path):
                 }
                 status = 429
             elif self.path == "/systemone/v1/systemone":
-                payload = {
-                    "model": "gemini-decision-1",
-                    "answers": {
-                        "should_engage": {
-                            "type": "noul",
-                            "noul": 0.05,
-                            "confidence": 0.95,
-                        },
-                        "addressee": {
-                            "type": "choice",
-                            "choice": "others",
-                            "confidence": 0.96,
-                            "probabilities": {
-                                "to_lilia": 0.01,
-                                "group": 0.02,
-                                "others": 0.96,
-                                "closing": 0.01,
-                            },
-                        },
-                        "mid_burst": {"type": "noul", "noul": 0.1, "confidence": 0.9},
-                    },
-                    "usage": {"input_tokens": 120, "output_tokens": 0},
-                }
+                payload = _silent_gate_payload()
                 status = 200
             else:
                 payload = {"error": {"message": f"unexpected path {self.path}"}}
@@ -228,10 +232,7 @@ def test_decision_fallback_to_opencode_systemone(tmp_path):
             self.end_headers()
             self.wfile.write(data)
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    root = f"http://127.0.0.1:{server.server_port}"
+    server, thread, root = _start_server(Handler)
     config = tmp_path / "config.json"
     config.write_text(
         json.dumps(
@@ -272,7 +273,7 @@ def test_decision_fallback_to_opencode_systemone(tmp_path):
     )
     try:
         result = subprocess.run(
-            [str(find_binary()), "replay", str(log), "--free", "--config", str(config)],
+            [str(find_binary()), "replay", str(log), "--config", str(config)],
             env=dict(
                 os.environ,
                 LILIA_GOOGLE_TEST="google-test-key",
@@ -280,6 +281,7 @@ def test_decision_fallback_to_opencode_systemone(tmp_path):
             ),
             capture_output=True,
             timeout=60,
+            check=False,
         )
         assert result.returncode == 0, result.stderr.decode(errors="replace")
         paths = [r[0] for r in requests]
@@ -296,35 +298,6 @@ def test_decision_fallback_to_opencode_systemone(tmp_path):
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
-
-
-def _start_server(handler_cls):
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    return server, thread, f"http://127.0.0.1:{server.server_port}"
-
-
-def _silent_gate_payload():
-    return {
-        "model": "gemini-decision-1",
-        "answers": {
-            "should_engage": {"type": "noul", "noul": 0.05, "confidence": 0.95},
-            "addressee": {
-                "type": "choice",
-                "choice": "others",
-                "confidence": 0.96,
-                "probabilities": {
-                    "to_lilia": 0.01,
-                    "group": 0.02,
-                    "others": 0.96,
-                    "closing": 0.01,
-                },
-            },
-            "mid_burst": {"type": "noul", "noul": 0.1, "confidence": 0.9},
-        },
-        "usage": {"input_tokens": 120, "output_tokens": 0},
-    }
 
 
 def test_decision_cross_provider_url_and_credential_isolation(tmp_path):
@@ -435,7 +408,7 @@ def test_decision_cross_provider_url_and_credential_isolation(tmp_path):
             encoding="utf-8",
         )
         res1 = subprocess.run(
-            [str(find_binary()), "replay", str(log), "--free", "--config", str(cfg1)],
+            [str(find_binary()), "replay", str(log), "--config", str(cfg1)],
             env=dict(
                 os.environ,
                 LILIA_MODEL_KEY="model-key",
@@ -445,6 +418,7 @@ def test_decision_cross_provider_url_and_credential_isolation(tmp_path):
             ),
             capture_output=True,
             timeout=60,
+            check=False,
         )
         assert res1.returncode == 0, res1.stderr.decode(errors="replace")
         assert [(p, h.get("x-goog-api-key")) for p, h, _ in google_requests] == [
@@ -495,7 +469,7 @@ def test_decision_cross_provider_url_and_credential_isolation(tmp_path):
             encoding="utf-8",
         )
         res2 = subprocess.run(
-            [str(find_binary()), "replay", str(log), "--free", "--config", str(cfg2)],
+            [str(find_binary()), "replay", str(log), "--config", str(cfg2)],
             env=dict(
                 os.environ,
                 LILIA_OPENCODE_FAIL="opencode-fail-key",
@@ -503,6 +477,7 @@ def test_decision_cross_provider_url_and_credential_isolation(tmp_path):
             ),
             capture_output=True,
             timeout=60,
+            check=False,
         )
         assert res2.returncode == 0, res2.stderr.decode(errors="replace")
         assert len(opencode_requests) == 1
@@ -545,11 +520,10 @@ def test_jargon_classify_scope_cli_hardening(tmp_path):
                 status = 500
             else:
                 # Simulate live learning concurrently classifying term_1 ("词条甲") before CLI writes back.
-                with sqlite3.connect(db_path) as conn:
+                with contextlib.closing(sqlite3.connect(db_path)) as conn, conn:
                     conn.execute(
                         "UPDATE jargon SET scope = 'global' WHERE content = '词条甲'"
                     )
-                    conn.commit()
                 payload = {
                     "model": "gemini-decision-1",
                     "answers": {
@@ -614,15 +588,15 @@ def test_jargon_classify_scope_cli_hardening(tmp_path):
             env=env,
             capture_output=True,
             timeout=60,
+            check=False,
         )
         assert init_res.returncode == 0, init_res.stderr.decode(errors="replace")
-        with sqlite3.connect(db_path) as conn:
+        with contextlib.closing(sqlite3.connect(db_path)) as conn, conn:
             conn.execute(
                 "INSERT INTO jargon (content, meaning, is_jargon, count, created_by, first_seen, last_seen, scope) "
                 "VALUES ('词条甲', '含义甲', 1, 20, 'AI', 100, 200, ''), "
                 "       ('词条乙', '含义乙', 1, 10, 'AI', 100, 200, '')"
             )
-            conn.commit()
 
         # 1. Batch failure must exit non-zero (1) and leave rows unclassified.
         fail_res = subprocess.run(
@@ -630,6 +604,7 @@ def test_jargon_classify_scope_cli_hardening(tmp_path):
             env=env,
             capture_output=True,
             timeout=60,
+            check=False,
         )
         assert fail_res.returncode == 1, fail_res.stdout.decode(errors="replace")
         assert "失败: 2" in fail_res.stdout.decode("utf-8", errors="replace")
@@ -641,11 +616,12 @@ def test_jargon_classify_scope_cli_hardening(tmp_path):
             env=env,
             capture_output=True,
             timeout=60,
+            check=False,
         )
         out = ok_res.stdout.decode("utf-8", errors="replace")
         assert ok_res.returncode == 0, ok_res.stderr.decode(errors="replace") + out
         assert "1/2" in out and "并发已更新跳过: 1" in out and "失败: 0" in out, out
-        with sqlite3.connect(db_path) as conn:
+        with contextlib.closing(sqlite3.connect(db_path)) as conn:
             rows = dict(
                 conn.execute(
                     "SELECT content, scope FROM jargon WHERE content IN ('词条甲', '词条乙')"
@@ -726,17 +702,14 @@ def test_decision_prohibited_content_no_cascade(tmp_path):
                 ).encode()
             )
 
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thr = threading.Thread(target=srv.serve_forever, daemon=True)
-    thr.start()
+    srv, thr, root = _start_server(Handler)
     try:
-        root = f"http://127.0.0.1:{srv.server_address[1]}"
         log = tmp_path / "prohibited.jsonl"
         log.write_text(
             json.dumps(
                 {
                     "time": 1760000000,
-                    "user_id": 1001,
+                    "uid": 1001,
                     "name": "小明",
                     "text": "随便发一句话测试门控拦截",
                 }
@@ -784,12 +757,13 @@ def test_decision_prohibited_content_no_cascade(tmp_path):
             encoding="utf-8",
         )
         res = subprocess.run(
-            [str(find_binary()), "replay", str(log), "--free", "--config", str(cfg)],
+            [str(find_binary()), "replay", str(log), "--config", str(cfg)],
             env=dict(
                 os.environ, LILIA_G1="g1-key", LILIA_G2="g2-key", LILIA_OC="oc-key"
             ),
             capture_output=True,
             timeout=60,
+            check=False,
         )
         assert res.returncode == 0, res.stderr.decode(errors="replace")
         # Only primary Google#1 hit once; neither Google#2 nor OpenCode was called.

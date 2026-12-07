@@ -10,14 +10,11 @@
 #include <lighter/async/runtime/task.h>
 
 #include <lilia/net/websocket.h>
+#include <lilia/tests/support/require.h>
 
 namespace lilia::test {
 
 using namespace lighter::types;
-
-inline void require(bool condition, std::string message) {
-    if (!condition) throw std::runtime_error(std::move(message));
-}
 
 /// Server frames are never masked.
 inline std::string server_frame(net::ws::Opcode opcode, std::string_view payload, bool fin = true) {

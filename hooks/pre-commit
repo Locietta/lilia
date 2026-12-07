@@ -77,6 +77,15 @@ def main():
         )
         return 1
 
+    lint = subprocess.run(
+        [pixi, "run", "--locked", "lint"],
+        cwd=REPO_ROOT,
+        check=False,
+    )
+    if lint.returncode != 0:
+        print("pre-commit: lint failed — commit aborted.", file=sys.stderr)
+        return lint.returncode
+
     return 0
 
 

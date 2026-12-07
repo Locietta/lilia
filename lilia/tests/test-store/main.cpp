@@ -13,7 +13,7 @@
 #include <lilia/store/sqlite.h>
 #include <lilia/store/store.h>
 #include <lilia/tests/support/fake_provider.h>
-#include <lilia/tests/support/fake_ws_peer.h>
+#include <lilia/tests/support/require.h>
 
 namespace {
 
@@ -132,7 +132,8 @@ void test_llm_calls() {
             "tokens_since weights cache_read at 0.1x and includes cache_write at 1x");
 
     require(db->learn_expression({.type = "group", .id = 1}, "觉得离谱", "用\"笑死\"", 1).has_value(), "an expression");
-    require(*db->expression_styles() == std::vector<std::string>{"用\"笑死\""}, "styles alone");
+    auto exprs = db->expressions(0);
+    require(exprs.has_value() && exprs->size() == 1 && exprs->front().style == "用\"笑死\"", "stored expression");
 }
 
 void test_reminders() {
@@ -331,6 +332,14 @@ void test_config() {
     require(*resolve_secret("literal", "x") == "literal", "literal values pass through");
     auto missing = resolve_secret("$LILIA_TEST_UNSET_VARIABLE", "x");
     require(missing.has_error(), "an unset reference is an error");
+
+    // Bounds & format validation on config fields.
+    require(parse_config(R"({"onebot":{"port":0}})").has_error(), "onebot.port 0 rejected");
+    require(parse_config(R"({"onebot":{"port":70000}})").has_error(), "onebot.port > 65535 rejected");
+    require(parse_config(R"({"log_level":"verbose"})").has_error(), "unknown log_level rejected");
+    require(parse_config(R"({"model":{"max_tokens":0}})").has_error(), "model.max_tokens 0 rejected");
+    require(parse_config(R"({"model":{"base_url":"ftp://example.com"}})").has_error(), "non-http(s) base_url rejected");
+    require(parse_config(R"({"chat":{"unaddressed_drop_probability":1.5}})").has_error(), "out-of-range drop probability rejected");
 
     const auto dir = std::filesystem::temp_directory_path() /
                      ("lilia-test-config-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -660,6 +669,39 @@ lighter::Task<> test_call_recorded_context_exhausted() {
     }
 }
 
+void test_gardening_regressions() {
+    auto db = store::Store::open_memory();
+    require(db.has_value(), "open");
+
+    // 1. bind_blob with default-constructed empty string_view binds X'' (non-NULL), not NULL.
+    auto create = db->database.execute("CREATE TABLE blob_test (data BLOB NOT NULL)");
+    require(create.has_value(), "create blob_test");
+    auto ins = db->database.prepare("INSERT INTO blob_test (data) VALUES (?1)");
+    require(ins.has_value(), "prepare blob_test");
+    const std::string_view empty_default;
+    ins->bind_blob(1, empty_default);
+    require(ins->step().has_value(), "empty bind_blob satisfies NOT NULL");
+    auto sel = db->database.prepare("SELECT typeof(data), length(data) FROM blob_test");
+    require(sel.has_value() && *sel->step() && sel->column_text(0) == "blob" && sel->column_int(1) == 0,
+            "empty bind_blob stored as 0-byte blob");
+
+    // 2. recent_messages / messages_before with limit=0 and count_others=true return empty cleanly.
+    const store::ChatKey chat{.type = "group", .id = 909};
+    require(db->add_message({.chat = chat, .message_id = 1, .sender_id = 10, .time = 100, .text = "hi"}).has_value(), "seed msg");
+    auto zero_recent = db->recent_messages(chat, 0, true);
+    require(zero_recent.has_value() && zero_recent->empty(), "recent_messages(limit=0, count_others=true) returns empty");
+    auto zero_before = db->messages_before(chat, 999, 0, true);
+    require(zero_before.has_value() && zero_before->empty(), "messages_before(limit=0, count_others=true) returns empty");
+
+    // 3. jargon_contents_version increments on new -1 candidate while jargon_version stays unchanged.
+    const u64 v_jargon_before = db->jargon_version;
+    const u64 v_contents_before = db->jargon_contents_version;
+    auto hit = db->add_jargon_hit("新词条", chat, "上下文", 100, 10);
+    require(hit.has_value(), "add_jargon_hit");
+    require(db->jargon_version == v_jargon_before && db->jargon_contents_version == v_contents_before + 1,
+            "new unconfirmed candidate bumps jargon_contents_version without churning jargon_version");
+}
+
 } // namespace
 
 int main() {
@@ -675,6 +717,7 @@ int main() {
         test_jargon_scope_if_unset();
         test_messages_media_batch();
         test_hot_path_primitives();
+        test_gardening_regressions();
         lighter::EventLoop loop;
         auto ctx_task = test_call_recorded_context_exhausted();
         loop.schedule(ctx_task);

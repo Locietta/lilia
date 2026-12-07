@@ -13,7 +13,7 @@
 #include <lighter/async/vocab/cancellation.h>
 
 #include <lilia/search/search.h>
-#include <lilia/tests/support/fake_ws_peer.h>
+#include <lilia/tests/support/require.h>
 
 namespace {
 

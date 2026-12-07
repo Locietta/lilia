@@ -364,7 +364,7 @@ def test_real_prompt_templates_fill_completely() -> None:
         assert voice in prompt, chat_type
 
 
-def test_run_config_changes_only_the_four_knobs() -> None:
+def test_run_config_changes_only_evaluation_knobs() -> None:
     base = {
         "model": {
             "model": "main-model",
@@ -376,6 +376,7 @@ def test_run_config_changes_only_the_four_knobs() -> None:
             "fallbacks": [{"model": "p"}],
             "helper_fallbacks": [{"model": "h"}],
         },
+        "decision": {"enabled": True, "speaking_gate": True},
         "data_dir": "old-data",
         "chat": {"groups": [1]},
     }
@@ -387,6 +388,7 @@ def test_run_config_changes_only_the_four_knobs() -> None:
     assert config["model"] is not base["model"]
     assert config["model"]["fallbacks"] == []
     assert config["model"]["helper_fallbacks"] == []
+    assert config["decision"]["enabled"] is False
     assert config["data_dir"] == str(data_dir)
     assert config["model"]["model"] == "main-model"
     assert config["model"]["base_url"] == "https://example.invalid/anthropic"

@@ -13,35 +13,14 @@
 
 #include <lilia/net/codec.h>
 #include <lilia/net/websocket.h>
+#include <lilia/tests/support/fake_ws_peer.h>
 
 namespace {
 
 using namespace lilia::net;
 using namespace lighter::types;
-
-void require(bool condition, std::string message) {
-    if (!condition) {
-        throw std::runtime_error(std::move(message));
-    }
-}
-
-/// Server frames are never masked.
-std::string server_frame(ws::Opcode opcode, std::string_view payload, bool fin = true) {
-    std::string out;
-    out.push_back(static_cast<char>((fin ? 0x80 : 0) | static_cast<u8>(opcode)));
-    if (payload.size() < 126) {
-        out.push_back(static_cast<char>(payload.size()));
-    } else if (payload.size() <= 0xffff) {
-        out.push_back(static_cast<char>(126));
-        out.push_back(static_cast<char>(payload.size() >> 8));
-        out.push_back(static_cast<char>(payload.size() & 0xff));
-    } else {
-        out.push_back(static_cast<char>(127));
-        for (i32 shift = 56; shift >= 0; shift -= 8) out.push_back(static_cast<char>(static_cast<u64>(payload.size()) >> shift & 0xff));
-    }
-    out += payload;
-    return out;
-}
+using lilia::test::require;
+using lilia::test::server_frame;
 
 void test_codecs() {
     require(base64_encode("") == "", "base64 of empty input");
@@ -52,6 +31,8 @@ void test_codecs() {
     require(base64_decode("Zm9vYmFy") == "foobar" && base64_decode("Zg==") == "f" && base64_decode("Zm8") == "fo",
             "base64 decodes, padding optional");
     require(base64_decode("Zm9v\nYmFy") == "foobar" && !base64_decode("Zm9v!"), "whitespace skipped, junk refused");
+    require(!base64_decode("YWJj=!!!") && !base64_decode("A") && !base64_decode("Zg==A"),
+            "trailing garbage after padding and 4n+1 base64 lengths are refused");
     require(base64_decode(base64_encode("群公告：周六开黑")) == "群公告：周六开黑", "round trip");
 
     const auto digest = sha1("abc");

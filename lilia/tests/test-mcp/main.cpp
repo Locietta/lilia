@@ -13,7 +13,7 @@
 #include <lilia/mcp/manager.h>
 #include <lilia/onebot/message.h>
 #include <lilia/tests/support/fake_provider.h>
-#include <lilia/tests/support/fake_ws_peer.h>
+#include <lilia/tests/support/require.h>
 
 namespace {
 using namespace lilia;
@@ -270,7 +270,7 @@ int main(int argc, char **argv) {
         lighter::EventLoop loop;
         // argv[0] may be a bare name found on PATH (xmake test); ask the OS.
         char self[4096];
-        size_t size = sizeof self;
+        usize size = sizeof self;
         auto task = run(uv_exepath(self, &size) == 0 ? std::string(self, size) : std::filesystem::absolute(argv[0]).string());
         loop.schedule(task);
         loop.run();

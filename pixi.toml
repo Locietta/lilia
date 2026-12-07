@@ -9,6 +9,7 @@ version = "0.2.0"
 setup-hooks = "python scripts/setup_hooks.py"
 format = "python scripts/format.py"
 format-check = "python scripts/format.py --check ."
+lint = "python scripts/lint.py"
 configure = "xmake f -m releasedbg --sanitizers=n -y" # we use releasedbg for development and testing
 configure-release = "xmake f -m release --sanitizers=n -y"
 configure-sanitize = "xmake f -m releasedbg --sanitizers=y -y"
@@ -17,7 +18,7 @@ test-unit = "xmake test"
 test-integration = { cmd = "python -m pytest tests/integration -v", depends-on = [
   "build",
 ] }
-test-all = { cmd = "xmake test && python -m pytest tests/integration -v", depends-on = [
+test-all = { cmd = "python scripts/lint.py && xmake test && python -m pytest tests/integration -v", depends-on = [
   "build",
 ] }
 deploy-cachy = "python scripts/deploy_cachy.py"

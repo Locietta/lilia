@@ -28,7 +28,7 @@
 #include <lilia/image/preview.h>
 #include <lilia/net/codec.h>
 #include <lilia/onebot/message.h>
-#include <lilia/tests/support/fake_ws_peer.h>
+#include <lilia/tests/support/require.h>
 
 namespace {
 
@@ -534,7 +534,7 @@ void test_preview() {
 
 void test_collect() {
     auto sticker = segment("image", {{"file", "a.gif"}, {"url", "https://example.invalid/a.gif"}});
-    sticker.data["sub_type"] = int64_t{1};
+    sticker.data["sub_type"] = i64{1};
     const onebot::Message message{
         onebot::text_segment("看"),
         segment("image", {{"file", "b.jpg"}, {"url", "https://example.invalid/b.jpg"}}),
@@ -585,7 +585,7 @@ void test_descriptions() {
     require(archive::image_media_type(".amr").empty() && archive::image_media_type(".mp4").empty(), "non-images have none");
 
     auto sticker = segment("image", {{"file", "a.gif"}});
-    sticker.data["sub_type"] = int64_t{1};
+    sticker.data["sub_type"] = i64{1};
     const onebot::Message message{onebot::text_segment("看"), segment("image", {{"file", "b.jpg"}}), sticker,
                                   segment("mface", {{"summary", "[开心]"}}), segment("record", {})};
     require(onebot::render_plain(message, {{1, "一只猫"}, {2, "狗头"}, {3, "开心地转圈"}, {4, "不会用到"}}) ==

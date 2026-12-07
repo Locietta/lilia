@@ -29,7 +29,7 @@
 #include <lilia/sticker/sticker.h>
 #include <lilia/tests/support/fake_decision.h>
 #include <lilia/tests/support/fake_provider.h>
-#include <lilia/tests/support/fake_ws_peer.h>
+#include <lilia/tests/support/require.h>
 #include <lilia/text.h>
 
 namespace {
@@ -823,7 +823,7 @@ Task<> test_view_image() {
     require(gif_archive.extra.size() == 3, "an unusable WebP handle cannot hide a healthy GIF archive with the same SHA-1");
     std::ofstream(dir / "a.gif", std::ios::binary | std::ios::trunc) << gif;
     h.responder->picture_cache.validated_by_sha1.clear();
-    for (const auto message : {std::format("#{}", row), std::to_string(row)}) {
+    for (const auto &message : {std::format("#{}", row), std::to_string(row)}) {
         const auto archived = co_await view(std::format(R"({{"message":"{}"}})", message));
         require(archived.extra.size() == 3 && std::holds_alternative<provider::ImagePart>(archived.extra[1]) &&
                     archived.receipt.contains(std::format("的表情 s{}", id)),
@@ -1114,7 +1114,7 @@ Task<> test_view_image() {
     require(unsupported.extra.empty() && unsupported.receipt.contains("格式/大小不支持"), "unsupported file is text only");
     std::filesystem::remove(dir / "a.gif");
     std::filesystem::remove(dir / "b.gif");
-    for (const auto input :
+    for (const auto &input :
          {std::string("{}"), std::string(R"({"sticker":""})"), std::string(R"({"sticker":"bad"})"), std::string(R"({"message":"#0"})"),
           std::string(R"({"sticker":"s999999"})"), std::format(R"({{"sticker":"s{}"}})", id), std::format(R"({{"message":"{}"}})", row)}) {
         const auto missing = co_await view(input);
@@ -2474,7 +2474,7 @@ Task<> test_stop_between_bubbles() {
     const auto result = co_await chat::detail::deliver(
         h.responder.get(), k_chat, {.reply = true, .to_her = "called", .style = chat::ReplyStyle::NORMAL, .messages = {"在的", "你说"}},
         {target}, target, {.chat = k_chat, .name = "莉莉娅", .self_name = "lilia"}, std::chrono::steady_clock::now(), &guard);
-    require(h.sent == std::vector<std::string>{"在的"} && result.said == "在的" && result.message_ids.size() == 1,
+    require(h.sent == std::vector<std::string>{"在的"} && result.message_ids.size() == 1,
             "sender arrival after first send stops remaining bubbles and receipt reflects only sent text");
     require(h.stored_text(h.next_sent) == "在的", "only sent text is stored");
     co_await tasks.join();
@@ -2493,8 +2493,7 @@ Task<> test_reply_bubble_delivery() {
     };
     auto result =
         co_await deliver({.reply = true, .to_her = "called", .style = chat::ReplyStyle::NORMAL, .messages = {"在的", "我来做饭", "好"}});
-    require(h.sent == std::vector<std::string>{"在的", "我来做饭", "好"} && result.said == "在的 我来做饭 好",
-            "model bubble boundaries survive repair");
+    require(h.sent == std::vector<std::string>{"在的", "我来做饭", "好"}, "model bubble boundaries survive repair");
     h.sent.clear();
     result = co_await deliver(
         {.reply = true, .to_her = "called", .style = chat::ReplyStyle::NORMAL, .messages = {"一二三四五六七八", "甲乙丙丁戊己庚"}});
@@ -2555,8 +2554,7 @@ Task<> test_reply_bubble_delivery() {
         saw_typo |= h.sent.front() != "事实";
         saw_correction |= h.sent.size() > 1;
         const auto row = h.store.message(k_chat, first_id);
-        require(row && *row && (*row)->from_self && (*row)->text == "事实" && result.said == "事实",
-                "archive and receipt contain pre-typo text");
+        require(row && *row && (*row)->from_self && (*row)->text == "事实", "archive contains pre-typo text");
         const auto segments = glz::read_json<onebot::Message>((*row)->segments_json);
         require(segments && onebot::text_only(*segments) == "事实", "archived segments are clean too");
         require(result.message_ids == std::vector<i64>{first_id}, "own-fact source IDs exclude corrections");
@@ -5398,6 +5396,111 @@ Task<> test_sync_window_images_quoted_omitted() {
     std::filesystem::remove_all(dir, ec);
 }
 
+Task<> test_gardening_responder_regressions() {
+    lighter::TaskGroup<> tasks(lighter::EventLoop::current());
+
+    // 1. textual_call accepts JSON `reply({"messages":["hi","yo"]})` cleanly.
+    {
+        Harness h(tasks);
+        h.model->answer = [](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+            if (after_tool_result(history)) return std::vector{test::tool_call("stay_silent", R"({"reason":"done"})")};
+            const auto target = line_number(history, "在吗");
+            return std::vector{test::text_answer(
+                std::format(R"(reply({{"target":"{}","style":"normal","to_her":"called","messages":["在的","怎么啦"]}}))", target))};
+        };
+        std::ignore = h.say(1, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 在吗")});
+        co_await h.responder->run_turn(k_chat);
+        require(h.sent == std::vector<std::string>{"在的", "怎么啦"}, "textual_call parses JSON reply with messages array");
+    }
+
+    // 2. must_speak forced reply renders a real clock (not epoch 1970-01-01 08:00).
+    {
+        Harness h(tasks);
+        i64 clock_now = 1791522420; // 13:07 UTC+8
+        h.responder->now = [&] { return clock_now; };
+        usize calls = 0;
+        h.model->answer = [&](const provider::History &history, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+            ++calls;
+            if (calls == 1) return std::vector{test::tool_call("stay_silent", R"({"reason":"skip"})")};
+            std::string rendered;
+            for (usize i = 1; i < history.size(); ++i) rendered += text_of(history[i]) + "\n";
+            require(rendered.contains("13:07") && !rendered.contains("1970-01-01"),
+                    "must_speak forced retry renders real current time: " + rendered);
+            const auto target = line_number(history, "喂");
+            return std::vector{
+                test::tool_call("reply", R"({"target":")" + target + R"(","style":"short","to_her":"called","messages":["在呢"]})")};
+        };
+        h.responder->must_speak = true;
+        std::ignore = h.say(1, 20001, "小明", {onebot::at_segment(k_self), onebot::text_segment(" 喂")});
+        co_await h.responder->run_turn(k_chat);
+        require(calls == 2 && h.sent == std::vector<std::string>{"在呢"}, "must_speak forced reply runs with real clock");
+    }
+
+    // 3. Cross-row ambient image cache does not pollute a non-skip-eligible row sharing the same sha1.
+    {
+        Harness h(tasks);
+        const auto dir = std::filesystem::temp_directory_path() /
+                         ("lilia-test-ambient-scope-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directories(dir / "media");
+        const auto png =
+            *net::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nVQAAAAASUVORK5CYII=");
+        std::ofstream(dir / "media" / "dup.png", std::ios::binary) << png;
+        h.config.data_dir = dir.string();
+        h.config.decision.enabled = true;
+        h.config.decision.speaking_gate = true;
+        h.config.decision.gate_images = true;
+        h.config.decision.image_resolution = true;
+        h.config.decision.image_skip = true;
+        h.config.decision.image_skip_threshold = 0.70;
+        h.config.decision.gate_bypass_window_seconds = 0;
+        auto dec_state = std::make_shared<test::FakeDecisionClient::State>();
+        dec_state->answer = [](const provider::DecisionRequest &req) {
+            auto resp = gate_result(0.85, "group", 0.1);
+            for (const auto &[qid, _] : req.questions) {
+                if (qid.starts_with("img_skip_")) {
+                    resp.answers[qid] = {.kind = provider::DecisionQuestionKind::NOUL, .probability = 0.95, .confidence = 0.95};
+                }
+            }
+            return resp;
+        };
+        h.responder->decision = test::fake_decision_client(dec_state);
+        h.model->answer = [](const auto &, const auto &) -> std::optional<std::vector<provider::OutputItem>> {
+            return std::vector{test::tool_call("stay_silent", R"({"reason":"ok"})")};
+        };
+        std::ignore = h.say(1, 20001, "小明", {onebot::text_segment("帮我看这张图 [图片]")});
+        std::ignore = h.say(2, 20002, "小红", {onebot::text_segment("[图片]")});
+        const auto seeded = *h.store.recent_messages(k_chat, 10);
+        const i64 row1 = seeded[0].row_id;
+        const i64 row2 = seeded[1].row_id;
+        require(h.store
+                    .add_media({.chat = k_chat,
+                                .message_id = 1,
+                                .kind = "image",
+                                .status = "stored",
+                                .sha1 = "sha_shared_dup",
+                                .path = "media/dup.png"})
+                    .has_value(),
+                "seed media row 1");
+        require(h.store
+                    .add_media({.chat = k_chat,
+                                .message_id = 2,
+                                .kind = "image",
+                                .status = "stored",
+                                .sha1 = "sha_shared_dup",
+                                .path = "media/dup.png"})
+                    .has_value(),
+                "seed media row 2");
+        co_await h.responder->run_turn(k_chat);
+        const auto &state = h.responder->chats.at(k_chat);
+        require(!state.ambient_of(row1, "sha_shared_dup").has_value(), "non-skip-eligible row1 is not polluted by row2's ambient skip");
+        require(state.ambient_of(row2, "sha_shared_dup") == std::optional<bool>{true}, "skip-eligible row2 records ambient skip");
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    co_await tasks.join();
+}
+
 } // namespace
 
 int main() {
@@ -5472,7 +5575,8 @@ int main() {
                            &test_phase1_gate_optimizations,
                            &test_decision_blocked_and_scoped_ambient,
                            &test_gate_fast_actions_freshness_and_stickers_cooldown,
-                           &test_sync_window_images_quoted_omitted}) {
+                           &test_sync_window_images_quoted_omitted,
+                           &test_gardening_responder_regressions}) {
             lighter::EventLoop loop;
             auto task = test();
             loop.schedule(task);

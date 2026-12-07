@@ -32,7 +32,7 @@
 #include <lilia/onebot/message.h>
 #include <lilia/provider/detail/anthropic_protocol.h>
 #include <lilia/retrieval/retriever.h>
-#include <lilia/tests/support/fake_ws_peer.h>
+#include <lilia/tests/support/require.h>
 
 namespace {
 
@@ -917,7 +917,7 @@ void test_typo_names() {
     std::mt19937 rng(1);
     require(chat::make_typos("事实", always, rng).text == "适时", "the name contains a typo-eligible word");
     require(chat::make_typos("小事实", always, rng, {"小事实"}).text == "小事实", "a name spanning words stays intact");
-    const auto split = chat::add_typos({{"事", ""}, {"实", ""}}, always, rng, {"事实"});
+    const auto split = chat::add_typos({{.text = "事"}, {.text = "实"}}, always, rng, {"事实"});
     require(split.size() == 2 && split[0].text == "事" && split[1].text == "实", "a name stays intact across split bubbles");
 }
 
@@ -952,15 +952,15 @@ void test_typos() {
     require(changed > 0, "typos happen at error rate 1");
     lilia::TypoConfig never{.error_rate = 0.0, .word_replace_rate = 0.0};
     std::mt19937 rng(1);
-    require(chat::add_typos({{"我来做饭", "，"}}, never, rng) ==
-                std::vector<chat::Segment>({{.text = "我来做饭", .separator = "，", .clean_text = "我来做饭"}}),
+    require(chat::add_typos({{.text = "我来做饭"}}, never, rng) ==
+                std::vector<chat::Segment>({{.text = "我来做饭", .clean_text = "我来做饭"}}),
             "no typos at rate 0");
     lilia::TypoConfig off{.enabled = false, .error_rate = 1.0};
-    require(chat::add_typos({{"我来做饭", ""}}, off, rng).front().text == "我来做饭", "disabled");
+    require(chat::add_typos({{.text = "我来做饭"}}, off, rng).front().text == "我来做饭", "disabled");
     bool quoted = false;
     for (unsigned seed = 0; seed < 200 && !quoted; ++seed) {
         std::mt19937 r(seed);
-        const auto out = chat::add_typos({{"我来做饭", ""}}, always, r);
+        const auto out = chat::add_typos({{.text = "我来做饭"}}, always, r);
         if (out.size() == 2) quoted = out[1].quote_previous && out[1].text.size() == std::string("做").size();
     }
     require(quoted, "a correction follows its typo, quoting it");
@@ -1380,7 +1380,7 @@ void test_image_resolution_gate_helpers() {
     require(attached_img_parts == 2 && attached_sha1s == std::vector<std::string>{"sha_dup", "sha_cached_res"},
             "speaking_gate deduplicates repeated sha1 and omits decision_blocked images from request input");
     require(dedup_slots.size() == 1 && dedup_slots.front().sha1 == "sha_dup" && dedup_slots.front().question_id == "img_res_1" &&
-                dedup_slots.front().skip_question_id == "img_skip_1" && dedup_slots.front().skip_row_ids == std::vector<i64>{2},
+                dedup_slots.front().skip_question_id == "img_skip_1" && dedup_slots.front().skip_row_ids == std::vector<i64>{1, 2},
             "speaking_gate records shared skip_row_ids for deduplicated sha1 and skips img_res for cached resolution");
     require(dedup_req.questions.contains("img_res_1") && dedup_req.questions.contains("img_skip_1") &&
                 !dedup_req.questions.contains("img_res_2") && !dedup_req.questions.contains("img_skip_2"),
@@ -1436,6 +1436,22 @@ void test_phase1_gate_helpers() {
     require(!chat::is_sticker_only_row(fallback_quoted, nullptr), "fallback rejects quoted sticker");
     store::StoredMessage fallback_blank{.chat = group_info().chat, .sender_id = 20001, .text = "   ", .row_id = 5};
     require(!chat::is_sticker_only_row(fallback_blank, nullptr), "fallback rejects blank text");
+
+    // 1b. is_image_only_row edge cases (empty string is false, trailing whitespace is true).
+    store::StoredMessage empty_img{.chat = group_info().chat, .sender_id = 20001, .text = "", .row_id = 6};
+    require(!chat::is_image_only_row(empty_img, nullptr), "empty text is not image-only");
+    store::StoredMessage spaced_img{.chat = group_info().chat, .sender_id = 20001, .text = " [图片] ", .row_id = 7};
+    require(chat::is_image_only_row(spaced_img, nullptr), "whitespace-padded [图片] is image-only");
+
+    // 1c. Private chat prompt omits group-only react and bot-card lines.
+    const auto priv_sticker = chat::sticker_rule(true, false);
+    const auto group_sticker = chat::sticker_rule(true, true);
+    require(!priv_sticker.contains("react") && group_sticker.contains("react"),
+            "private chat sticker_rule omits group-only react guidance");
+    auto priv = group_info();
+    priv.chat = {.type = "private", .id = 20001};
+    const auto priv_place = chat::chat_place(priv);
+    require(!priv_place.contains("备注") && !priv_place.contains("群昵称"), "private chat_place omits group-only bot-card note");
 
     // 2. targets_other_only_row.
     store::StoredMessage human_row{.chat = group_info().chat, .sender_id = 20001, .sender_name = "小明", .text = "hi", .row_id = 10};

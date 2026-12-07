@@ -10,7 +10,7 @@
 #include <lilia/onebot/message.h>
 #include <lilia/replay.h>
 #include <lilia/store/store.h>
-#include <lilia/tests/support/fake_ws_peer.h>
+#include <lilia/tests/support/require.h>
 
 namespace {
 
