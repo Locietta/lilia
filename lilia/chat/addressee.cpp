@@ -6,7 +6,6 @@
 #include <glaze/json.hpp>
 
 #include <lilia/chat/context.h>
-#include <lilia/chat/delivery.h>
 #include <lilia/chat/trigger.h>
 #include <lilia/onebot/message.h>
 
@@ -28,8 +27,7 @@ std::string join(const std::vector<std::string> &names, std::string_view separat
 } // namespace
 
 LineEdges line_edges(const store::StoredMessage &line, i64 self_id, std::string_view self_name, const std::vector<std::string> &aliases,
-                     const std::function<std::optional<store::StoredMessage>(i64)> &lookup,
-                     const std::function<std::string(i64)> &name_of) {
+                     std::function_ref<std::optional<store::StoredMessage>(i64)> lookup, std::function_ref<std::string(i64)> name_of) {
     LineEdges edges;
     onebot::Message segments;
     if (line.segments_json.empty() || glz::read<onebot::k_read_opts>(segments, line.segments_json)) return edges;

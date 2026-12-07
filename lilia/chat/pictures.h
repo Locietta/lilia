@@ -13,7 +13,6 @@
 
 #include <lilia/chat/session.h>
 #include <lilia/image/preview.h>
-#include <lilia/provider/history.h>
 #include <lilia/store/store.h>
 
 namespace lilia::chat {

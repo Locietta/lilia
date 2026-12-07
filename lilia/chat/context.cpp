@@ -4,7 +4,6 @@
 #include <array>
 #include <chrono>
 #include <format>
-#include <variant>
 
 #include <lilia/chat/delivery.h>
 #include <lilia/learn/segment.h>
@@ -132,12 +131,14 @@ std::string render_line(const store::StoredMessage &message, i32 utc_offset_minu
 }
 
 std::string chat_place(const ChatInfo &info) {
-    std::string facts =
-        info.chat.type == "group" ? std::format("这是 QQ 群「{}」。", info.chat_name) : std::format("这是和「{}」的私聊。", info.chat_name);
+    const bool is_group = info.chat.type == "group";
+    std::string facts = is_group ? std::format("这是 QQ 群「{}」。", info.chat_name) : std::format("这是和「{}」的私聊。", info.chat_name);
     facts += std::format("你是{}，在这里的名字是「{}」，用当前 QQ 账号接收消息并回复（别人 @ 你时会显示成「@{}」）。", info.name,
                          info.self_name, info.self_name);
-    facts +=
-        "聊天里提到 bot 或用第三人称议论你时，结合上下文区分是否在找你说话；群友名片里带 bot 字样多半是调侃，除非确认否则当普通群友对待。";
+    if (is_group) {
+        facts += "聊天里提到 bot 或用第三人称议论你时，结合上下文区分是否在找你说话；群友名片里带 bot "
+                 "字样多半是调侃，除非确认否则当普通群友对待。";
+    }
     return facts;
 }
 
@@ -165,6 +166,10 @@ std::string fill_template(std::string_view text, const std::vector<std::pair<std
     return out;
 }
 
+std::string format_local_clock(i64 unix_seconds, i32 utc_offset_minutes) {
+    return format_local_time(unix_seconds, utc_offset_minutes).substr(11);
+}
+
 std::string sanitize_untrusted_text(std::string_view input_raw, usize max_bytes) {
     std::string line;
     const auto input = bounded_utf8(input_raw, max_bytes);
@@ -181,6 +186,29 @@ std::string sanitize_untrusted_text(std::string_view input_raw, usize max_bytes)
         }
     }
     return bounded_utf8(line, max_bytes);
+}
+
+std::string sanitize_untrusted_multiline(std::string_view input_raw, usize max_bytes) {
+    std::string out;
+    const auto input = bounded_utf8(input_raw, max_bytes);
+    out.reserve(input.size());
+    for (usize at = 0; at < input.size();) {
+        const auto begin = at;
+        const auto cp = learn::next_char(input, at);
+        if (cp == '\n') {
+            out += '\n';
+        } else if (cp == '\r') {
+            continue;
+        } else if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f) || cp == 0x2028 || cp == 0x2029 || (cp >= 0x200b && cp <= 0x200f) ||
+                   (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2060 && cp <= 0x206f) || cp == 0xfeff) {
+            out += ' ';
+        } else if (cp == '<' || cp == '>') {
+            out += std::format("\\u{:04x}", static_cast<unsigned>(cp));
+        } else {
+            out.append(input.substr(begin, at - begin));
+        }
+    }
+    return bounded_utf8(out, max_bytes);
 }
 
 std::string expression_reference(const std::vector<std::string> &expressions) {
@@ -229,8 +257,16 @@ std::string sticker_reference(const std::vector<store::Sticker> &stickers, i64 n
     return out;
 }
 
-std::string_view sticker_rule(bool enabled) {
+std::string_view sticker_rule(bool enabled, bool allow_react) {
     if (!enabled) return "";
+    if (!allow_react) {
+        return "- 表情包（`send_sticker`）：碰到搞笑图、吐槽、接梗或明显情绪反应（笑死、无语、震惊、委屈、看戏、晚安等），"
+               "优先发一张贴切的表情包——很多时候单发表情包就够了，说完话想补个情绪也可以同一轮顺手接一张。"
+               "末尾参考里已有贴切候选时直接用 `send_sticker` 发；没有合适的再用 `find_sticker` 按想表达的感觉另找，"
+               "都不贴切就不发或改用打字；不确定画面细节可用 `call_tool` 调 `view_image` 看图。"
+               "对方发的好玩表情包或短梗可以用 `call_tool` 调 `repeat` 复读。"
+               "别用 QQ 系统表情文字（如 `[狗头]` `[笑哭]`），也不要强行硬塞表情包。";
+    }
     return "- "
            "表情包（`send_sticker`）与贴表情（`react`"
            "）分工不同：碰到搞笑图、吐槽、接梗或明显情绪反应（笑死、无语、震惊、委屈、看戏、晚安等），"

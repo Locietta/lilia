@@ -5,7 +5,6 @@
 #include <format>
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include <lilia/chat/context.h>
 #include <lilia/chat/session.h>

@@ -12,8 +12,6 @@
 
 #include <glaze/json.hpp>
 
-#include <lighter/async/io/watcher.h>
-#include <lighter/async/runtime/timeout.h>
 #include <lighter/async/runtime/when.h>
 
 #include <xmake/bin2obj/chat_group_md.hpp>
@@ -21,15 +19,15 @@
 #include <xmake/bin2obj/chat_private_md.hpp>
 #include <xmake/bin2obj/reply_text_md.hpp>
 
+#include <lilia/async.h>
 #include <lilia/calls.h>
-#include <lilia/chat/delivery.h>
 #include <lilia/chat/gate.h>
 #include <lilia/chat/tools/registry.h>
 #include <lilia/json.h>
-#include <lilia/learn/frequency.h>
 #include <lilia/learn/learner.h>
 #include <lilia/log.h>
 #include <lilia/onebot/catalog.h>
+#include <lilia/text.h>
 
 // A turn: the model's rounds and what each tool call does.
 
@@ -52,23 +50,6 @@ constexpr usize k_logged_analysis_bytes = 400;
 using CallSignature = std::pair<std::string, std::string>;
 
 CallSignature signature_of(const provider::ToolCall &call) { return {call.name, glz::write_json(call.input).value_or("null")}; }
-
-/// At most `limit` bytes of `text`, cut at a code point boundary.
-std::string first_bytes(std::string_view text, usize limit) {
-    if (text.size() <= limit) return std::string(text);
-    usize end = limit;
-    while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) --end;
-    return std::string(text.substr(0, end));
-}
-
-std::string_view style_name(ReplyStyle style) {
-    switch (style) {
-        case ReplyStyle::SHORT: return "short";
-        case ReplyStyle::NORMAL: return "normal";
-        case ReplyStyle::LONG: return "long";
-    }
-    return "?";
-}
 
 struct MatchedJargon {
     i64 last_row_id = 0;
@@ -123,9 +104,7 @@ std::string analysis_of(const std::vector<provider::OutputItem> &items) {
             for (const auto &part : message->parts) text += part.text;
         }
     }
-    const auto first = text.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos) return {};
-    return text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
+    return std::string(trim(text));
 }
 
 /// Recover a standalone textual call, never a tool name embedded in prose.
@@ -190,7 +169,17 @@ std::optional<provider::ToolCall> textual_call(std::string_view text, const std:
         }
         input[key] = std::move(value);
     }
-    if (trim(string_field(input, key)).empty()) return std::nullopt;
+    const bool has_content = [&] {
+        if (!trim(string_field(input, key)).empty()) return true;
+        if (reply) {
+            if (const auto *msgs = field(input, "messages"); msgs && msgs->is_array()) {
+                return std::ranges::any_of(msgs->get_array(),
+                                           [](const glz::generic &m) { return m.is_string() && !trim(m.get_string()).empty(); });
+            }
+        }
+        return false;
+    }();
+    if (!has_content) return std::nullopt;
     if (reply && !field(input, "target")) {
         // The shorthand has no target: answer the newest available human line.
         const auto target = std::find_if(rows.rbegin(), rows.rend(), [](const auto &row) {
@@ -689,12 +678,9 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                 if (!slot.skip_question_id.empty()) {
                     if (const auto skip_verdict =
                             evaluate_image_skip(*gate_res, config.decision.image_skip_threshold, slot.skip_question_id)) {
-                        if (!state.ambient_of(slot.row_id, slot.sha1).has_value()) {
-                            state.remember_ambient(slot.row_id, slot.sha1, skip_verdict->skip);
-                        }
-                        for (const i64 extra_row : slot.skip_row_ids) {
-                            if (!state.ambient_of(extra_row, slot.sha1).has_value()) {
-                                state.remember_ambient(extra_row, slot.sha1, skip_verdict->skip);
+                        for (const i64 skip_row : slot.skip_row_ids) {
+                            if (!state.ambient_of(skip_row, slot.sha1).has_value()) {
+                                state.remember_ambient(skip_row, slot.sha1, skip_verdict->skip);
                             }
                         }
                         log::info("{} gate image {} ambient_skip: {} (p_skip={:.2f})", describe(chat),
@@ -736,17 +722,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                 if (pause) {
                     co_await pause(chat, wait_s);
                 } else if (realtime) {
-                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(wait_s);
-                    auto arrival = state.arrival;
-                    while (!state.flow.addressed) {
-                        arrival->reset();
-                        if (state.flow.addressed) break;
-                        const auto remaining =
-                            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
-                        if (remaining <= std::chrono::milliseconds::zero()) break;
-                        auto arrived_evt = co_await lighter::with_timeout(arrival->wait(), remaining);
-                        if (!arrived_evt.has_value()) break;
-                    }
+                    co_await wait_until_addressed(state, std::chrono::seconds(wait_s));
                 }
                 auto arrived = state.flow.consume();
                 addressed = std::exchange(state.flow.addressed, std::nullopt);
@@ -864,7 +840,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                                                           .to_her = verdict->addressee,
                                                           .reason = verdict->reason});
                     log::info("{} gate repeats 「{}」 ({} people): {}", describe(chat), chain->text, chain->people, verdict->reason);
-                    if (observer) observer(chat, Plan{.target = rows.back().message_id}, {chain->text});
+                    if (observer) observer(chat, Plan{.target = rows.back().message_id, .repeat = true}, {chain->text});
                     co_return;
                 }
                 log::warn("{} gate_repeat unavailable or failed; falling through to chat model", describe(chat));
@@ -919,16 +895,15 @@ Task<> Responder::run_turn(store::ChatKey chat) {
     // own are filled first.
     const auto role = fill_template(k_speaker_role, {{"name", settings.name}});
     const auto voice = voice_examples.empty() ? std::string(voice_rules()) : std::format("{}\n\n{}", voice_rules(), voice_examples);
-    auto reply_rules = fill_template(embedded(xmake::reply_text_md), {{"voice", voice}});
-    while (reply_rules.ends_with('\n')) reply_rules.pop_back();
+    const auto reply_rules = fill_template(embedded(xmake::reply_text_md), {{"voice", voice}});
     const auto prompt = situated(chat_prompt.empty() ? embedded(xmake::chat_md) : std::string_view(chat_prompt), chat,
                                  {{"name", settings.name},
                                   {"role", role},
-                                  {"reply_rules", reply_rules},
+                                  {"reply_rules", trim_trailing_newlines(reply_rules)},
                                   {"persona", persona},
                                   {"memory_rule", rule},
                                   {"search_rule", search_rule(config.model.web_search)},
-                                  {"sticker_rule", sticker_rule(has_stickers)}},
+                                  {"sticker_rule", sticker_rule(has_stickers, chat.type == "group")}},
                                  embedded(xmake::chat_group_md), embedded(xmake::chat_private_md));
     const TurnToolSet offered{.memory = memory != nullptr,
                               .web = config.model.web_search,
@@ -959,7 +934,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
     // Notes for this turn: in the tail of every round, never in the history.
     TurnTail notes{.presence = std::exchange(state.presence_note, {}), .utc_offset_minutes = settings.utc_offset_minutes};
     notes.jargon = turn_jargon().hint_note;
-    const auto expression_notes = [&]() -> Task<std::string> {
+    const auto recent_human_query = [&] {
         std::string query;
         usize lines = 0;
         for (auto it = rows.rbegin(); it != rows.rend() && lines < 3; ++it) {
@@ -967,19 +942,22 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             query += bounded_utf8(without_quote(it->text), 400) + "\n";
             ++lines;
         }
+        return query;
+    };
+    const auto expression_notes = [&]() -> Task<std::string> {
+        auto query = recent_human_query();
         if (query.empty()) co_return std::string();
         std::string dense_query;
         if (memory && config.memory.instruction_mode == "none") {
             dense_query = memory::recent_recall_query(rows, self_name(chat), config.memory.recall_messages);
         }
-        auto found = co_await lighter::with_timeout(find_expressions_for(this, chat, std::move(query), 4, std::move(dense_query)),
-                                                    std::chrono::milliseconds(750));
+        auto found = co_await with_timeout(find_expressions_for(this, chat, std::move(query), 4, std::move(dense_query)),
+                                           std::chrono::milliseconds(750));
         co_return found ? expression_reference(*found) : std::string();
     };
     const auto recall_note = [&]() -> Task<std::string> {
         if (memory) {
-            if (auto recalled = co_await lighter::with_timeout(memory->recall(chat, rows), std::chrono::milliseconds(1000));
-                recalled && *recalled)
+            if (auto recalled = co_await with_timeout(memory->recall(chat, rows), std::chrono::milliseconds(1000)); recalled && *recalled)
                 co_return memory::render_recall_hint(**recalled, settings.utc_offset_minutes);
         }
         co_return std::string();
@@ -988,20 +966,14 @@ Task<> Responder::run_turn(store::ChatKey chat) {
         if (!has_stickers || !memory) co_return std::string();
         if (config.decision.tail_gating && tail_need_stickers.has_value() && !*tail_need_stickers) co_return std::string();
         if (now() - state.last_sticker < config.stickers.cooldown_seconds) co_return std::string();
-        std::string query;
-        usize lines = 0;
-        for (auto it = rows.rbegin(); it != rows.rend() && lines < 3; ++it) {
-            if (it->from_self || is_notice(*it) || trim(it->text).empty()) continue;
-            query += bounded_utf8(without_quote(it->text), 400) + "\n";
-            ++lines;
-        }
+        auto query = recent_human_query();
         if (query.empty()) co_return std::string();
         std::string dense_query;
         if (config.memory.instruction_mode == "none") {
             dense_query = memory::recent_recall_query(rows, self_name(chat), config.memory.recall_messages);
         }
-        auto found = co_await lighter::with_timeout(find_stickers_for(this, std::move(query), 4, std::move(dense_query), 0.85),
-                                                    std::chrono::milliseconds(750));
+        auto found = co_await with_timeout(find_stickers_for(this, std::move(query), 4, std::move(dense_query), 0.85),
+                                           std::chrono::milliseconds(750));
         co_return found ? sticker_reference(*found, now()) : std::string();
     };
     const auto preflight_edges = edges_of(rows);
@@ -1115,7 +1087,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                       glz::write_json(plan.messages).value_or("[]"));
             co_return Delivered{.held_back = true};
         }
-        log::info("{} replies to {} ({}, to her {}, quote {}): {}", describe(chat), plan.target, style_name(plan.style),
+        log::info("{} replies to {} ({}, to her {}, quote {}): {}", describe(chat), plan.target, to_string(plan.style),
                   plan.to_her.empty() ? "?" : plan.to_her, plan.quote, glz::write_json(plan.messages).value_or("[]"));
         co_return co_await deliver(this, chat, plan, rows, *target, info, model_started, &reply_guard, in_active_chat, gate_passed);
     };
@@ -1432,7 +1404,7 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                                                   .argument = std::move(what),
                                                   .target_message_id = plan.target,
                                                   .to_her = plan.to_her,
-                                                  .analysis = first_bytes(analysis, k_logged_analysis_bytes),
+                                                  .analysis = bounded_utf8(analysis, k_logged_analysis_bytes),
                                                   .reason = plan.reason});
             return logged.has_value() ? *logged : i64{0};
         };
@@ -1488,19 +1460,19 @@ Task<> Responder::run_turn(store::ChatKey chat) {
                 active = &inner;
             }
             auto parsed = parse_call(*active, rows);
-            auto what = string_field(active->input, "feeling");
-            if (what.empty()) what = string_field(active->input, "query");
-            if (what.empty()) what = string_field(active->input, "sticker");
-            if (what.empty() && parsed) {
-                for (const auto &message : parsed->messages) what += (what.empty() ? "" : " ") + message;
+            std::string what;
+            if (dispatched || active->name.starts_with("mcp__")) {
+                what = bounded_utf8(glz::write_json(active->input).value_or("{}"), 8000);
+            } else {
+                what = string_field(active->input, "feeling");
+                if (what.empty()) what = string_field(active->input, "query");
+                if (what.empty()) what = string_field(active->input, "sticker");
+                if (what.empty() && parsed) {
+                    for (const auto &message : parsed->messages) what += (what.empty() ? "" : " ") + message;
+                }
+                if (what.empty()) what = string_field(active->input, "text");
+                if (what.empty()) what = string_field(active->input, "emoji");
             }
-            if (what.empty()) what = string_field(active->input, "text");
-            if (what.empty()) what = string_field(active->input, "note");
-            if (what.empty()) what = string_field(active->input, "reminder");
-            if (what.empty()) what = string_field(active->input, "situation");
-            if (what.empty()) what = string_field(active->input, "emoji");
-            if (what.empty()) what = string_field(active->input, "action");
-            if (dispatched || active->name.starts_with("mcp__")) what = bounded_utf8(glz::write_json(active->input).value_or("{}"), 8000);
             const i64 turn_id = log_turn(active->name, std::move(what), parsed ? *parsed : Plan{.reason = parsed.error()});
             if (active->name.starts_with("mcp__")) {
                 const auto external =
@@ -1589,12 +1561,16 @@ Task<> Responder::run_turn(store::ChatKey chat) {
             const auto forced_edges = edges_of(rows);
             const auto &pictures = window_pictures(rows, forced_edges);
             const auto render_rows = frozen_rows_for_render(rows);
-            auto forced = render_session(prompt, info, render_rows, state.records, notes, forced_edges, window_earlier(), pictures);
+            auto forced_notes = notes;
+            forced_notes.now = now();
+            auto forced = render_session(prompt, info, render_rows, state.records, forced_notes, forced_edges, window_earlier(), pictures);
             const i64 target_row = row_of(newest) > 0 ? row_of(newest) : rows.back().row_id;
             provider::append_user(forced, std::format("这次必须回复 #{}，请调用 reply 并填写 messages。", target_row));
             return forced;
         };
-        const auto reply_tools = std::vector<provider::ToolDefinition>{tools.front()};
+        const auto reply_tool_it = std::ranges::find(tools, std::string_view("reply"), &provider::ToolDefinition::name);
+        const auto reply_tools =
+            reply_tool_it != tools.end() ? std::vector<provider::ToolDefinition>{*reply_tool_it} : std::vector<provider::ToolDefinition>{};
         auto answer = co_await call_chat(this, "planner", chat, build_forced(), reply_tools);
         if (answer.has_error() && answer.error().code == ErrorCode::CONTEXT_EXHAUSTED) {
             log::warn("{} context exhausted on forced reply; force-trimming window and retrying once", describe(chat));

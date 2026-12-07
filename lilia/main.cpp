@@ -11,7 +11,6 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -46,21 +45,35 @@ void print_usage(FILE *output) {
     std::fputs("usage: lilia [--config <path>] [--check-config]\n"
                "       lilia replay <chat.jsonl> [--config <path>] [--persona <persona.md>] [--habits <lilia.db>]\n"
                "                    [--stickers <lilia.db>] [--continue-at <line> [--free]]\n"
-               "       lilia replay <probes.jsonl> --probe [--repeat <n>] [--chat-prompt <chat.md>] [--config <path>]\n"
-               "       lilia replay --probe-db <copy.db> --labels <labels.json> [--repeat <n>] [--limit <n>] [--chat-prompt <chat.md>]\n"
+               "       lilia replay <probes.jsonl> --probe [--persona <persona.md>] [--repeat <n>] [--chat-prompt <chat.md>]\n"
                "                    [--config <path>]\n"
+               "       lilia replay --probe-db <copy.db> --labels <labels.json> [--persona <persona.md>] [--repeat <n>] [--limit <n>]\n"
+               "                    [--chat-prompt <chat.md>] [--config <path>]\n"
                "       lilia learn <chat.jsonl> [--config <path>]\n"
                "       lilia learn-history [--group <id>]... [--count <n>] [--config <path>]\n"
                "       lilia expressions [--config <path>] [--limit <n>]\n"
                "       lilia expressions --review [--apply] [--keep <text>]... [--config <path>]\n"
-               "       lilia expressions --rejected | --rescue <review id> | --check <id> | --uncheck <id>\n"
-               "       lilia jargon [--limit <n>] | --set <term> <meaning> | --delete <term> | --classify-scope [--limit <n>]\n"
+               "       lilia expressions (--rejected [--limit <n>] | --rescue <review id> | --check <id> | --uncheck <id>)\n"
+               "                         [--config <path>]\n"
+               "       lilia jargon ([--limit <n>] | --set <term> <meaning> | --delete <term> | --classify-scope [--limit <n>])\n"
+               "                    [--config <path>]\n"
                "       lilia retrieval [--query <text>]... [--labels <labels.json>] [--db <lilia.db>] [--config <path>]\n"
                "       lilia web-search <query> [--config <path>]\n"
                "       lilia stickers --db <copy.db> [--retag [--gifs] [--max-pixels <n>] [--prompt <sticker.md>] [--limit <n>]]\n"
                "                      [--apply-from <retagged.db>] [--learn-usage] [--forget-group <id>] [--config <path>]\n"
                "       lilia --version | --help\n",
                output);
+}
+
+template <typename Int>
+std::optional<Int> parse_cli_int(std::string_view value, Int min_value, std::string_view flag) {
+    Int parsed = 0;
+    const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+    if (ec != std::errc{} || end != value.data() + value.size() || parsed < min_value) {
+        log::error("{} needs an integer >= {}", flag, min_value);
+        return std::nullopt;
+    }
+    return parsed;
 }
 
 void print_version() {
@@ -486,11 +499,10 @@ Task<int> run_app(const Config &config) {
     responder.archiver = &archiver;
     learn::Learner learner(config.learning, config.chat.name, config.chat.aliases, *store, make_learner(config.model),
                            [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
-    learner.decision = make_decision(config, decision_breaker);
-    learner.decision_config = config.decision;
+    retrieval::Retriever retriever(config.memory, *store);
+    retriever.spawn = [&tasks](Task<> task) { tasks.spawn(std::move(task)); };
+    wire_learner(learner, config, decision_breaker, &retriever);
     if (config.learning.enabled) responder.learner = &learner;
-    learner.frequency_chats = config.chat.groups;
-    learner.active_chats = config.chat.groups;
     sticker::Collector collector(config.stickers, data_dir, *store, [&tasks](Task<> task) { tasks.spawn(std::move(task)); });
     if (config.stickers.enabled) {
         if (!config.model.vision_model.empty()) {
@@ -504,15 +516,12 @@ Task<int> run_app(const Config &config) {
         collector.background_budget = config.learning.daily_token_budget;
         responder.stickers = &collector;
     }
-    retrieval::Retriever retriever(config.memory, *store);
-    retriever.spawn = [&tasks](Task<> task) { tasks.spawn(std::move(task)); };
     memory::Memory memory(config.memory, config.chat.name, config.chat.utc_offset_minutes, *store, retriever);
     if (config.memory.enabled) {
         responder.memory = &memory;
         memory.summarizer = make_summarizer(config.model);
         memory.summarizer_model = config.model.helper();
         memory.data_dir = config.data_dir;
-        learner.retriever = &retriever;
         tasks.spawn([](retrieval::Retriever &retriever, store::Store &store, std::vector<std::string> texts) -> Task<> {
             std::ignore = co_await backfill(retriever, store, std::move(texts));
         }(retriever, *store, embedded_texts(config, *store)));
@@ -623,13 +632,19 @@ int main(int argc, char **argv) {
         } else if (arg == "--probe-db" && replay && !replay_log && i + 1 < argc) {
             probe_db = argv[++i];
         } else if (arg == "--limit" && replay && !replay_log && i + 1 < argc) {
-            probe_limit = static_cast<usize>(std::max(1, std::atoi(argv[++i])));
+            auto parsed = parse_cli_int<usize>(argv[++i], 1, "--limit");
+            if (!parsed) return 2;
+            probe_limit = *parsed;
         } else if (arg == "--chat-prompt" && replay && i + 1 < argc) {
             chat_prompt = argv[++i];
         } else if (arg == "--repeat" && replay && i + 1 < argc) {
-            probe_repeat = static_cast<usize>(std::max(1, std::atoi(argv[++i])));
+            auto parsed = parse_cli_int<usize>(argv[++i], 1, "--repeat");
+            if (!parsed) return 2;
+            probe_repeat = *parsed;
         } else if (arg == "--continue-at" && replay_log && i + 1 < argc) {
-            continue_at = static_cast<usize>(std::max(0, std::atoi(argv[++i])));
+            auto parsed = parse_cli_int<usize>(argv[++i], 0, "--continue-at");
+            if (!parsed) return 2;
+            continue_at = *parsed;
         } else if (arg == "--free" && replay_log) {
             free_turn = true;
         } else if (arg == "--query" && retrieval_check && i + 1 < argc) {
@@ -643,28 +658,31 @@ int main(int argc, char **argv) {
         } else if (arg == "--gifs" && sticker_tool) {
             stickers.gifs = true;
         } else if (arg == "--max-pixels" && sticker_tool && i + 1 < argc) {
-            const std::string_view value = argv[++i];
-            u64 pixels = 0;
-            const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), pixels);
-            if (error != std::errc{} || end != value.data() + value.size() || pixels == 0) {
-                log::error("--max-pixels needs a positive integer");
-                return 2;
-            }
-            stickers.max_pixels = pixels;
+            auto pixels = parse_cli_int<u64>(argv[++i], 1, "--max-pixels");
+            if (!pixels) return 2;
+            stickers.max_pixels = *pixels;
         } else if (arg == "--prompt" && sticker_tool && i + 1 < argc) {
             stickers.prompt = argv[++i];
         } else if (arg == "--learn-usage" && sticker_tool) {
             stickers.learn_usage = true;
         } else if (arg == "--forget-group" && sticker_tool && i + 1 < argc) {
-            stickers.forget_group = std::atoll(argv[++i]);
+            auto parsed = parse_cli_int<i64>(argv[++i], 1, "--forget-group");
+            if (!parsed) return 2;
+            stickers.forget_group = *parsed;
         } else if (arg == "--apply-from" && sticker_tool && i + 1 < argc) {
             stickers.apply_from = argv[++i];
         } else if (arg == "--limit" && sticker_tool && i + 1 < argc) {
-            stickers.limit = static_cast<usize>(std::max(1, std::atoi(argv[++i])));
+            auto parsed = parse_cli_int<usize>(argv[++i], 1, "--limit");
+            if (!parsed) return 2;
+            stickers.limit = *parsed;
         } else if (arg == "--group" && learn_history && i + 1 < argc) {
-            history_groups.push_back(std::atoll(argv[++i]));
+            auto parsed = parse_cli_int<i64>(argv[++i], 1, "--group");
+            if (!parsed) return 2;
+            history_groups.push_back(*parsed);
         } else if (arg == "--count" && learn_history && i + 1 < argc) {
-            history_count = static_cast<usize>(std::max(1, std::atoi(argv[++i])));
+            auto parsed = parse_cli_int<usize>(argv[++i], 1, "--count");
+            if (!parsed) return 2;
+            history_count = *parsed;
         } else if (arg == "--review" && list_expressions) {
             review = true;
         } else if (arg == "--apply" && list_expressions) {
@@ -672,13 +690,17 @@ int main(int argc, char **argv) {
         } else if (arg == "--keep" && list_expressions && i + 1 < argc) {
             keep.emplace_back(argv[++i]);
         } else if (arg == "--limit" && (list_expressions || jargon) && i + 1 < argc) {
-            limit = static_cast<usize>(std::max(1, std::atoi(argv[++i])));
+            auto parsed = parse_cli_int<usize>(argv[++i], 1, "--limit");
+            if (!parsed) return 2;
+            limit = *parsed;
             manage.limit = limit;
         } else if (arg == "--rejected" && list_expressions) {
             manage.action = "rejected";
         } else if ((arg == "--rescue" || arg == "--check" || arg == "--uncheck") && list_expressions && i + 1 < argc) {
+            auto parsed = parse_cli_int<i64>(argv[++i], 1, arg);
+            if (!parsed) return 2;
             manage.action = std::string(arg.substr(2));
-            manage.id = std::atoll(argv[++i]);
+            manage.id = *parsed;
         } else if (arg == "--set" && jargon && i + 2 < argc) {
             manage.action = "set";
             manage.term = argv[++i];
@@ -692,6 +714,18 @@ int main(int argc, char **argv) {
             print_usage(stderr);
             return 2;
         }
+    }
+    if (free_turn && !continue_at) {
+        log::error("--free requires --continue-at");
+        return 2;
+    }
+    if (list_expressions && review && !manage.action.empty()) {
+        log::error("expressions: --review cannot be combined with --{}", manage.action);
+        return 2;
+    }
+    if (sticker_tool && stickers.apply_from && (stickers.retag || stickers.learn_usage || stickers.forget_group)) {
+        log::error("stickers: --apply-from cannot be combined with --retag, --learn-usage or --forget-group");
+        return 2;
     }
     if (stickers.max_pixels && (!stickers.retag || stickers.apply_from || stickers.learn_usage || stickers.forget_group)) {
         log::error("--max-pixels requires the manual stickers --retag path");
@@ -724,16 +758,6 @@ int main(int argc, char **argv) {
     if (jargon && !classify_scope) return manage_jargon(database, manage);
     if (list_expressions && !manage.action.empty()) return manage_expressions(database, manage);
     if (list_expressions && !review) return print_expressions(database, limit);
-
-    // Only a plain `lilia [--config]` runs the bot: a subcommand must never
-    // fall through to it (a tool run with the live config would join the
-    // groups and migrate the live database).
-    const bool subcommand = argc > 1 && !std::string_view(argv[1]).starts_with('-');
-    const bool tool = replay || learn_log || learn_history || review || retrieval_check || web_query || sticker_tool || classify_scope;
-    if (subcommand && !tool) {
-        log::error("unhandled subcommand {}", argv[1]);
-        return 2;
-    }
 
     lighter::EventLoop loop;
     auto interrupts = lighter::InterruptSource::create(loop);

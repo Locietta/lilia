@@ -134,7 +134,8 @@ i64 debounce_wait(const Flow &flow, const ChatConfig &settings, i64 now) {
         }
     }
     const i64 first = flow.first_arrival.value_or(flow.last_arrival);
-    if (!called && count >= k_burst_messages && flow.last_arrival >= first && flow.last_arrival - first <= k_burst_span_seconds) {
+    if (!called && static_cast<usize>(count) >= k_burst_messages && flow.last_arrival >= first &&
+        flow.last_arrival - first <= k_burst_span_seconds) {
         quiet = std::min<u32>(quiet, 4);
         age = std::min<u32>(age, k_burst_span_seconds);
     }

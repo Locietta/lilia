@@ -9,9 +9,11 @@
 
 #include <lilia/chat/responder.h>
 #include <lilia/config.h>
+#include <lilia/learn/learner.h>
 #include <lilia/provider/cooldown.h>
 #include <lilia/provider/decision.h>
 #include <lilia/provider/provider.h>
+#include <lilia/retrieval/retriever.h>
 
 namespace lilia {
 
@@ -36,6 +38,11 @@ provider::Provider make_summarizer(const ModelConfig &model);
 std::optional<provider::DecisionClient> make_decision(const Config &config,
                                                       std::shared_ptr<provider::FallbackBreaker::State> shared_breaker = nullptr);
 
+/// Applies standard production wiring (decision client, active/frequency chats,
+/// optional retriever) to `learner` so live and CLI paths cannot drift.
+void wire_learner(learn::Learner &learner, const Config &config, std::shared_ptr<provider::FallbackBreaker::State> shared_breaker = nullptr,
+                  retrieval::Retriever *retriever = nullptr);
+
 /// Feeds a JSONL chat log through the chat model loop (no
 /// OneBot server, in-memory store, no delays) and prints every decision. Each line:
 ///   {"t": 12, "uid": 2001, "name": "小明", "text": "@莉莉娅 在吗"}
@@ -50,7 +57,7 @@ std::optional<provider::DecisionClient> make_decision(const Config &config,
 /// must say something (the model still picks whom and what); otherwise she
 /// may stay silent. Printed last as "RESULT {json}" (replied, messages,
 /// decisions), for blind comparisons with what people really said. A log
-/// line may carry `segments`, the message as QQ sent it (export-group-chats.py),
+/// line may carry `segments` (anonymised OneBot segments),
 /// which lilia then renders herself as live.
 lighter::Task<int> run_replay(Config config, std::filesystem::path log, std::optional<std::filesystem::path> persona,
                               std::optional<std::filesystem::path> habits, std::optional<std::filesystem::path> stickers = {},

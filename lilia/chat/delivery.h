@@ -14,7 +14,6 @@ using namespace lighter::types;
 /// One outgoing bubble, with optional typo correction quoting its predecessor.
 struct Segment {
     std::string text;
-    std::string separator;
     bool quote_previous = false;
     std::string clean_text; ///< Pre-typo bubble; empty for correction-only bubbles.
     bool operator==(const Segment &) const = default;

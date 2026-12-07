@@ -213,7 +213,6 @@ struct Responder {
     /// The search engines search_web asks first; null or empty: only the
     /// hosted search.
     search::Web *web = nullptr;
-    /// Tried in order when `model` fails or returns nothing.
     struct NamedProvider {
         std::string model;
         provider::Provider provider;
@@ -279,8 +278,6 @@ struct Responder {
 /// Built-in persona used until the data directory has a persona.md.
 std::string_view default_persona();
 
-/// Learned patterns offered to the model: about a third the most counted,
-/// the rest random, shuffled; rendered "当X时，可以Y".
 /// MaiBot's expression sample without embeddings: five weighted by count
 /// (mapped onto 1..5) from `pool`, five more from patterns learned more than
 /// once (when there are enough), without repeats.
