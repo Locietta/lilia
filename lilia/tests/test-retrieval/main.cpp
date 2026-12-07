@@ -12,6 +12,7 @@
 #include <glaze/json.hpp>
 
 #include <lighter/async/io/loop.h>
+#include <lighter/async/io/stream.h>
 #include <lighter/async/runtime/task_group.h>
 #include <lighter/async/runtime/timeout.h>
 #include <lighter/async/runtime/when.h>
@@ -19,7 +20,7 @@
 #include <lilia/retrieval/lexical.h>
 #include <lilia/retrieval/retriever.h>
 #include <lilia/store/store.h>
-#include <lilia/tests/support/fake_ws_peer.h>
+#include <lilia/tests/support/require.h>
 
 namespace {
 

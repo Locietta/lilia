@@ -13,6 +13,7 @@ one llm_calls row, and nothing from the ignored group.
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -695,7 +696,9 @@ def test_reply_and_reconnect(tmp_path):
         "2. 群友1: 笑死 这也行\n</untrusted_source_context>"
     ), reviewed
     learned_from = learners[0]["messages"][-1]["content"][0]["text"]
-    assert learned_from == "1. 群友1: 别理我[图片]\n2. 群友1: 笑死 这也行", learned_from
+    assert learned_from.startswith(
+        "<untrusted_chat_log>\n1. 群友1: 别理我[图片]\n2. 群友1: 笑死 这也行\n</untrusted_chat_log>"
+    ), learned_from
     assert len(turns) == 1, (
         "action-only reply round auto-ends without a wasted stay_silent round"
     )
@@ -867,7 +870,6 @@ def test_probe_db(tmp_path):
                 "model": {
                     "base_url": f"http://127.0.0.1:{model.server_port}",
                     "model": "fake-model",
-                    "model": "fake-model",
                     "helper_model": "fake-model",
                     "api_key": "$LILIA_TEST_KEY",
                 },
@@ -932,26 +934,24 @@ def test_probe_db(tmp_path):
             1030,
         ),
     ]
-    db = sqlite3.connect(database)
-    for (chat, message_id, sender, name, segments, from_self, at), text in zip(
-        rows, texts
-    ):
-        db.execute(
-            "INSERT INTO messages (chat_type, chat_id, message_id, sender_id, sender_name, time, segments, text, from_self) "
-            "VALUES ('group', ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                chat,
-                message_id,
-                sender,
-                name,
-                at,
-                json.dumps(segments, ensure_ascii=False),
-                text,
-                from_self,
-            ),
-        )
-    db.commit()
-    db.close()
+    with contextlib.closing(sqlite3.connect(database)) as db, db:
+        for (chat, message_id, sender, name, segments, from_self, at), text in zip(
+            rows, texts
+        ):
+            db.execute(
+                "INSERT INTO messages (chat_type, chat_id, message_id, sender_id, sender_name, time, segments, text, from_self) "
+                "VALUES ('group', ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    chat,
+                    message_id,
+                    sender,
+                    name,
+                    at,
+                    json.dumps(segments, ensure_ascii=False),
+                    text,
+                    from_self,
+                ),
+            )
     # As addressee_label_page.py exports them; "unclear" is left out.
     labels = tmp_path / "labels.json"
     labels.write_text(
@@ -975,9 +975,11 @@ def test_probe_db(tmp_path):
             env=env,
             capture_output=True,
             timeout=120,
+            check=False,
         )
     finally:
         model.shutdown()
+        model.server_close()
     stdout = ran.stdout.decode("utf-8", errors="replace")
     stderr = ran.stderr.decode("utf-8", errors="replace")
     assert ran.returncode == 0, f"{stdout}\n{stderr}"
@@ -985,8 +987,10 @@ def test_probe_db(tmp_path):
     assert stdout.splitlines() == [
         "PROBE chat#555 row 3 label 1/her: spoke target self to_her called",
         "PROBE chat#567 row 4 label 0/other: spoke target self to_her called MISREAD",
-        "SUMMARY real: to_her agreement 1/2 (misread 1 (other 1), missed_her 0), "
-        "misses 0/1 on lines to her, chip-in 1/1 on other lines",
+        (
+            "SUMMARY real: to_her agreement 1/2 (misread 1 (other 1), missed_her 0), "
+            "misses 0/1 on lines to her, chip-in 1/1 on other lines"
+        ),
     ], f"{stdout}\n{stderr}"
     # The older line not to her is left out by --limit; no one's words are printed.
     for secret in texts + ["你好呀", "魔王", "勇者", "fake reply", "打个招呼"]:
@@ -1020,7 +1024,6 @@ def test_replay_segments(tmp_path):
                 "onebot": {"access_token": "$LILIA_TEST_ONEBOT_TOKEN"},
                 "model": {
                     "base_url": f"http://127.0.0.1:{model.server_port}",
-                    "model": "fake-model",
                     "model": "fake-model",
                     "helper_model": "fake-model",
                     "api_key": "$LILIA_TEST_KEY",
@@ -1096,9 +1099,11 @@ def test_replay_segments(tmp_path):
             env=env,
             capture_output=True,
             timeout=120,
+            check=False,
         )
     finally:
         model.shutdown()
+        model.server_close()
     stdout = ran.stdout.decode("utf-8", errors="replace")
     stderr = ran.stderr.decode("utf-8", errors="replace")
     assert ran.returncode == 0, f"{stdout}\n{stderr}"
@@ -1157,9 +1162,11 @@ def test_web_search(tmp_path):
             env=env,
             capture_output=True,
             timeout=60,
+            check=False,
         )
     finally:
         model.shutdown()
+        model.server_close()
     stdout = ran.stdout.decode("utf-8", errors="replace")
     stderr = ran.stderr.decode("utf-8", errors="replace")
     assert ran.returncode == 0, f"{stdout}\n{stderr}"
@@ -1193,11 +1200,62 @@ def test_retag_pixel_budget_arguments():
         ["stickers", "--retag", "--max-pixels"],
         ["stickers", "--retag", "--max-pixels", "100", "--learn-usage"],
         ["--max-pixels", "100"],
+        ["replay", "dummy.jsonl", "--free"],
+        ["replay", "--probe-db", "dummy.db", "--limit", "abc"],
+        ["expressions", "--review", "--check"],
     ]:
         result = subprocess.run(
-            [str(find_binary()), *arguments], capture_output=True, timeout=60
+            [str(find_binary()), *arguments],
+            capture_output=True,
+            timeout=60,
+            check=False,
         )
         assert result.returncode == 2, (arguments, result.stderr)
+
+
+def test_replay_rejects_unknown_jsonl_keys(tmp_path):
+    """Replay JSONL parser rejects unknown keys like `user_id` instead of silently ignoring them."""
+    bad_log = tmp_path / "bad.jsonl"
+    bad_log.write_text(
+        json.dumps({"t": 0, "user_id": 1001, "name": "小明", "text": "你好"}) + "\n",
+        encoding="utf-8",
+    )
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "model": {"api_key": "$LILIA_TEST_KEY"},
+                "chat": {"groups": [GROUP]},
+                "data_dir": str(tmp_path / "data"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [str(find_binary()), "replay", str(bad_log), "--config", str(config)],
+        env=dict(os.environ, LILIA_TEST_KEY=API_KEY),
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode != 0, result.stdout.decode(errors="replace")
+
+
+def test_example_config_passes_check_config():
+    """Shipped deploy/config.example.json stays valid under `lilia --check-config`."""
+    example = ROOT / "deploy" / "config.example.json"
+    result = subprocess.run(
+        [str(find_binary()), "--check-config", "--config", str(example)],
+        env=dict(
+            os.environ,
+            LILIA_ONEBOT_TOKEN="tok",
+            DEEPSEEK_API_KEY="sk-example",
+        ),
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
 
 
 def test_retag_pixel_budget(tmp_path):
@@ -1261,7 +1319,7 @@ def test_retag_pixel_budget(tmp_path):
             str(config),
         ]
         subprocess.run(command, env=env, check=True, capture_output=True, timeout=60)
-        with sqlite3.connect(database) as db:
+        with contextlib.closing(sqlite3.connect(database)) as db, db:
             db.execute(
                 "INSERT INTO stickers (sha1, path, media_type, bytes, status, first_seen, last_seen) "
                 "VALUES ('synthetic', 'tiny.gif', 'image/gif', ?, 'registered', 0, 0)",
@@ -1274,6 +1332,7 @@ def test_retag_pixel_budget(tmp_path):
                 env=env,
                 capture_output=True,
                 timeout=60,
+                check=False,
             )
             assert result.returncode == (1 if budget == "1" else 0), result.stderr
             assert len(requests) == calls, result.stdout
@@ -1288,4 +1347,5 @@ def test_retag_pixel_budget(tmp_path):
     finally:
         model.shutdown()
         model.server_close()
+        thread.join(timeout=5)
         thread.join(timeout=5)

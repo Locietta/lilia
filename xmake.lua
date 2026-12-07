@@ -30,11 +30,17 @@ if is_mode("release") then
     contract_semantic = "ignore"
 end
 
--- Enable reflection and contracts on gcc 16+
+-- Enable reflection, contracts, and strict warnings on gcc 16+
+-- (-Wno-maybe-uninitialized avoids GCC false positives in coroutine frames under -O2/-O3.)
 add_cxxflags(
     "-freflection",
     "-fcontracts",
     "-fcontract-evaluation-semantic=" .. contract_semantic,
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-Wno-missing-field-initializers",
+    "-Wno-maybe-uninitialized",
     {tools = {"gcc", "gxx"}, force = true})
 
 -- Link with lld from the Pixi environment; it is several times faster than GNU

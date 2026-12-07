@@ -11,6 +11,7 @@
 #include <glaze/json.hpp>
 
 #include <lighter/async/io/loop.h>
+#include <lighter/async/io/stream.h>
 #include <lighter/async/runtime/sync.h>
 #include <lighter/async/runtime/timeout.h>
 #include <lighter/async/runtime/when.h>
@@ -29,7 +30,7 @@
 #include <lilia/replay.h>
 #include <lilia/tests/support/fake_decision.h>
 #include <lilia/tests/support/fake_provider.h>
-#include <lilia/tests/support/fake_ws_peer.h>
+#include <lilia/tests/support/require.h>
 
 namespace {
 
@@ -397,7 +398,8 @@ void test_google() {
     bad_part_history.push_back({.role = provider::Role::USER,
                                 .parts = {provider::ImagePart{.media_type = "image/png", .data = "AA==", .media_resolution = "ultra"}}});
     const auto bad_part = encode_complete_request(bad_part_history, {}, {.model = "gemini-4-neon"});
-    require(bad_part.has_error() && bad_part.error().kind == ErrorKind::CONFIG, "invalid per-part media_resolution rejected");
+    require(bad_part.has_error() && bad_part.error().kind == ErrorKind::PROTOCOL && bad_part.error().code == ErrorCode::INVALID_REQUEST,
+            "invalid per-part media_resolution rejected as INVALID_REQUEST");
 
     const auto anthropic_ok = anthropic::protocol::encode_complete_request(per_part_history, {}, {.model = "deepseek-flash"});
     require(anthropic_ok.has_value(), "Anthropic encoder ignores per-part media_resolution cleanly");
@@ -464,6 +466,26 @@ void test_google() {
             "Google input token overflow classified with metadata");
     require(decode_status_error(400, R"({"error":{"status":"INVALID_ARGUMENT","message":"Unknown field"}})").code == ErrorCode::NONE,
             "other invalid arguments are not context exhaustion");
+
+    // Non-function tools return INVALID_REQUEST (not CONFIG), and additionalProperties is stripped recursively.
+    const std::vector<provider::ToolDefinition> web_tools{{.kind = provider::ToolKind::WEB_SEARCH, .name = "web_search"}};
+    const auto web_err = encode_complete_request(history, web_tools, {.model = "gemini-4-neon"});
+    require(web_err.has_error() && web_err.error().kind == ErrorKind::PROTOCOL && web_err.error().code == ErrorCode::INVALID_REQUEST,
+            "non-function tool rejected as INVALID_REQUEST");
+    glz::generic nested_schema;
+    require(
+        !glz::read_json(
+            nested_schema,
+            R"({"type":"object","additionalProperties":false,"properties":{"items":{"type":"array","items":{"type":"object","additionalProperties":false}}}})"),
+        "nested schema parses");
+    const std::vector<provider::ToolDefinition> nested_tools{{.name = "t", .description = "d", .raw_schema = nested_schema}};
+    const auto stripped = encode_complete_request(history, nested_tools, {.model = "gemini-4-neon"});
+    require(stripped.has_value() && !stripped->contains("additionalProperties"),
+            "additionalProperties stripped recursively from nested Google tool schemas");
+
+    // error_body_snippet preserves complete trailing CJK multibyte characters.
+    const auto snippet = provider::detail::error_body_snippet("你好世界");
+    require(snippet == "你好世界", "error_body_snippet keeps complete trailing UTF-8 sequence");
 }
 
 void test_opencode() {
@@ -1766,6 +1788,18 @@ lighter::Task<> test_decision_short_circuit_and_budget() {
         require(p_bad.has_error() && p_bad.error().code == ErrorCode::INVALID_REQUEST && p0->requests.size() == 2 &&
                     p1->requests.size() == 1,
                 "Chain::complete short-circuits local ErrorCode::INVALID_REQUEST without failover");
+
+        // (d) Single-link make_chain still applies link_timeout and FallbackBreaker cooldown.
+        auto solo_state = std::make_shared<test::FakeProvider::State>();
+        solo_state->failure = Error::http_status(401, "authentication_error", "bad key", "");
+        auto solo_breaker = std::make_shared<provider::FallbackBreaker::State>();
+        solo_breaker->links.resize(1);
+        std::vector<provider::Link> solo_links;
+        solo_links.push_back({"solo", test::fake_provider(solo_state)});
+        auto solo_chain = provider::make_chain(std::move(solo_links), std::chrono::seconds(5), {}, solo_breaker);
+        const auto solo_res = co_await solo_chain->complete(hi, {}, {}, {});
+        require(solo_res.has_error() && solo_breaker->links[0].down_until > 0,
+                "single-link make_chain records hard failure in FallbackBreaker instead of unwrapping");
     }
 }
 

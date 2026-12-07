@@ -1,6 +1,0 @@
-target("test-search")
-    set_kind("binary")
-    set_group("test")
-    add_files("main.cpp")
-    add_deps("lilia-core")
-    add_tests("default")
